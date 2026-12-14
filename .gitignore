@@ -1,0 +1,49 @@
+# Cargo, Qt, Ninja and release staging
+/target/
+/ui/build*/
+/ui/tests/build*/
+/dist/
+/release/
+**/CMakeUserPresets.json
+/ui/ui.zip
+/docs/agent-context.zip
+
+# Local tooling, audit records and scratch files
+/.kilo/
+/.vscode/
+/.vs/
+/graphify-out/
+/skills/ponytail/
+/AGENTS.md
+/Prompt for next agent.txt
+/PROGRESS_SUMMARY.md
+/REVERSIBLE_CHANGES.md
+/docs/agent-context/AGENT_HANDOFF.md
+/docs/agent-context/CURRENT_STATE.md
+/docs/agent-context/BUILD_AND_TEST.md
+/-i
+*.tmp
+*.bak
+*.dmp
+
+# Local runtime data and credentials
+/.config/
+/config.toml
+/launchpad/
+/runtime-lease.json
+/ui_err.txt
+/ui_out.txt
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
+.cargo/credentials.toml
+.cargo/credentials
+*.user
+*.pdb
+*.log
+.DS_Store
+Thumbs.db

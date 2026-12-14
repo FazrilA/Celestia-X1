@@ -1,0 +1,13 @@
+[package]
+name = "celestia-rescue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "celestia-rescue"
+path = "src/main.rs"
+
+[dependencies]
+celestia-protocol = { path = "../protocol" }
+windows.workspace = true

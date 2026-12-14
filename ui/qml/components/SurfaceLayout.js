@@ -1,0 +1,155 @@
+.pragma library
+
+function drawerEdge(bar, requested) {
+    if (["left", "right", "top", "bottom"].indexOf(requested) >= 0 && requested !== bar)
+        return requested
+    return bar === "top" ? "bottom" : "top"
+}
+
+function insets(bar, size, style, enabled, thickness, requested) {
+    const d = drawerEdge(bar, requested)
+    const opposite = (bar === "left" && d === "right") || (bar === "right" && d === "left")
+                  || (bar === "top" && d === "bottom") || (bar === "bottom" && d === "top")
+    let out = {left: 0, top: 0, right: 0, bottom: 0}
+    const sides = ["left", "top", "right", "bottom"]
+    for (let i = 0; i < sides.length; i++) {
+        const s = sides[i]
+        out[s] = s === bar ? size : (!enabled || style === "left_only" ? 0
+                 : (style === "full" || (!opposite && s === d) ? Math.max(4, thickness) : 0))
+    }
+    return out
+}
+
+function anchor(position, w, h, sw, sh, inset, margin) {
+    const left = inset.left + margin
+    const top = inset.top + margin
+    const right = Math.max(left, sw - inset.right - margin - w)
+    const bottom = Math.max(top, sh - inset.bottom - margin - h)
+    return {
+        x: position.indexOf("left") >= 0 ? left : (position.indexOf("right") >= 0 ? right : (left + right) / 2),
+        y: position.indexOf("top") >= 0 ? top : (position.indexOf("bottom") >= 0 ? bottom : (top + bottom) / 2)
+    }
+}
+
+function edgeRect(edge, coord, w, h, sw, sh, inset) {
+    const cx = coord >= 0 ? coord : sw / 2
+    const cy = coord >= 0 ? coord : sh / 2
+    const minX = inset.left
+    const minY = inset.top
+    w = Math.min(w, Math.max(1, sw - inset.left - inset.right))
+    h = Math.min(h, Math.max(1, sh - inset.top - inset.bottom))
+    return {
+        x: edge === "left" ? minX : (edge === "right" ? sw - inset.right - w
+           : Math.max(minX, Math.min(sw - inset.right - w, cx - w / 2))),
+        y: edge === "top" ? minY : (edge === "bottom" ? sh - inset.bottom - h
+           : Math.max(minY, Math.min(sh - inset.bottom - h, cy - h / 2))),
+        width: w, height: h
+    }
+}
+
+function avoid(rect, obstacles, bounds, gap) {
+    const maxX = Math.max(bounds.x, bounds.x + bounds.width - rect.width)
+    const maxY = Math.max(bounds.y, bounds.y + bounds.height - rect.height)
+    function clampX(x) { return Math.max(bounds.x, Math.min(maxX, x)) }
+    function clampY(y) { return Math.max(bounds.y, Math.min(maxY, y)) }
+    let xs = [clampX(rect.x), bounds.x, maxX]
+    let ys = [clampY(rect.y), bounds.y, maxY]
+    let valid = []
+    for (let i = 0; i < (obstacles || []).length; i++) {
+        const o = obstacles[i]
+        if (!o || o.width <= 0 || o.height <= 0) continue
+        valid.push(o)
+        xs.push(clampX(o.x - rect.width - gap), clampX(o.x + o.width + gap))
+        ys.push(clampY(o.y - rect.height - gap), clampY(o.y + o.height + gap))
+    }
+    let best = {x: xs[0], y: ys[0]}
+    let leastOverlap = Infinity
+    let bestDistance = Infinity
+    for (let xi = 0; xi < xs.length; xi++) {
+        for (let yi = 0; yi < ys.length; yi++) {
+            const x = xs[xi], y = ys[yi]
+            let overlap = 0
+            for (let k = 0; k < valid.length; k++) {
+                const o = valid[k]
+                overlap += Math.max(0, Math.min(x + rect.width + gap, o.x + o.width) - Math.max(x - gap, o.x))
+                         * Math.max(0, Math.min(y + rect.height + gap, o.y + o.height) - Math.max(y - gap, o.y))
+            }
+            const distance = Math.pow(x - rect.x, 2) + Math.pow(y - rect.y, 2)
+            if (overlap < leastOverlap || (overlap === leastOverlap && distance < bestDistance)) {
+                leastOverlap = overlap
+                bestDistance = distance
+                best = {x: x, y: y}
+            }
+        }
+    }
+    if (leastOverlap > 0) best.blocked = true
+    return best
+}
+
+// Round obstacles outwards so rounding a popup's HWND never puts it inside a moving drawer.
+function pixelObstacles(rects) {
+    let out = []
+    for (let i = 0; i < rects.length; ++i) {
+        const r = rects[i]
+        if (!r || r.width <= 0 || r.height <= 0) continue
+        const x = Math.floor(r.x), y = Math.floor(r.y)
+        out.push({x: x, y: y, width: Math.ceil(r.x + r.width) - x, height: Math.ceil(r.y + r.height) - y})
+    }
+    return out
+}
+
+function cornerRadii(rect, bounds, radius, neighbors) {
+    radius = Math.max(0, Math.min(radius, rect.width * 0.5, rect.height * 0.5))
+    let topLeft = radius
+    let topRight = radius
+    let bottomRight = radius
+    let bottomLeft = radius
+    const tolerance = 1
+
+    if (rect.x <= bounds.left + tolerance) {
+        topLeft = 0
+        bottomLeft = 0
+    }
+    if (rect.y <= bounds.top + tolerance) {
+        topLeft = 0
+        topRight = 0
+    }
+    if (rect.x + rect.width >= bounds.right - tolerance) {
+        topRight = 0
+        bottomRight = 0
+    }
+    if (rect.y + rect.height >= bounds.bottom - tolerance) {
+        bottomRight = 0
+        bottomLeft = 0
+    }
+
+    // Only the common segment is internal. Limit the two remaining arcs to the
+    // exposed lengths, including when the notification extends past the drawer.
+    const right = rect.x + rect.width, bottom = rect.y + rect.height
+    for (let i = 0; neighbors && i < neighbors.length; ++i) {
+        const n = neighbors[i]
+        if (!n || n.width <= 0 || n.height <= 0) continue
+        const nr = n.x + n.width, nb = n.y + n.height
+        if (Math.min(bottom, nb) > Math.max(rect.y, n.y)) {
+            if (Math.abs(rect.x - nr) <= tolerance) {
+                topLeft = Math.min(topLeft, Math.max(0, n.y - rect.y))
+                bottomLeft = Math.min(bottomLeft, Math.max(0, bottom - nb))
+            }
+            if (Math.abs(right - n.x) <= tolerance) {
+                topRight = Math.min(topRight, Math.max(0, n.y - rect.y))
+                bottomRight = Math.min(bottomRight, Math.max(0, bottom - nb))
+            }
+        }
+        if (Math.min(right, nr) > Math.max(rect.x, n.x)) {
+            if (Math.abs(rect.y - nb) <= tolerance) {
+                topLeft = Math.min(topLeft, Math.max(0, n.x - rect.x))
+                topRight = Math.min(topRight, Math.max(0, right - nr))
+            }
+            if (Math.abs(bottom - n.y) <= tolerance) {
+                bottomLeft = Math.min(bottomLeft, Math.max(0, n.x - rect.x))
+                bottomRight = Math.min(bottomRight, Math.max(0, right - nr))
+            }
+        }
+    }
+    return {topLeft: topLeft, topRight: topRight, bottomRight: bottomRight, bottomLeft: bottomLeft}
+}

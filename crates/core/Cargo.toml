@@ -1,0 +1,31 @@
+[package]
+name = "celestia-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "celestia_core"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+celestia-protocol = { path = "../protocol" }
+anyhow.workspace = true
+chrono.workspace = true
+image.workspace = true
+notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+win-nightlight-lib = "0.6.0"
+windows = { workspace = true, features = [
+    "Devices_Bluetooth",
+    "implement",
+    "Devices_Enumeration",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Media_KernelStreaming",
+] }

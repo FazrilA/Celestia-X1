@@ -1,0 +1,922 @@
+import QtQuick
+import QtQuick.Layouts
+import CelestiaUI
+import "../components/SurfaceLayout.js" as SurfaceLayout
+
+// Floating Synced Lyrics Pill anchored by its rendered width.
+// - Configurable Pill Font Size (`pill_font_size`), Full Tab sizes, Animation ("scroll" | "fade" | "slide"),
+//   50ms YASB/ytm-rs-paced Karaoke Glow sweep (accurately bounded to paintedWidth!),
+//   AND Per-Script Custom Fonts (default Japanese: "Resource Han Rounded J")!
+// - Click Pill -> Full Lyrics Karaoke Tab with Multi-Source Switcher, Origin Badge (Manual/Cache/Online),
+//   Refresh Song, and Manual `.lrc` Folder/Delete actions!
+Window {
+    id: lyricsWin
+
+    required property var targetScreen
+    property var avoidRects: []
+    property bool geometryReady: false
+    property var screenMetrics: ({ width: targetScreen ? targetScreen.width : 1920,
+                                    height: targetScreen ? targetScreen.height : 1080 })
+    readonly property string screenName: targetScreen ? targetScreen.name : ""
+    readonly property var presentation: Core.presentationConfig || ({})
+    readonly property string position: validPosition(presentation.lyrics_position)
+    readonly property bool avoidDrawers: presentation.lyrics_avoid_drawers === undefined
+                                         ? true : !!presentation.lyrics_avoid_drawers
+    readonly property bool taskbarHidden: !!Core.taskbarHidden
+
+    property bool expanded: false
+    property bool geometryExpanded: false
+    property int openingWidth: 0
+    property bool justOpened: false
+    property real panelReveal: expanded ? 1.0 : 0.0
+
+    // Smooth transition state for compact pill
+    property string displayedLine: ""
+    property string outgoingLine: ""
+    property real transitionProg: 1.0
+    property string karaokeCacheText: ""
+    property var karaokeCacheTokens: []
+    property int karaokeCacheLitCount: -1
+    property bool karaokeCacheHasLead: false
+    property string karaokeCacheColorKey: ""
+    property string karaokeCacheHtml: ""
+
+    // High-resolution 50ms karaoke interpolation state (matching YASB `karaoke_update_interval: 50`)
+    property real smoothProgress: 0.0
+    property double syncMediaPosMs: 0
+    property double syncClockMs: 0
+
+    readonly property var cfg: Core.lyricsConfig || ({})
+    readonly property string layerMode: cfg.layer_mode || "always_on_top"
+    readonly property string animStyle: cfg.animation_style || "scroll"
+    readonly property int animDuration: Math.max(80, Math.min(800, cfg.animation_duration_ms || 240))
+    readonly property bool karaokeOn: cfg.karaoke_enabled === undefined ? true : !!cfg.karaoke_enabled
+    readonly property int karaokeOffsetMs: cfg.karaoke_offset_ms || 0
+    readonly property int pillFontSize: Math.max(10, Math.min(26, cfg.pill_font_size || 14))
+    // Leave room for the expanded panel even when a provider returns a whole verse.
+    readonly property int pillHeight: Math.min(Math.floor(layoutBounds.height),
+        Math.max(32, pillFontSize + 18, Math.min(Math.floor(layoutBounds.height / 3),
+                 Math.ceil(pillText.contentHeight) + 12)))
+    readonly property int normalFontSize: Math.max(10, Math.min(24, cfg.font_size || 13))
+    readonly property int activeFontSize: Math.max(12, Math.min(30, cfg.active_font_size || 16))
+    readonly property int lineSpacingVal: Math.max(4, Math.min(28, cfg.line_spacing || 12))
+    readonly property real textAlpha: Math.max(0.25, Math.min(1.0, cfg.text_opacity || 0.72))
+    readonly property string alignMode: cfg.alignment || "left"
+    readonly property color resolvedNormalColor: (cfg.normal_color && cfg.normal_color.length > 0) ? cfg.normal_color : Theme.textPrimary
+    readonly property color resolvedActiveColor: (cfg.active_color && cfg.active_color.length > 0) ? cfg.active_color : Theme.textPrimary
+    readonly property color resolvedKaraokeColor: (cfg.karaoke_color && cfg.karaoke_color.length > 0) ? cfg.karaoke_color : Theme.accent
+
+    onResolvedActiveColorChanged: updateKaraokeRichText(Core.lyricsCurrentLine || "", smoothProgress)
+    onResolvedKaraokeColorChanged: updateKaraokeRichText(Core.lyricsCurrentLine || "", smoothProgress)
+    onKaraokeOnChanged: updateKaraokeRichText(Core.lyricsCurrentLine || "", smoothProgress)
+
+    function fontForText(text) {
+        const s = text || ""
+        let hasKana = false
+        let hasHangul = false
+        let hasCyrillic = false
+        let hasHan = false
+        for (let i = 0; i < s.length; i++) {
+            const c = s.charCodeAt(i)
+            if ((c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF)) hasKana = true
+            else if ((c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF)) hasHangul = true
+            else if (c >= 0x0400 && c <= 0x04FF) hasCyrillic = true
+            else if (c >= 0x4E00 && c <= 0x9FFF) hasHan = true
+        }
+        if (hasKana) return cfg.font_japanese || "Resource Han Rounded J"
+        if (hasHangul) return cfg.font_korean || "Malgun Gothic"
+        if (hasCyrillic) return cfg.font_cyrillic || "Segoe UI"
+        if (hasHan) return cfg.font_chinese || "Microsoft YaHei UI"
+        return cfg.font_default || "Segoe UI"
+    }
+
+    function hAlign() {
+        if (alignMode === "center") return Text.AlignHCenter
+        if (alignMode === "right") return Text.AlignRight
+        return Text.AlignLeft
+    }
+
+    function originLabel() {
+        if (Core.lyricsOrigin === "manual") return "Manual"
+        if (Core.lyricsOrigin === "cache") return "Cached"
+        if (Core.lyricsOrigin === "online") return "Online"
+        return ""
+    }
+
+    function htmlEsc(s) {
+        return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    }
+
+    function rgbaCss(col, a) {
+        const r = Math.round(col.r * 255)
+        const g = Math.round(col.g * 255)
+        const b = Math.round(col.b * 255)
+        return "rgba(" + r + "," + g + "," + b + "," + a.toFixed(2) + ")"
+    }
+
+    function updateDisplayedLyrics() {
+        const incoming = Core.lyricsCurrentLine || Core.lyricsStatusNote || ""
+        if (incoming !== displayedLine) {
+            outgoingLine = displayedLine
+            displayedLine = incoming
+            lineTransAnim.restart()
+        }
+        updateKaraokeRichText(incoming, smoothProgress)
+        const activeIndex = Core.lyricsActiveIndex
+        if (expanded && activeIndex >= 0 && activeIndex < fullLyricsList.count
+                && fullLyricsList.currentIndex !== activeIndex) {
+            fullLyricsList.currentIndex = activeIndex
+        }
+    }
+
+    function isCjkCode(c) {
+        return (c >= 0x3040 && c <= 0x30FF)
+               || (c >= 0x31F0 && c <= 0x31FF)
+               || (c >= 0x4E00 && c <= 0x9FFF)
+               || (c >= 0xAC00 && c <= 0xD7AF)
+    }
+
+    // Cache wrapped lyric runs and only rebuild RichText when the active word changes.
+    function updateKaraokeRichText(raw, progress) {
+        const s = raw || ""
+        if (s !== karaokeCacheText) {
+            let tokens = []
+            let buf = ""
+            for (let i = 0; i < s.length; i++) {
+                const ch = s.charAt(i)
+                const code = s.charCodeAt(i)
+                if (isCjkCode(code)) {
+                    if (buf.length > 0) { tokens.push(buf); buf = "" }
+                    tokens.push(ch)
+                } else if (ch === " " || ch === "\t") {
+                    buf += ch
+                    tokens.push(buf)
+                    buf = ""
+                } else {
+                    buf += ch
+                }
+            }
+            if (buf.length > 0) tokens.push(buf)
+            karaokeCacheText = s
+            karaokeCacheTokens = tokens
+            karaokeCacheLitCount = -1
+        }
+        const tokens = karaokeCacheTokens
+        if (tokens.length === 0) {
+            karaokeCacheHtml = htmlEsc(s)
+            return
+        }
+
+        const p = Math.max(0.0, Math.min(1.0, progress))
+        const fPos = p * tokens.length
+        const litCount = Math.floor(fPos)
+        const frac = fPos - litCount
+        const litColor = rgbaCss(resolvedActiveColor, 1.0)
+        const dimColor = rgbaCss(resolvedActiveColor, 0.36)
+        const leadColor = rgbaCss(resolvedKaraokeColor, 0.90)
+        const colorKey = litColor + "|" + dimColor + "|" + leadColor
+        if (colorKey !== karaokeCacheColorKey) {
+            karaokeCacheColorKey = colorKey
+            karaokeCacheLitCount = -1
+        }
+        const hasLead = litCount < tokens.length && frac > 0.04
+        if (litCount === karaokeCacheLitCount && hasLead === karaokeCacheHasLead)
+            return
+
+        let html = ""
+        if (litCount > 0) {
+            html += "<span style='color:" + litColor + ";'>" + htmlEsc(tokens.slice(0, litCount).join("")) + "</span>"
+        }
+        if (litCount < tokens.length) {
+            if (hasLead) {
+                html += "<span style='color:" + leadColor + ";'>" + htmlEsc(tokens[litCount]) + "</span>"
+                if (litCount + 1 < tokens.length) {
+                    html += "<span style='color:" + dimColor + ";'>" + htmlEsc(tokens.slice(litCount + 1).join("")) + "</span>"
+                }
+            } else {
+                html += "<span style='color:" + dimColor + ";'>" + htmlEsc(tokens.slice(litCount).join("")) + "</span>"
+            }
+        }
+        karaokeCacheLitCount = litCount
+        karaokeCacheHasLead = hasLead
+        karaokeCacheHtml = html
+    }
+
+    function recomputeSmoothProgress() {
+        if (Core.lyricsActiveIndex < 0) {
+            smoothProgress = 0.0
+            updateKaraokeRichText(Core.lyricsCurrentLine || "", smoothProgress)
+            return
+        }
+        const startMs = Core.lyricsLineStartMs || 0
+        const endMs = Math.max(startMs + 600, Core.lyricsLineEndMs || (startMs + 4000))
+        const elapsed = Core.mediaPlaying ? Math.min(450, Math.max(0, Date.now() - syncClockMs)) : 0
+        const estPos = syncMediaPosMs + elapsed + karaokeOffsetMs
+        const p = (estPos - startMs) / (endMs - startMs)
+        smoothProgress = Math.max(0.0, Math.min(1.0, p))
+        updateKaraokeRichText(Core.lyricsCurrentLine || "", smoothProgress)
+    }
+
+    readonly property bool visibleBySetting: {
+        const v = Core.widgetVisibility
+        return (!v || v.show_lyrics === undefined) ? true : !!v.show_lyrics
+    }
+
+    readonly property bool shouldShow: visibleBySetting
+                                       && (Core.lyricsHasLyrics || (Core.lyricsStatusNote && Core.lyricsStatusNote.length > 0))
+                                       && (Core.mediaPlaying || expanded)
+                                       && (Core.lyricsCurrentLine.length > 0 || (Core.lyricsStatusNote && Core.lyricsStatusNote.length > 0))
+                                       && !Core.fullscreenActive
+
+    readonly property string barEdge: Core.barPosition || "left"
+    readonly property int barSize: Math.max(40, Math.min(72, Core.barWidth || 52))
+    readonly property string drawerEdge: SurfaceLayout.drawerEdge(barEdge, Core.drawerEdge || "auto")
+    readonly property var surfaceInsets: SurfaceLayout.insets(barEdge, barSize, Core.frameStyle || "full",
+                                                            Core.borderEnabled, Core.borderThickness, drawerEdge)
+    readonly property var layoutInsets: {
+        const m = screenMetrics
+        const wx = m.workX === undefined ? 0 : m.workX
+        const wy = m.workY === undefined ? 0 : m.workY
+        const ww = m.workWidth === undefined ? m.width : m.workWidth
+        const wh = m.workHeight === undefined ? m.height : m.workHeight
+        return { left: Math.ceil(Math.max(surfaceInsets.left, wx)), top: Math.ceil(Math.max(surfaceInsets.top, wy)),
+            right: Math.ceil(Math.max(surfaceInsets.right, m.width - wx - ww)),
+            bottom: Math.ceil(Math.max(surfaceInsets.bottom, m.height - wy - wh)) }
+    }
+    readonly property var layoutBounds: ({ x: layoutInsets.left + 8, y: layoutInsets.top + 8,
+        width: Math.max(1, screenMetrics.width - layoutInsets.left - layoutInsets.right - 16),
+        height: Math.max(1, screenMetrics.height - layoutInsets.top - layoutInsets.bottom - 16) })
+    readonly property int compactWidth: Math.max(1, Math.min(Math.floor(layoutBounds.width), 542,
+        Math.max(138, Math.ceil(Math.max(measureTxt.implicitWidth, outgoingMeasureTxt.implicitWidth))
+                 + Math.ceil(noteIcon.implicitWidth) + Math.ceil(chevron.implicitWidth) + 2 * (12 + 8))))
+    readonly property int panelWidth: Math.max(1, Math.min(444, Math.floor(layoutBounds.width)))
+    readonly property int panelGap: Math.min(6, Math.max(0, Math.floor(layoutBounds.height) - pillHeight))
+    readonly property int panelHeight: Math.max(0, Math.min(440, Math.floor(layoutBounds.height) - pillHeight - panelGap))
+    readonly property bool panelAbove: position.startsWith("bottom_")
+    readonly property real targetHorizontalAnchor: position.endsWith("_left") ? 0 : (position.endsWith("_right") ? 1 : 0.5)
+    readonly property real targetVerticalAnchor: position.startsWith("top_") ? 0 : (position.startsWith("bottom_") ? 1 : 0.5)
+    // Keep the window stable while a wide compact pill animates down to panel width.
+    readonly property int winW: Math.max(1, Math.min(Math.floor(layoutBounds.width),
+        Math.ceil(Math.max(pillRect.width, geometryExpanded ? panelWidth : 0,
+                           expanded && pillRect.width > panelWidth ? openingWidth : 0))))
+    readonly property int winH: pillHeight + (geometryExpanded ? panelGap + panelHeight : 0)
+    readonly property var anchorPoint: SurfaceLayout.anchor(position, 0, 0, screenMetrics.width,
+                                                           screenMetrics.height, layoutInsets, 8)
+    readonly property var targetRect: ({ x: anchorPoint.x - winW * targetHorizontalAnchor,
+        y: anchorPoint.y - winH * targetVerticalAnchor,
+        width: winW, height: winH })
+    readonly property var clampedRect: ({ x: Math.max(layoutBounds.x,
+        Math.min(layoutBounds.x + layoutBounds.width - winW, targetRect.x)),
+        y: Math.max(layoutBounds.y, Math.min(layoutBounds.y + layoutBounds.height - winH, targetRect.y)),
+        width: winW, height: winH })
+    readonly property var avoidedPosition: avoidDrawers
+        ? SurfaceLayout.avoid(clampedRect, avoidRects || [], layoutBounds, 12) : clampedRect
+    property real anchorX: anchorPoint.x
+    property real anchorY: anchorPoint.y
+    property real horizontalAnchor: targetHorizontalAnchor
+    property real verticalAnchor: targetVerticalAnchor
+    property real dodgeX: avoidedPosition.x - targetRect.x
+    property real dodgeY: avoidedPosition.y - targetRect.y
+    readonly property real visualX: Math.max(layoutBounds.x,
+        Math.min(layoutBounds.x + layoutBounds.width - winW, anchorX - winW * horizontalAnchor + dodgeX))
+    readonly property real visualY: Math.max(layoutBounds.y,
+        Math.min(layoutBounds.y + layoutBounds.height - winH,
+                 anchorY - winH * verticalAnchor + dodgeY))
+    readonly property real visualWidth: winW
+    readonly property real visualHeight: winH
+
+    Behavior on anchorX { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 220 } }
+    Behavior on anchorY { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 220 } }
+    Behavior on horizontalAnchor { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 220 } }
+    Behavior on verticalAnchor { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 220 } }
+    Behavior on dodgeX { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 220 } }
+    Behavior on dodgeY { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 220 } }
+
+    screen: targetScreen
+    visible: shouldShow || (geometryExpanded && panelReveal > 0 && !Core.fullscreenActive)
+    color: "transparent"
+    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+
+    width: winW
+    height: winH
+
+    function validPosition(value) {
+        return ["top_left", "top_center", "top_right", "center_left", "center_right",
+                "bottom_left", "bottom_center", "bottom_right"].indexOf(value) >= 0 ? value : "top_left"
+    }
+
+    function syncPosition() {
+        if (!geometryReady || !targetScreen) return
+        const m = WinSurface.monitorMetrics(lyricsWin, screenName, taskbarHidden)
+        if (m.width !== screenMetrics.width || m.height !== screenMetrics.height
+            || m.workX !== screenMetrics.workX || m.workY !== screenMetrics.workY
+            || m.workWidth !== screenMetrics.workWidth || m.workHeight !== screenMetrics.workHeight) screenMetrics = m
+        placeWindow()
+    }
+
+    function placeWindow() {
+        if (!geometryReady || !targetScreen) return
+        WinSurface.placeFlushOnScreen(lyricsWin, screenName, Math.round(visualX), Math.round(visualY), winW, winH)
+    }
+
+    function applyLayerMode() {
+        if (geometryReady) WinSurface.setLyricsLayerMode(lyricsWin, layerMode, expanded)
+    }
+
+    onLayerModeChanged: applyLayerMode()
+    onPositionChanged: Qt.callLater(syncPosition)
+    onAvoidDrawersChanged: Qt.callLater(syncPosition)
+    onSurfaceInsetsChanged: Qt.callLater(syncPosition)
+    onTaskbarHiddenChanged: Qt.callLater(syncPosition)
+    onTargetScreenChanged: Qt.callLater(syncPosition)
+    onScreenNameChanged: {
+        if (geometryReady) WinSurface.registerShellLayer(lyricsWin, screenName, "lyrics")
+        Qt.callLater(syncPosition)
+    }
+    onVisualXChanged: Qt.callLater(placeWindow)
+    onVisualYChanged: Qt.callLater(placeWindow)
+    onWinWChanged: Qt.callLater(placeWindow)
+    onWinHChanged: Qt.callLater(placeWindow)
+    onExpandedChanged: {
+        if (expanded) {
+            panelGeometryReleaseTimer.stop()
+            openingWidth = Math.ceil(pillRect.width)
+            geometryExpanded = true
+            Qt.callLater(fullLyricsList.positionActiveLine)
+            Qt.callLater(sourceStrip.revealSelection)
+            updateKaraokeRichText(Core.lyricsCurrentLine || "", smoothProgress)
+        } else {
+            justOpened = false
+            openGuardTimer.stop()
+            panelGeometryReleaseTimer.restart()
+        }
+        syncPosition()
+        applyLayerMode()
+    }
+
+    function toggleExpanded() {
+        if (!expanded) {
+            justOpened = true
+            openGuardTimer.restart()
+        }
+        expanded = !expanded
+        if (expanded && layerMode !== "desktop")
+            WinSurface.focusShellWindow(lyricsWin)
+    }
+
+    onActiveChanged: {
+        if (!active && expanded && !justOpened && layerMode !== "desktop") {
+            expanded = false
+        }
+    }
+
+    onVisibleChanged: {
+        if (visible) {
+            displayedLine = Core.lyricsCurrentLine || Core.lyricsStatusNote || ""
+            syncMediaPosMs = Core.mediaPositionMs
+            syncClockMs = Date.now()
+            recomputeSmoothProgress()
+            syncPosition()
+            applyLayerMode()
+        } else {
+            expanded = false
+            applyLayerMode()
+        }
+    }
+
+    Timer {
+        id: openGuardTimer
+        interval: 260
+        onTriggered: lyricsWin.justOpened = false
+    }
+
+    Timer {
+        id: panelGeometryReleaseTimer
+        interval: 290
+        onTriggered: {
+            if (!lyricsWin.expanded) {
+                lyricsWin.geometryExpanded = false
+                lyricsWin.syncPosition()
+            }
+        }
+    }
+
+    Behavior on panelReveal {
+        enabled: lyricsWin.geometryReady
+        NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
+    }
+
+    // 50ms smooth karaoke sweep timer (only active while Full Lyrics Tab is open & playing!)
+    Timer {
+        id: karaokeTimer
+        interval: 50
+        repeat: true
+        running: lyricsWin.visible && lyricsWin.expanded && lyricsWin.karaokeOn && Core.mediaPlaying && Core.lyricsActiveIndex >= 0 && (!Core.gamingModeActive || lyricsWin.layerMode === "always_on_top")
+        onTriggered: lyricsWin.recomputeSmoothProgress()
+    }
+
+    NumberAnimation {
+        id: lineTransAnim
+        target: lyricsWin
+        property: "transitionProg"
+        from: 0.0
+        to: 1.0
+        duration: lyricsWin.animDuration
+        easing.type: Easing.OutCubic
+        onFinished: lyricsWin.outgoingLine = ""
+    }
+
+    Connections {
+        target: Core
+        function onMediaChanged() {
+            lyricsWin.syncMediaPosMs = Core.mediaPositionMs
+            lyricsWin.syncClockMs = Date.now()
+            lyricsWin.recomputeSmoothProgress()
+        }
+
+        function onLyricsProgressChanged() {
+            lyricsWin.recomputeSmoothProgress()
+            lyricsWin.updateDisplayedLyrics()
+        }
+
+        function onLyricsContentChanged() {
+            lyricsWin.updateDisplayedLyrics()
+        }
+        function onLayoutConfigChanged() {
+            lyricsWin.syncPosition()
+        }
+    }
+
+    Connections {
+        target: lyricsWin.targetScreen
+        ignoreUnknownSignals: true
+        function onGeometryChanged() { Qt.callLater(lyricsWin.syncPosition) }
+        function onAvailableGeometryChanged() { Qt.callLater(lyricsWin.syncPosition) }
+        function onDevicePixelRatioChanged() { Qt.callLater(lyricsWin.syncPosition) }
+        function onWidthChanged() { Qt.callLater(lyricsWin.syncPosition) }
+        function onHeightChanged() { Qt.callLater(lyricsWin.syncPosition) }
+        function onVirtualXChanged() { Qt.callLater(lyricsWin.syncPosition) }
+        function onVirtualYChanged() { Qt.callLater(lyricsWin.syncPosition) }
+        function onDesktopAvailableWidthChanged() { Qt.callLater(lyricsWin.syncPosition) }
+        function onDesktopAvailableHeightChanged() { Qt.callLater(lyricsWin.syncPosition) }
+    }
+
+    Component.onCompleted: {
+        displayedLine = Core.lyricsCurrentLine || Core.lyricsStatusNote || ""
+        syncMediaPosMs = Core.mediaPositionMs
+        syncClockMs = Date.now()
+        WinSurface.configureShellWindow(lyricsWin, false, false)
+        WinSurface.registerShellLayer(lyricsWin, screenName, "lyrics")
+        geometryReady = true
+        syncPosition()
+        applyLayerMode()
+    }
+
+    Item {
+        anchors.fill: parent
+        clip: true
+
+        // =================================================================
+        // 1. COMPACT LYRICS PILL (Configurable Font Size + Scroll/Fade/Slide!)
+        // =================================================================
+        StyledRect {
+            id: pillRect
+            x: (lyricsWin.winW - width) * lyricsWin.horizontalAnchor
+            y: lyricsWin.geometryExpanded && lyricsWin.panelAbove ? lyricsWin.panelHeight + lyricsWin.panelGap : 0
+            // Grow immediately so a new long line never wraps at the previous narrow width.
+            readonly property int targetWidth: lyricsWin.expanded ? lyricsWin.panelWidth : lyricsWin.compactWidth
+            property real trailingWidth: targetWidth
+            width: Math.min(lyricsWin.layoutBounds.width, Math.max(targetWidth, trailingWidth))
+            height: lyricsWin.pillHeight
+            radius: Math.min(22, Math.round(height * 0.5))
+            color: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.darkMode ? 0.88 : 0.92)
+            border.width: 1
+            border.color: lyricsWin.expanded
+                          ? Theme.accent
+                          : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.44)
+
+            Behavior on trailingWidth { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 180 } }
+
+            Text {
+                id: measureTxt
+                visible: false
+                text: lyricsWin.displayedLine
+                textFormat: Text.PlainText
+                font.family: lyricsWin.fontForText(lyricsWin.displayedLine)
+                font.pixelSize: lyricsWin.pillFontSize
+                font.weight: Font.DemiBold
+            }
+
+            Text {
+                id: outgoingMeasureTxt
+                visible: false
+                text: lyricsWin.outgoingLine
+                textFormat: Text.PlainText
+                font.family: lyricsWin.fontForText(lyricsWin.outgoingLine)
+                font.pixelSize: lyricsWin.pillFontSize
+                font.weight: Font.DemiBold
+            }
+
+            FluentIcon {
+                id: noteIcon
+                anchors.left: parent.left
+                anchors.leftMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                glyph: "\uEC4F"
+                size: Math.max(13, Math.round(lyricsWin.pillFontSize * 0.95))
+                color: Theme.accent
+            }
+
+            Flickable {
+                id: pillText
+                anchors.left: noteIcon.right
+                anchors.leftMargin: 8
+                anchors.verticalCenter: parent.verticalCenter
+                // Wrap both lines once at the destination width, independent of the animated shell.
+                width: Math.max(1, (lyricsWin.expanded ? lyricsWin.panelWidth : pillRect.width)
+                                - noteIcon.width - chevron.width - 2 * (12 + 8))
+                height: Math.max(1, parent.height - 12)
+                contentWidth: width
+                contentHeight: Math.max(incomingText.height, lyricsWin.outgoingLine ? outgoingText.height : 0)
+                interactive: contentHeight > height
+                flickableDirection: Flickable.VerticalFlick
+                boundsBehavior: Flickable.StopAtBounds
+                clip: true
+                readonly property real travel: Math.max(24, Math.min(height, contentHeight) + 4)
+
+                Text {
+                    id: outgoingText
+                    width: pillText.width
+                    x: lyricsWin.animStyle === "slide" ? -lyricsWin.transitionProg * 36 : 0
+                    y: Math.max(0, (pillText.height - height) * 0.5)
+                       - (lyricsWin.animStyle === "scroll" ? lyricsWin.transitionProg * pillText.travel : 0)
+                    opacity: Math.max(0.0, 1.0 - lyricsWin.transitionProg * 1.4)
+                    visible: lyricsWin.outgoingLine.length > 0 && lyricsWin.transitionProg < 0.99
+                    text: lyricsWin.outgoingLine
+                    font: outgoingMeasureTxt.font
+                    color: lyricsWin.resolvedActiveColor
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                }
+
+                Text {
+                    id: incomingText
+                    width: pillText.width
+                    x: lyricsWin.animStyle === "slide" ? (1.0 - lyricsWin.transitionProg) * 36 : 0
+                    y: Math.max(0, (pillText.height - height) * 0.5)
+                       + (lyricsWin.animStyle === "scroll" ? (1.0 - lyricsWin.transitionProg) * pillText.travel : 0)
+                    opacity: lyricsWin.animStyle === "fade" ? lyricsWin.transitionProg : 0.25 + lyricsWin.transitionProg * 0.75
+                    text: lyricsWin.displayedLine
+                    onTextChanged: {
+                        pillText.cancelFlick()
+                        pillText.contentY = 0
+                    }
+                    font: measureTxt.font
+                    color: lyricsWin.resolvedActiveColor
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                }
+            }
+
+            FluentIcon {
+                id: chevron
+                anchors.right: parent.right
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                glyph: (lyricsWin.expanded !== lyricsWin.panelAbove) ? "\uE70E" : "\uE70D"
+                size: 9
+                color: Theme.textSecondary
+            }
+
+            TapHandler {
+                cursorShape: Qt.PointingHandCursor
+                onTapped: lyricsWin.toggleExpanded()
+            }
+        }
+
+        // =================================================================
+        // 2. EXPANDED FULL LYRICS KARAOKE TAB (ytm-rs / YASB Smooth Glow!)
+        // =================================================================
+        StyledRect {
+            id: lyricsPanel
+            visible: lyricsWin.geometryExpanded
+            enabled: lyricsWin.expanded
+            x: (lyricsWin.winW - width) * lyricsWin.horizontalAnchor
+            y: lyricsWin.panelAbove ? 0 : lyricsWin.pillHeight + lyricsWin.panelGap
+            width: lyricsWin.panelWidth
+            height: lyricsWin.panelHeight
+            radius: 18
+            color: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.darkMode ? 0.94 : 0.96)
+            border.width: 1
+            border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+            clip: true
+            opacity: lyricsWin.panelReveal
+
+            transform: Scale {
+                origin.x: lyricsWin.horizontalAnchor * lyricsPanel.width
+                origin.y: lyricsWin.panelAbove ? lyricsPanel.height : 0
+                xScale: Math.max(0.001, lyricsWin.panelReveal)
+                yScale: Math.max(0.001, lyricsWin.panelReveal)
+            }
+
+            focus: lyricsWin.expanded
+            Keys.onEscapePressed: {
+                lyricsWin.expanded = false
+            }
+
+            ColumnLayout {
+                id: panelLayout
+                anchors.fill: parent
+                anchors.margins: 14
+                spacing: 8
+
+                // Header: Song Title + Origin Badge + Mini Media Controls
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 9
+
+                    StyledRect {
+                        Layout.preferredWidth: 40
+                        Layout.preferredHeight: 40
+                        radius: 10
+                        color: Theme.surfaceContainerHigh
+
+                        RoundedImage {
+                            id: lyrArt
+                            anchors.fill: parent
+                            radius: 10
+                            cacheImage: false
+                            source: Core.hasMedia ? Core.mediaThumbnailUrl : ""
+                        }
+                        FluentIcon {
+                            anchors.centerIn: parent
+                            visible: lyrArt.status !== Image.Ready
+                            glyph: "\uEC4F"
+                            size: 16
+                            color: Theme.accent
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 1
+                        Text {
+                            Layout.fillWidth: true
+                            text: Core.mediaTitle || "Now Playing"
+                            font.pixelSize: 13
+                            font.bold: true
+                            color: Theme.textPrimary
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: (Core.mediaArtist || "")
+                                  + (Core.lyricsSource.length > 0 ? (" • " + Core.lyricsSource) : "")
+                                  + (lyricsWin.originLabel().length > 0 ? (" [" + lyricsWin.originLabel() + "]") : "")
+                            font.pixelSize: 10
+                            color: Theme.accent
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    Row {
+                        spacing: 4
+                        StyledRect {
+                            width: 26; height: 26; radius: 8; color: Theme.surfaceContainerHigh
+                            MediaGlyph { anchors.centerIn: parent; kind: "prev"; size: 12; color: Theme.textPrimary }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Core.mediaAction("prev") }
+                        }
+                        StyledRect {
+                            width: 30; height: 26; radius: 8; color: Theme.accent
+                            MediaGlyph { anchors.centerIn: parent; kind: Core.mediaPlaying ? "pause" : "play"; size: 13; color: Theme.textOnAccent }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Core.mediaAction("play_pause") }
+                        }
+                        StyledRect {
+                            width: 26; height: 26; radius: 8; color: Theme.surfaceContainerHigh
+                            MediaGlyph { anchors.centerIn: parent; kind: "next"; size: 12; color: Theme.textPrimary }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Core.mediaAction("next") }
+                        }
+                    }
+                }
+
+                // Multi-Source Switcher + Refresh + Manual .lrc Quick Actions
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 5
+
+                    Flickable {
+                        id: sourceStrip
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.preferredHeight: 24
+                        contentWidth: sourceRow.width
+                        contentHeight: height
+                        flickableDirection: Flickable.HorizontalFlick
+                        boundsBehavior: Flickable.StopAtBounds
+                        interactive: contentWidth > width
+                        clip: true
+                        readonly property string selectedId: Core.lyricsSourceId
+
+                        function revealSelection() {
+                            if (!lyricsWin.expanded || moving || width <= 0) return
+                            sourceRow.forceLayout()
+                            for (let i = 0; i < sourceButtons.count; ++i) {
+                                const button = sourceButtons.itemAt(i)
+                                if (!button || !button.active) continue
+                                if (button.x < contentX || button.width > width)
+                                    contentX = button.x
+                                else if (button.x + button.width > contentX + width)
+                                    contentX = button.x + button.width - width
+                                break
+                            }
+                        }
+                        onSelectedIdChanged: Qt.callLater(revealSelection)
+                        onWidthChanged: Qt.callLater(revealSelection)
+
+                        WheelHandler {
+                            target: null
+                            enabled: sourceStrip.interactive
+                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            onWheel: function(event) {
+                                const pixels = event.pixelDelta
+                                const angle = event.angleDelta
+                                const delta = pixels.y || pixels.x || (angle.y || angle.x) * 0.6
+                                sourceStrip.cancelFlick()
+                                sourceStrip.contentX = Math.max(0, Math.min(sourceStrip.contentWidth - sourceStrip.width,
+                                                                            sourceStrip.contentX - delta))
+                            }
+                        }
+
+                        // Providers arrive incrementally. Measure all buttons for exact scroll bounds.
+                        Row {
+                            id: sourceRow
+                            spacing: 5
+                            Repeater {
+                                id: sourceButtons
+                                model: Core.lyricsAvailableSources
+                                onModelChanged: Qt.callLater(sourceStrip.revealSelection)
+                                delegate: StyledRect {
+                                    id: sourceButton
+                                    required property var modelData
+                                    height: 22
+                                    width: srcTxt.implicitWidth + 14
+                                    radius: 7
+                                    readonly property bool active: modelData.id === sourceStrip.selectedId
+                                    color: active ? Theme.accent
+                                                  : (srcMa.containsMouse ? Theme.surfaceContainerHigh : Theme.surfaceContainer)
+                                    Text {
+                                        id: srcTxt
+                                        anchors.centerIn: parent
+                                        text: sourceButton.modelData.label
+                                        font.pixelSize: 10
+                                        font.bold: sourceButton.active
+                                        color: sourceButton.active ? Theme.textOnAccent : Theme.textSecondary
+                                    }
+                                    MouseArea {
+                                        id: srcMa
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: Core.selectLyricsSource(sourceButton.modelData.id)
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            parent: sourceStrip
+                            visible: sourceStrip.interactive
+                            anchors.bottom: parent.bottom
+                            x: sourceStrip.visibleArea.xPosition * sourceStrip.width
+                            width: sourceStrip.visibleArea.widthRatio * sourceStrip.width
+                            height: 2
+                            radius: 1
+                            color: Theme.textSecondary
+                            opacity: 0.6
+                        }
+                    }
+
+                    // Refresh Current Song Lyrics
+                    StyledRect {
+                        Layout.preferredWidth: 24; Layout.preferredHeight: 24; radius: 7
+                        color: lyrRefMa.containsMouse ? Theme.accent : Theme.surfaceContainerHigh
+                        FluentIcon { anchors.centerIn: parent; glyph: "\uE72C"; size: 11; color: lyrRefMa.containsMouse ? Theme.textOnAccent : Theme.textPrimary }
+                        MouseArea { id: lyrRefMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: Core.refreshLyrics() }
+                    }
+
+                    // Open Manual `.lrc` Folder
+                    StyledRect {
+                        Layout.preferredWidth: 24; Layout.preferredHeight: 24; radius: 7
+                        color: lyrManMa.containsMouse ? Theme.accent : Theme.surfaceContainerHigh
+                        FluentIcon { anchors.centerIn: parent; glyph: "\uE8B7"; size: 11; color: lyrManMa.containsMouse ? Theme.textOnAccent : Theme.textPrimary }
+                        MouseArea { id: lyrManMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: Core.openManualLyricsDir() }
+                    }
+
+                    // Delete Manual `.lrc`
+                    StyledRect {
+                        visible: Core.lyricsHasManualFile
+                        Layout.preferredWidth: 24; Layout.preferredHeight: 24; radius: 7
+                        color: lyrDelMa.containsMouse ? Theme.error : Theme.surfaceContainerHigh
+                        FluentIcon { anchors.centerIn: parent; glyph: "\uE74D"; size: 11; color: lyrDelMa.containsMouse ? Theme.background : Theme.error }
+                        MouseArea { id: lyrDelMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: Core.deleteManualLyrics() }
+                    }
+                }
+
+                // Status warning banner
+                StyledRect {
+                    visible: Core.lyricsStatusNote && Core.lyricsStatusNote.length > 0
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 28
+                    radius: 8
+                    color: Qt.rgba(Theme.warning.r, Theme.warning.g, Theme.warning.b, 0.18)
+                    Text {
+                        anchors.centerIn: parent
+                        text: Core.lyricsStatusNote
+                        font.pixelSize: 10
+                        font.bold: true
+                        color: Theme.warning
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 1
+                    color: Qt.rgba(Theme.outline.r, Theme.outline.g, Theme.outline.b, 0.30)
+                }
+
+                // Full Scrollable Karaoke Lyrics ListView (YouTube Music / ytm-rs smooth pacing!)
+                ListView {
+                    id: fullLyricsList
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    spacing: lyricsWin.lineSpacingVal
+                    model: Core.lyricsLines
+                    highlightRangeMode: ListView.StrictlyEnforceRange
+                    preferredHighlightBegin: height * 0.34
+                    preferredHighlightEnd: height * 0.56
+                    highlightMoveDuration: Math.max(320, Math.min(780, lyricsWin.animDuration + 240))
+                    highlightMoveVelocity: -1
+                    visible: lyricsWin.geometryExpanded
+
+                    function positionActiveLine() {
+                        const active = Core.lyricsActiveIndex
+                        if (!lyricsWin.expanded || active < 0 || active >= count) return
+                        // The hidden list has no viewport on first open. Settle it before seeking.
+                        panelLayout.ensurePolished()
+                        currentIndex = active
+                        forceLayout()
+                        positionViewAtIndex(active, ListView.SnapPosition)
+                    }
+
+                    delegate: Item {
+                        required property var modelData
+                        required property int index
+                        readonly property bool isCurrent: index === Core.lyricsActiveIndex
+                        readonly property bool isPast: index < Core.lyricsActiveIndex
+                        readonly property string lineFont: lyricsWin.fontForText(modelData.text)
+
+                        width: ListView.view.width
+                        height: Math.max(28, baseLyricTxt.implicitHeight + (isCurrent ? 12 : 4))
+
+                        Rectangle {
+                            visible: isCurrent
+                            anchors.fill: parent
+                            anchors.leftMargin: -4
+                            anchors.rightMargin: -4
+                            radius: 10
+                            color: Qt.rgba(lyricsWin.resolvedKaraokeColor.r, lyricsWin.resolvedKaraokeColor.g, lyricsWin.resolvedKaraokeColor.b, 0.13)
+                        }
+
+                        // Cached native RichText runs keep progress ticks from relaying out long lyrics every 50ms.
+                        Text {
+                            id: baseLyricTxt
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.leftMargin: 8
+                            anchors.rightMargin: 8
+                            textFormat: (isCurrent && lyricsWin.karaokeOn) ? Text.RichText : Text.PlainText
+                            text: (isCurrent && lyricsWin.karaokeOn)
+                                  ? lyricsWin.karaokeCacheHtml
+                                  : modelData.text
+                            wrapMode: Text.Wrap
+                            horizontalAlignment: lyricsWin.hAlign()
+                            font.family: parent.lineFont
+                            font.pixelSize: isCurrent ? lyricsWin.activeFontSize : lyricsWin.normalFontSize
+                            font.bold: isCurrent
+                            style: (isCurrent && lyricsWin.karaokeOn) ? Text.Outline : Text.Normal
+                            styleColor: Qt.rgba(lyricsWin.resolvedKaraokeColor.r, lyricsWin.resolvedKaraokeColor.g, lyricsWin.resolvedKaraokeColor.b, 0.22)
+                            color: isCurrent
+                                   ? lyricsWin.resolvedActiveColor
+                                   : (isPast
+                                      ? Qt.rgba(lyricsWin.resolvedNormalColor.r, lyricsWin.resolvedNormalColor.g, lyricsWin.resolvedNormalColor.b, lyricsWin.textAlpha * 0.50)
+                                      : Qt.rgba(lyricsWin.resolvedNormalColor.r, lyricsWin.resolvedNormalColor.g, lyricsWin.resolvedNormalColor.b, lyricsWin.textAlpha))
+                            Behavior on font.pixelSize { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

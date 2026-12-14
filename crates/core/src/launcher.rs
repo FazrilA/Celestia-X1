@@ -1,0 +1,650 @@
+//! Native Windows Application Indexer, Fuzzy Search, Inline Calculator, and Shell Launcher.
+
+use anyhow::{ensure, Context, Result};
+use celestia_protocol::ipc::AppEntry;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use tracing::info;
+use windows::core::{w, Interface, GUID, PCWSTR};
+use windows::Win32::Storage::FileSystem::SearchPathW;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+};
+use windows::Win32::UI::Shell::{
+    DoEnvironmentSubstW, FOLDERID_CommonPrograms, FOLDERID_CommonStartMenu, FOLDERID_Programs,
+    FOLDERID_StartMenu, IShellLinkW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
+    SHParseDisplayName, ShellExecuteExW, ShellLink, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let folder = OsString::from_wide(path.as_wide());
+        CoTaskMemFree(Some(path.0.cast()));
+        Some(folder.into())
+    }
+}
+
+pub struct AppIndexer {
+    shortcuts: Vec<AppEntry>,
+    builtins: Vec<AppEntry>,
+    launch_counts: HashMap<String, u32>,
+}
+
+impl AppIndexer {
+    pub fn new() -> Self {
+        // Programs can be redirected independently. Visit it first so its children
+        // keep their usual categories when we also scan the Start Menu root.
+        let mut roots = Vec::new();
+        for (menu, programs, env) in [
+            (FOLDERID_StartMenu, FOLDERID_Programs, "APPDATA"),
+            (
+                FOLDERID_CommonStartMenu,
+                FOLDERID_CommonPrograms,
+                "PROGRAMDATA",
+            ),
+        ] {
+            let root = known_folder(&menu).or_else(|| {
+                std::env::var_os(env)
+                    .map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu"))
+            });
+            roots.extend(
+                known_folder(&programs).or_else(|| root.as_ref().map(|p| p.join("Programs"))),
+            );
+            roots.extend(root);
+        }
+        Self::from_roots(roots)
+    }
+
+    fn from_roots(roots: Vec<PathBuf>) -> Self {
+        let mut shortcuts = Vec::new();
+        let mut visited = HashSet::new();
+        for root in roots {
+            scan_dir(&root, &root, &mut visited, &mut shortcuts);
+        }
+        shortcuts.sort_by_cached_key(|app| (app.name.to_lowercase(), app.path.clone()));
+        info!(
+            "App Launcher indexed {} Start Menu shortcuts",
+            shortcuts.len()
+        );
+
+        // Keep fallback commands searchable without mixing them into the shortcut list.
+        let mut builtins = Vec::new();
+        for (name, cmd, cat) in [
+            ("Terminal", "wt.exe", "System"),
+            ("PowerShell", "powershell.exe", "System"),
+            ("Task Manager", "taskmgr.exe", "System"),
+            ("Windows Settings", "ms-settings:", "System"),
+            ("File Explorer", "explorer.exe", "System"),
+            ("Notepad", "notepad.exe", "Accessories"),
+            ("Calculator", "calc.exe", "Accessories"),
+        ] {
+            if shortcuts
+                .iter()
+                .any(|app| app.name.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            builtins.push(AppEntry {
+                name: name.to_string(),
+                path: cmd.to_string(),
+                category: cat.to_string(),
+                is_calc: false,
+            });
+        }
+
+        Self {
+            shortcuts,
+            builtins,
+            launch_counts: HashMap::new(),
+        }
+    }
+
+    pub fn search(&self, raw_query: &str, match_limit: usize) -> Vec<AppEntry> {
+        let q = raw_query.trim();
+        if q.is_empty() {
+            return self.shortcuts.clone();
+        }
+        let mut results = Vec::new();
+
+        // 1. Inline calculator (supports `= 2+2` or direct math like `125 * 4`)
+        if let Some(calc_val) = eval_quick_math(q) {
+            results.push(AppEntry {
+                name: format!("= {calc_val}"),
+                path: format!("calc-result:{calc_val}"),
+                category: "Calculator".into(),
+                is_calc: true,
+            });
+        }
+
+        let ql = q.to_ascii_lowercase();
+        let mut scored: Vec<(i32, &AppEntry)> = Vec::new();
+
+        for app in self.shortcuts.iter().chain(&self.builtins) {
+            let nl = app.name.to_ascii_lowercase();
+            let cl = app.category.to_ascii_lowercase();
+            let freq_bonus = (self.launch_counts.get(&app.path).copied().unwrap_or(0) as i32) * 15;
+
+            let score = if nl == ql {
+                1000 + freq_bonus
+            } else if nl.starts_with(&ql) {
+                750 + freq_bonus - (nl.len() as i32)
+            } else if nl.contains(&ql) {
+                500 + freq_bonus - (nl.len() as i32)
+            } else if let Some(fuzzy) = fuzzy_subsequence_score(&nl, &ql) {
+                250 + fuzzy + freq_bonus
+            } else if cl.contains(&ql) {
+                120 + freq_bonus
+            } else {
+                continue;
+            };
+            scored.push((score, app));
+        }
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        results.extend(
+            scored
+                .into_iter()
+                .take(match_limit.saturating_sub(results.len()))
+                .map(|(_, a)| a.clone()),
+        );
+        results
+    }
+
+    pub fn launch(&mut self, path: &str) -> Result<()> {
+        self.launch_counted(path, false)
+    }
+
+    pub fn launch_as_admin(&mut self, path: &str) -> Result<()> {
+        self.launch_counted(path, true)
+    }
+
+    fn launch_counted(&mut self, path: &str, admin: bool) -> Result<()> {
+        if !path.trim().starts_with("calc-result:") {
+            shell_launch(path, admin)?;
+            *self.launch_counts.entry(path.to_string()).or_default() += 1;
+        }
+        Ok(())
+    }
+
+    pub fn open_file_location(&self, path: &str) -> Result<()> {
+        let (file, _) = launch_target(path)?;
+        let resolved = resolve_target_path(&file);
+        ensure!(Path::new(&resolved).exists(), "No local file to select");
+        let wide = to_wide(&resolved);
+        unsafe {
+            let mut item = std::ptr::null_mut();
+            SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut item, 0, None)?;
+            let result = SHOpenFolderAndSelectItems(item, None, 0);
+            CoTaskMemFree(Some(item.cast()));
+            result?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn launch_target(raw: &str) -> Result<(String, Option<&str>)> {
+    let raw = raw.trim();
+    ensure!(
+        !raw.is_empty() && !raw.contains(['\0', '\r', '\n']),
+        "Invalid launch target"
+    );
+    let (file, args) = if let Some(quoted) = raw.strip_prefix('"') {
+        let (file, tail) = quoted
+            .split_once('"')
+            .context("Missing closing quote in target")?;
+        ensure!(
+            !file.trim().is_empty() && (tail.is_empty() || tail.starts_with([' ', '\t'])),
+            "Invalid quoted target"
+        );
+        (file, tail)
+    } else {
+        // An actual file such as `Editor.exe copy.lnk` always wins over a command prefix.
+        let command = raw.split_once([' ', '\t']).filter(|(name, tail)| {
+            let path = Path::new(name);
+            (!name.contains(':') || path.is_absolute())
+                && name.to_ascii_lowercase().ends_with(".exe")
+                && !raw.starts_with(r"\\")
+                && (tail.contains(['"', ':']) || matches!(Path::new(raw).try_exists(), Ok(false)))
+        });
+        command.unwrap_or((raw, ""))
+    };
+    let args = args.trim_start();
+    ensure!(
+        !file.contains('"'),
+        "Quote the executable path separately from its arguments"
+    );
+    if file.eq_ignore_ascii_case("explorer.exe") {
+        let arg = args
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(args);
+        let lower = arg.to_ascii_lowercase();
+        let prefix = r"shell:appsfolder\";
+        if lower.starts_with(r"shell:appsfolder\steam://") {
+            return Ok((arg[prefix.len()..].to_owned(), None));
+        }
+        if lower.starts_with("steam://") {
+            return Ok((arg.to_owned(), None));
+        }
+    }
+    let file = if file.eq_ignore_ascii_case("taskmgr") || file.eq_ignore_ascii_case("taskmgr.exe") {
+        r"%SystemRoot%\System32\Taskmgr.exe"
+    } else {
+        file
+    };
+    let file = if file.contains('%') && (file.starts_with('%') || Path::new(file).is_absolute()) {
+        let mut buf = to_wide(file);
+        ensure!(buf.len() <= 32768, "Launch target too long");
+        buf.resize(32768, 0);
+        ensure!(
+            unsafe { DoEnvironmentSubstW(&mut buf) } >> 16 != 0,
+            "Cannot expand target path"
+        );
+        let len = buf
+            .iter()
+            .position(|&c| c == 0)
+            .context("Invalid expanded path")?;
+        let expanded = String::from_utf16(&buf[..len])?;
+        ensure!(
+            !expanded.trim().is_empty() && !expanded.contains(['"', '\r', '\n']),
+            "Invalid expanded target"
+        );
+        expanded
+    } else {
+        file.to_owned()
+    };
+    Ok((file, (!args.is_empty()).then_some(args)))
+}
+
+pub(crate) fn shell_launch(raw: &str, admin: bool) -> Result<()> {
+    let (file, args) = launch_target(raw)?;
+    let target = to_wide(&file);
+    let parameters = args.map(to_wide);
+    // Leave links intact so Windows applies their arguments, Start In, show state and activation.
+    let path = Path::new(&file);
+    let directory = if path.is_absolute() && file.to_ascii_lowercase().ends_with(".exe") {
+        path.parent().and_then(Path::to_str).map(to_wide)
+    } else {
+        None
+    };
+    let mut execute = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: if admin { w!("runas") } else { PCWSTR::null() },
+        lpFile: PCWSTR(target.as_ptr()),
+        lpParameters: parameters
+            .as_ref()
+            .map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
+        lpDirectory: directory
+            .as_ref()
+            .map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut execute)? };
+    Ok(())
+}
+
+pub(crate) fn resolve_target_path(path: &str) -> String {
+    // 1. If it's a .lnk shortcut, resolve its actual target .exe via COM IShellLinkW
+    if path.to_ascii_lowercase().ends_with(".lnk") {
+        unsafe {
+            if let Ok(link) =
+                CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            {
+                if let Ok(pf) = link.cast::<IPersistFile>() {
+                    let wide = to_wide(path);
+                    if pf.Load(PCWSTR(wide.as_ptr()), STGM_READ).is_ok() {
+                        let mut buf = [0u16; 520];
+                        if link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_ok() {
+                            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                            let target = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+                            if !target.is_empty() && Path::new(&target).exists() {
+                                return target;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. If it's a bare executable like "taskmgr.exe" or "notepad.exe", resolve via SearchPathW
+    if !path.contains('\\') && !path.contains('/') {
+        let wide = to_wide(path);
+        let ext = to_wide(".exe");
+        let mut buf = [0u16; 520];
+        unsafe {
+            let len = SearchPathW(
+                PCWSTR::null(),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR(ext.as_ptr()),
+                Some(&mut buf),
+                None,
+            );
+            if len > 0 && (len as usize) < buf.len() {
+                return String::from_utf16_lossy(&buf[..len as usize]);
+            }
+        }
+    }
+
+    path.to_string()
+}
+
+fn scan_dir(root: &Path, dir: &Path, visited: &mut HashSet<String>, out: &mut Vec<AppEntry>) {
+    if !visited.insert(dir.to_string_lossy().to_lowercase()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            scan_dir(root, &path, visited, out);
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !kind.is_file() || !(ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let category = dir
+            .strip_prefix(root)
+            .ok()
+            .and_then(|rel| rel.components().next())
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Application".into());
+        out.push(AppEntry {
+            name: stem.to_string(),
+            path: path.to_string_lossy().into_owned(),
+            category,
+            is_calc: false,
+        });
+    }
+}
+
+fn fuzzy_subsequence_score(haystack: &str, needle: &str) -> Option<i32> {
+    let mut hi = haystack.chars();
+    let mut matched_bonus = 0i32;
+    for nc in needle.chars() {
+        let mut found = false;
+        let mut skips = 0i32;
+        for hc in hi.by_ref() {
+            if hc == nc {
+                found = true;
+                break;
+            }
+            skips += 1;
+        }
+        if !found {
+            return None;
+        }
+        matched_bonus += (10 - skips.min(9)).max(1);
+    }
+    Some(matched_bonus)
+}
+
+/// Safe recursive-descent arithmetic evaluator (`+`, `-`, `*`, `/`, `(`, `)`) for quick launcher math.
+fn eval_quick_math(raw: &str) -> Option<String> {
+    let expr = raw.trim().strip_prefix('=').unwrap_or(raw).trim();
+    if expr.is_empty() {
+        return None;
+    }
+    let has_op = expr.chars().any(|c| matches!(c, '+' | '-' | '*' | '/'));
+    let has_digit = expr.chars().any(|c| c.is_ascii_digit());
+    if !has_op || !has_digit {
+        return None;
+    }
+    if !expr
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '(' | ')' | '.' | ' '))
+    {
+        return None;
+    }
+
+    let bytes = expr.as_bytes();
+    let mut pos = 0usize;
+    let val = parse_expr(bytes, &mut pos)?;
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() || !val.is_finite() {
+        return None;
+    }
+
+    if (val - val.round()).abs() < 1e-9 {
+        Some(format!("{}", val.round() as i64))
+    } else {
+        Some(
+            format!("{val:.4}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string(),
+        )
+    }
+}
+
+fn skip_ws(b: &[u8], p: &mut usize) {
+    while *p < b.len() && b[*p] == b' ' {
+        *p += 1;
+    }
+}
+
+fn parse_expr(b: &[u8], p: &mut usize) -> Option<f64> {
+    let mut lhs = parse_term(b, p)?;
+    loop {
+        skip_ws(b, p);
+        if *p >= b.len() {
+            break;
+        }
+        match b[*p] {
+            b'+' => {
+                *p += 1;
+                lhs += parse_term(b, p)?;
+            }
+            b'-' => {
+                *p += 1;
+                lhs -= parse_term(b, p)?;
+            }
+            _ => break,
+        }
+    }
+    Some(lhs)
+}
+
+fn parse_term(b: &[u8], p: &mut usize) -> Option<f64> {
+    let mut lhs = parse_factor(b, p)?;
+    loop {
+        skip_ws(b, p);
+        if *p >= b.len() {
+            break;
+        }
+        match b[*p] {
+            b'*' => {
+                *p += 1;
+                lhs *= parse_factor(b, p)?;
+            }
+            b'/' => {
+                *p += 1;
+                let rhs = parse_factor(b, p)?;
+                if rhs.abs() < 1e-12 {
+                    return None;
+                }
+                lhs /= rhs;
+            }
+            _ => break,
+        }
+    }
+    Some(lhs)
+}
+
+fn parse_factor(b: &[u8], p: &mut usize) -> Option<f64> {
+    skip_ws(b, p);
+    if *p >= b.len() {
+        return None;
+    }
+    if b[*p] == b'-' {
+        *p += 1;
+        return Some(-parse_factor(b, p)?);
+    }
+    if b[*p] == b'(' {
+        *p += 1;
+        let v = parse_expr(b, p)?;
+        skip_ws(b, p);
+        if *p < b.len() && b[*p] == b')' {
+            *p += 1;
+            return Some(v);
+        }
+        return None;
+    }
+    let start = *p;
+    while *p < b.len() && (b[*p].is_ascii_digit() || b[*p] == b'.') {
+        *p += 1;
+    }
+    if *p == start {
+        return None;
+    }
+    std::str::from_utf8(&b[start..*p]).ok()?.parse::<f64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_shell_targets_and_argument_boundaries() {
+        for target in [
+            r"C:\Program Files\My App\app.exe",
+            r"C:\Start Menu\My App.lnk",
+            r"C:\Start Menu\A & B.url",
+            r"shell:AppsFolder\Vendor.App_123!App",
+            "ms-settings:network-status",
+            "https://example.org/a.exe?q=%20&b=two",
+            "wt.exe",
+        ] {
+            assert_eq!(launch_target(target).unwrap(), (target.into(), None));
+        }
+        assert_eq!(
+            launch_target(r#""C:\Program Files\App.exe" --open "a & b"  """#).unwrap(),
+            (
+                r"C:\Program Files\App.exe".into(),
+                Some(r#"--open "a & b"  """#)
+            )
+        );
+        assert_eq!(
+            launch_target(r#"wt.exe -d "C:\My Folder""#).unwrap(),
+            ("wt.exe".into(), Some(r#"-d "C:\My Folder""#))
+        );
+        assert_eq!(
+            launch_target(r"explorer.exe shell:AppsFolder\Vendor!App").unwrap(),
+            ("explorer.exe".into(), Some(r"shell:AppsFolder\Vendor!App"))
+        );
+        assert_eq!(
+            launch_target(r#"Explorer.EXE "shell:AppsFolder\steam://rungameid/730""#).unwrap(),
+            ("steam://rungameid/730".into(), None)
+        );
+        let expected =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\Taskmgr.exe");
+        for raw in [
+            "taskmgr",
+            "TASKMGR.EXE",
+            r"%SystemRoot%\System32\Taskmgr.exe",
+        ] {
+            assert_eq!(Path::new(&launch_target(raw).unwrap().0), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_and_calculator_targets_do_not_count() {
+        let mut index = AppIndexer::from_roots(vec![]);
+        for input in [" ", "a\0b", "\"missing", "\"\"", "\"app.exe\"oops"] {
+            assert!(index.launch(input).is_err());
+            assert!(index.launch_as_admin(input).is_err());
+        }
+        index.launch("calc-result:5").unwrap();
+        index.launch_as_admin("calc-result:5").unwrap();
+        let missing = std::env::temp_dir()
+            .join(format!("celestia-missing-{}", std::process::id()))
+            .join("missing.exe");
+        assert!(!missing.exists());
+        assert!(index.launch(missing.to_str().unwrap()).is_err());
+        assert!(index.launch_counts.is_empty());
+    }
+
+    #[test]
+    fn blank_search_lists_every_shortcut_once_across_both_menus() {
+        let base = std::env::temp_dir().join(format!("celestia-launcher-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let ambiguous = base.join("Editor.exe copy.lnk");
+        fs::write(&ambiguous, []).unwrap();
+        let raw = ambiguous.to_str().unwrap();
+        assert_eq!(launch_target(raw).unwrap(), (raw.into(), None));
+        let user = base.join("user");
+        let shared = base.join("shared");
+        let nested = shared.join(r"Programs\Vendor\Tools");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(user.join("Programs")).unwrap();
+        let mut paths = vec![
+            user.join("Quick Help.LNK"),
+            user.join(r"Programs\Editor.lnk"),
+            nested.join("Editor.lnk"),
+            shared.join("Zebra.Url"),
+        ];
+        paths.extend((0..20).map(|i| nested.join(format!("App {i:02}.lnk"))));
+        for path in &paths {
+            fs::write(path, []).unwrap();
+        }
+        fs::write(nested.join("desktop.ini"), []).unwrap();
+        let mut index = AppIndexer::from_roots(vec![
+            user.join("Programs"),
+            user,
+            shared.join("Programs"),
+            shared,
+        ]);
+        fs::remove_dir_all(base).unwrap();
+        let editor = paths[1].to_string_lossy().into_owned();
+        index.launch_counts.insert(editor.clone(), 1);
+
+        for query in ["", "  \t"] {
+            let items = index.search(query, 8);
+            assert_eq!(items.len(), paths.len());
+            assert_eq!(items.first().unwrap().name, "App 00");
+            assert_eq!(items.last().unwrap().name, "Zebra");
+            assert!(paths
+                .iter()
+                .all(|p| items.iter().any(|a| Path::new(&a.path) == p)));
+        }
+        assert_eq!(index.search("App", 8).len(), 8);
+        assert_eq!(index.search("Editor", 8)[0].path, editor);
+        assert_eq!(index.search("Editor", 8)[1].category, "Vendor");
+        assert_eq!(index.search("qhlp", 8)[0].name, "Quick Help");
+        assert_eq!(index.search("zebra", 8)[0].path, paths[3].to_string_lossy());
+    }
+
+    #[test]
+    fn fallback_commands_and_calculator_remain_searchable() {
+        let index = AppIndexer::from_roots(vec![]);
+        assert!(index.search("", 8).is_empty());
+        assert_eq!(index.search("notepad", 8)[0].path, "notepad.exe");
+        let result = index.search("= 2 + 3", 8);
+        assert!(result[0].is_calc);
+        assert_eq!(result[0].path, "calc-result:5");
+    }
+}
