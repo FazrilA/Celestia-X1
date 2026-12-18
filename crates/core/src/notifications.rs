@@ -15,15 +15,16 @@
 use celestia_protocol::ipc::{NotificationActionItem, NotificationItem};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use windows::core::{IUnknown, Interface, GUID, HRESULT, HSTRING, PCSTR, PCWSTR};
 use windows::ApplicationModel::AppInfo;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
 use windows::Win32::System::Com::{
     CLSIDFromString, CoCreateInstance, CoInitializeEx, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED,
 };
@@ -33,7 +34,10 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, REG_SZ,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, EnumWindows, GetForegroundWindow, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, ASFW_ANY, SW_SHOWNORMAL,
+};
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
@@ -400,6 +404,8 @@ fn handle_cmd(
                     &item.launch,
                     &item.activation_type,
                     &[],
+                    &item.app,
+                    true,
                 );
                 if !ok {
                     show_app_fallback(&item.aumid);
@@ -441,8 +447,14 @@ fn handle_cmd(
                     arguments
                 };
                 let inputs = [(effective_input_id.as_str(), text.as_str())];
-                let ok =
-                    activate_toast_with_inputs(&item.aumid, &effective_args, "background", &inputs);
+                let ok = activate_toast_with_inputs(
+                    &item.aumid,
+                    &effective_args,
+                    "background",
+                    &inputs,
+                    &item.app,
+                    false,
+                );
                 if !ok {
                     // Fallback: bring app to foreground if COM activator was unavailable (e.g. UWP background-only task)
                     show_app_fallback(&item.aumid);
@@ -478,8 +490,14 @@ fn handle_cmd(
                 } else {
                     activation_type.as_str()
                 };
-                let ok =
-                    activate_toast_with_inputs(&item.aumid, &effective_args, effective_type, &[]);
+                let ok = activate_toast_with_inputs(
+                    &item.aumid,
+                    &effective_args,
+                    effective_type,
+                    &[],
+                    &item.app,
+                    false,
+                );
                 if !ok && effective_type != "background" {
                     show_app_fallback(&item.aumid);
                 }
@@ -1118,12 +1136,97 @@ fn reg_read_sz(hkey: HKEY, val_name: &str) -> Option<String> {
     }
 }
 
+fn normalize_app_identity(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_vscode_identity(app_name: &str, aumid: &str, exe_name: &str) -> bool {
+    let app = normalize_app_identity(app_name);
+    let id = normalize_app_identity(aumid);
+    let exe = exe_name.to_ascii_lowercase();
+    (app.contains("visualstudiocode") || id.contains("visualstudiocode"))
+        && matches!(exe.as_str(), "code" | "code - insiders" | "code-insiders")
+}
+
+fn activate_existing_app_window(app_name: &str, aumid: &str) -> bool {
+    struct Context {
+        app_name: String,
+        aumid: String,
+        foreground: HWND,
+        first: HWND,
+        foreground_match: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Context);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut title = [0u16; 256];
+        if GetWindowTextW(hwnd, &mut title) == 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+            return BOOL(1);
+        }
+        let Some((exe_name, _, _)) = crate::running_apps::process_identity_for_pid(pid) else {
+            return BOOL(1);
+        };
+        if !is_vscode_identity(&ctx.app_name, &ctx.aumid, &exe_name) {
+            return BOOL(1);
+        }
+        if ctx.first.0.is_null() {
+            ctx.first = hwnd;
+        }
+        if hwnd == ctx.foreground {
+            ctx.foreground_match = hwnd;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Context {
+        app_name: app_name.to_string(),
+        aumid: aumid.to_string(),
+        foreground: unsafe { GetForegroundWindow() },
+        first: HWND::default(),
+        foreground_match: HWND::default(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut ctx as *mut Context as *mut c_void as isize),
+        );
+    }
+    let target = if ctx.foreground_match.0.is_null() {
+        ctx.first
+    } else {
+        ctx.foreground_match
+    };
+    if target.0.is_null() {
+        return false;
+    }
+    crate::running_apps::activate_window(target.0 as usize as u64);
+    true
+}
+
 fn activate_toast_with_inputs(
     aumid: &str,
     launch: &str,
     activation_type: &str,
     user_inputs: &[(&str, &str)],
+    app_name: &str,
+    prefer_existing_window: bool,
 ) -> bool {
+    if prefer_existing_window && activate_existing_app_window(app_name, aumid) {
+        return true;
+    }
+
     if activation_type != "background" {
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -1304,6 +1407,7 @@ fn friendly_aumid_name(aumid: &str) -> String {
     if lower.contains("discord") {
         return "Discord".into();
     }
+
     if lower.contains("telegram") {
         return "Telegram".into();
     }
@@ -1325,6 +1429,27 @@ fn friendly_aumid_name(aumid: &str) -> String {
         "Windows".into()
     } else {
         clean.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_vscode_identity;
+
+    #[test]
+    fn vscode_notification_matches_only_vscode_processes() {
+        assert!(is_vscode_identity(
+            "Visual Studio Code",
+            "Microsoft.VisualStudioCode",
+            "Code"
+        ));
+        assert!(is_vscode_identity(
+            "Visual Studio Code - Insiders",
+            "",
+            "Code - Insiders"
+        ));
+        assert!(!is_vscode_identity("Visual Studio Code", "", "CodeHelper"));
+        assert!(!is_vscode_identity("Other App", "", "Code"));
     }
 }
 

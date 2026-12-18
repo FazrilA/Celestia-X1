@@ -145,7 +145,7 @@ Window {
             WinSurface.enforceZOrder()
         } else {
             popupReplyInput.focus = false
-            notifGpuReleaseTimer.restart()
+            if (Core.lowMemoryRenderLoop) notifGpuReleaseTimer.restart()
         }
     }
 
@@ -161,7 +161,7 @@ Window {
         interval: 2500
         repeat: false
         onTriggered: {
-            if (!notifWin.visible && !notifWin.expanded) {
+            if (Core.lowMemoryRenderLoop && !notifWin.visible && !notifWin.expanded) {
                 WinSurface.releaseWindowResources(notifWin)
             }
         }

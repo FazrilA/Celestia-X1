@@ -65,6 +65,7 @@ qt_add_qml_module(celestia_ui
         qml/components/RoundedSurface.qml
         qml/components/SurfaceLayout.js
         qml/components/Bluetooth.js
+        qml/components/BatteryGlyph.js
         qml/components/ScrollingTitle.qml
         qml/components/PresentationSettingsView.qml
         qml/components/X1WidgetVisual.qml

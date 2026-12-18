@@ -96,7 +96,7 @@ Window {
         if (isMedia) {
             if (mediaStyle === "poster") return 276
             if (mediaStyle === "material3") return 140
-            if (mediaStyle === "vinyl") return 124
+            if (mediaStyle === "vinyl") return 144
             return 104
         }
         if (isSystem) {
@@ -115,6 +115,9 @@ Window {
     property double mediaSyncPosMs: 0
     property double mediaSyncClockMs: 0
     property double mediaLivePosMs: 0
+    property bool mediaSeeking: false
+    property real mediaSeekProgress: 0.0
+    property int mediaSeekTargetMs: 0
     property real wavePhase: 0
 
     function formatMmSs(ms) {
@@ -127,7 +130,45 @@ Window {
     readonly property real mediaProgressRatio: {
         const dur = Core.mediaDurationMs || 0
         if (!Core.hasMedia || dur <= 0) return 0.0
+        if (mediaSeeking) return Math.max(0.0, Math.min(1.0, mediaSeekProgress))
         return Math.max(0.0, Math.min(1.0, mediaLivePosMs / dur))
+    }
+
+    component MediaSeekArea: MouseArea {
+        hoverEnabled: true
+        enabled: Core.hasMedia && Core.mediaDurationMs > 0
+        cursorShape: Qt.PointingHandCursor
+
+        function updateSeek(mouse) {
+            widgetWin.mediaSeekProgress = Math.max(0.0, Math.min(1.0, mouse.x / Math.max(1, width)))
+        }
+
+        onPressed: function(mouse) {
+            widgetWin.mediaSeeking = true
+            updateSeek(mouse)
+        }
+        onPositionChanged: function(mouse) {
+            if (pressed) updateSeek(mouse)
+        }
+        onReleased: function(mouse) {
+            updateSeek(mouse)
+            widgetWin.mediaSeekTargetMs = Math.round(widgetWin.mediaSeekProgress * Core.mediaDurationMs)
+            Core.mediaSeek(widgetWin.mediaSeekTargetMs)
+            mediaSeekCommitTimer.restart()
+        }
+        onCanceled: widgetWin.finishMediaSeek()
+    }
+
+    function finishMediaSeek() {
+        mediaSeekCommitTimer.stop()
+        mediaSeeking = false
+    }
+
+    Timer {
+        id: mediaSeekCommitTimer
+        interval: 2200
+        repeat: false
+        onTriggered: widgetWin.finishMediaSeek()
     }
 
     Timer {
@@ -334,18 +375,28 @@ Window {
             if (widgetWin.isClock) {
                 widgetWin.syncFromMeta()
             }
-            widgetWin.repaintCanvases()
         }
         function onMediaChanged() {
             if (widgetWin.isMedia) {
-                widgetWin.mediaSyncPosMs = Core.mediaPositionMs
-                widgetWin.mediaSyncClockMs = Date.now()
-                widgetWin.mediaLivePosMs = Core.mediaPositionMs
+                if (widgetWin.mediaSeeking) {
+                    widgetWin.mediaLivePosMs = Core.mediaPositionMs
+                    widgetWin.mediaSyncPosMs = Core.mediaPositionMs
+                    widgetWin.mediaSyncClockMs = Date.now()
+                    if (Math.abs(Core.mediaPositionMs - widgetWin.mediaSeekTargetMs) <= 750) {
+                        widgetWin.finishMediaSeek()
+                    }
+                } else {
+                    widgetWin.mediaSyncPosMs = Core.mediaPositionMs
+                    widgetWin.mediaSyncClockMs = Date.now()
+                    widgetWin.mediaLivePosMs = Core.mediaPositionMs
+                }
             }
         }
         function onClockChanged() {
-            if (widgetWin.visible && !Core.gamingModeActive && widgetWin.isClock && widgetWin.clockStyle === "analog")
-                analogCanvas.requestPaint()
+            if (widgetWin.visible && !Core.gamingModeActive && widgetWin.isClock) {
+                if (widgetWin.clockStyle === "cookie") cookieCanvas.requestPaint()
+                if (widgetWin.clockStyle === "analog") analogCanvas.requestPaint()
+            }
         }
         function onPerfChanged() {
             if (widgetWin.visible && !Core.gamingModeActive && widgetWin.isSystem && widgetWin.systemStyle === "gauges")
@@ -1242,7 +1293,7 @@ Window {
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: 10
+                anchors.margins: 12
                 spacing: 8
 
                 RowLayout {
@@ -1367,6 +1418,7 @@ Window {
             // Full-bleed GPU SDF Rounded Album Art Background!
             RoundedImage {
                 id: posterArt
+                imageScale: widgetWin.liveScale
                 anchors.fill: parent
                 radius: 34
                 cacheImage: false
@@ -1468,18 +1520,24 @@ Window {
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 4
-                    Rectangle {
+                    Item {
                         Layout.fillWidth: true
-                        height: 4
-                        radius: 2
-                        color: Qt.rgba(1, 1, 1, 0.28)
+                        Layout.preferredHeight: 18
                         Rectangle {
-                            width: parent.width * widgetWin.mediaProgressRatio
-                            height: parent.height
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width
+                            height: 4
                             radius: 2
-                            color: "#FFFFFF"
-                            Behavior on width { NumberAnimation { duration: 220 } }
+                            color: Qt.rgba(1, 1, 1, 0.28)
+                            Rectangle {
+                                width: parent.width * widgetWin.mediaProgressRatio
+                                height: parent.height
+                                radius: 2
+                                color: "#FFFFFF"
+                                Behavior on width { NumberAnimation { duration: 220 } }
+                            }
                         }
+                        MediaSeekArea { anchors.fill: parent }
                     }
                     RowLayout {
                         Layout.fillWidth: true
@@ -1581,6 +1639,7 @@ Window {
                         radius: 16
                         color: Theme.surfaceContainerHigh
                         RoundedImage {
+                            imageScale: widgetWin.liveScale
                             id: m3Art
                             anchors.fill: parent
                             radius: 16
@@ -1652,18 +1711,24 @@ Window {
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Core.mediaAction("prev") }
                     }
 
-                    Rectangle {
+                    Item {
                         Layout.fillWidth: true
-                        height: 6
-                        radius: 3
-                        color: Theme.surfaceContainerHigh
+                        Layout.preferredHeight: 18
                         Rectangle {
-                            width: parent.width * widgetWin.mediaProgressRatio
-                            height: parent.height
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width
+                            height: 6
                             radius: 3
-                            color: Theme.accent
-                            Behavior on width { NumberAnimation { duration: 220 } }
+                            color: Theme.surfaceContainerHigh
+                            Rectangle {
+                                width: parent.width * widgetWin.mediaProgressRatio
+                                height: parent.height
+                                radius: 3
+                                color: Theme.accent
+                                Behavior on width { NumberAnimation { duration: 220 } }
+                            }
                         }
+                        MediaSeekArea { anchors.fill: parent }
                     }
 
                     Text {
@@ -1688,7 +1753,7 @@ Window {
         RowLayout {
             visible: widgetWin.isMedia && widgetWin.mediaStyle === "vinyl"
             anchors.fill: parent
-            anchors.margins: 12
+            anchors.margins: 10
             spacing: 12
 
             Item {
@@ -1732,6 +1797,7 @@ Window {
 
                         // Spinning circular album art center label
                         RoundedImage {
+                            imageScale: widgetWin.liveScale
                             id: vinylArt
                             anchors.centerIn: parent
                             width: 48
@@ -1794,23 +1860,46 @@ Window {
                     elide: Text.ElideRight
                 }
 
-                Rectangle {
+                Item {
                     Layout.fillWidth: true
                     Layout.topMargin: 2
-                    height: 3
-                    radius: 1.5
-                    color: Theme.surfaceContainerHigh
+                    Layout.preferredHeight: 18
                     Rectangle {
-                        width: parent.width * widgetWin.mediaProgressRatio
-                        height: parent.height
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width
+                        height: 3
                         radius: 1.5
-                        color: Theme.accent
+                        color: Theme.surfaceContainerHigh
+                        Rectangle {
+                            width: parent.width * widgetWin.mediaProgressRatio
+                            height: parent.height
+                            radius: 1.5
+                            color: Theme.accent
+                        }
+                    }
+                    MediaSeekArea { anchors.fill: parent }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        text: widgetWin.formatMmSs(widgetWin.mediaSeeking ? widgetWin.mediaSeekTargetMs : widgetWin.mediaLivePosMs)
+                        font.pixelSize: 9
+                        color: Theme.textSecondary
+                    }
+                    Item { Layout.fillWidth: true }
+                    Text {
+                        text: Core.mediaDurationMs > 0 ? widgetWin.formatMmSs(Core.mediaDurationMs) : "--:--"
+                        font.pixelSize: 9
+                        color: Theme.textSecondary
                     }
                 }
 
-                Row {
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.bottomMargin: 4
                     spacing: 6
-                    topPadding: 3
                     StyledRect {
                         width: 26; height: 24; radius: 12; color: Theme.surfaceContainerHigh
                         MediaGlyph { anchors.centerIn: parent; kind: "prev"; size: 11; color: Theme.textPrimary }
@@ -1848,6 +1937,7 @@ Window {
                 border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35)
 
                 RoundedImage {
+                    imageScale: widgetWin.liveScale
                     id: desktopAlbumArt
                     anchors.fill: parent
                     anchors.margins: 1

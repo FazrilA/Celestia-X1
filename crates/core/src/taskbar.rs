@@ -227,16 +227,27 @@ impl TaskbarGuard {
         if self.hook_thread_id.is_some() {
             return;
         }
+        let explorer_pid = find_explorer_primary_tray()
+            .map(|hwnd| {
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                }
+                pid
+            })
+            .unwrap_or(0);
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         std::thread::spawn(move || unsafe {
             let tid = windows::Win32::System::Threading::GetCurrentThreadId();
             let _ = tx.send(tid);
+            // Scope hook to explorer.exe PID so scrolling/moving windows in other apps (Task Manager,
+            // browsers, games) never wakes this hook thread.
             let h1 = SetWinEventHook(
                 EVENT_OBJECT_SHOW,
                 EVENT_OBJECT_SHOW,
                 None,
                 Some(taskbar_winevent_proc),
-                0,
+                explorer_pid,
                 0,
                 WINEVENT_OUTOFCONTEXT,
             );
@@ -245,7 +256,7 @@ impl TaskbarGuard {
                 EVENT_OBJECT_LOCATIONCHANGE,
                 None,
                 Some(taskbar_winevent_proc),
-                0,
+                explorer_pid,
                 0,
                 WINEVENT_OUTOFCONTEXT,
             );
@@ -412,7 +423,27 @@ impl TaskbarGuard {
             }
         }
         if let Some(mut child) = self.watchdog_child.take() {
-            let _ = child.wait();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Ok(None) => {
+                        warn!("Watchdog did not exit after release; terminating it before taskbar restore");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Err(err) => {
+                        warn!(%err, "Could not observe watchdog exit; terminating it before taskbar restore");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
         }
 
         restore_windows_taskbar(self.original_state);

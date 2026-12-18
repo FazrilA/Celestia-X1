@@ -50,14 +50,6 @@ impl WallpaperThemeEngine {
         self.cached_palette.clone()
     }
 
-    pub fn smart_clock_anchor(&self) -> (f32, f32, bool) {
-        (
-            self.smart_clock_x_norm,
-            self.smart_clock_y_norm,
-            self.smart_clock_on_light,
-        )
-    }
-
     /// Non-blocking check: returns `Some(ThemeConfig)` if extraction should run asynchronously,
     /// without blocking the core startup or main tick loop.
     pub fn check_needs_refresh(

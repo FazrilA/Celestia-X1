@@ -16,5 +16,5 @@ public:
 
 private:
     QMutex m_mutex;
-    QCache<QString, QImage> m_cache{256};
+    QCache<QString, QImage> m_cache{16 * 1024 * 1024};
 };

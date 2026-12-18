@@ -2,6 +2,8 @@ import QtQuick
 import QtQuick.Layouts
 import CelestiaUI
 import "../components/Bluetooth.js" as Bluetooth
+import "../components/BatteryGlyph.js" as BatteryGlyph
+import "../components/SurfaceLayout.js" as SurfaceLayout
 
 // Interactive 4-Edge Modular Bar (Left / Right / Top / Bottom):
 // - 100% Data-Driven 3-Section Layout (Top/Left, Center, Bottom/Right) with free widget reordering
@@ -163,6 +165,9 @@ Window {
     property bool tooltipShowDot: false
     property real tooltipAnchorCoord: 0
     property bool tooltipShown: false
+    property var avoidRects: []
+    readonly property var tooltipBaseRect: trayTooltipWin ? trayTooltipWin.baseScreenRect
+                                                          : ({ x: 0, y: 0, width: 0, height: 0 })
 
     readonly property var fallbackLayout: [
         { id: "x1", section: "top", visible: true },
@@ -490,18 +495,7 @@ Window {
     }
 
     function batteryGlyph(pct, charging) {
-        if (charging) {
-            if (pct >= 90) return "\uEBB5"
-            if (pct >= 70) return "\uEBB3"
-            if (pct >= 50) return "\uEBB0"
-            if (pct >= 25) return "\uEBAD"
-            return "\uEBAB"
-        }
-        if (pct >= 90) return "\uE83F"
-        if (pct >= 70) return "\uE85A"
-        if (pct >= 50) return "\uE856"
-        if (pct >= 25) return "\uE853"
-        return "\uE850"
+        return BatteryGlyph.glyph(pct, charging)
     }
 
     function volumeGlyph(pct, muted) {
@@ -603,6 +597,7 @@ Window {
     // =========================================================================
     Window {
         id: trayTooltipWin
+        objectName: "barTooltipWindow"
         screen: barWin.targetScreen
         readonly property bool activeTip: barWin.visible && !barWin.osdActive && barWin.activePopoutSection.length === 0 && barWin.tooltipShown && barWin.tooltipText.length > 0
         Timer {
@@ -612,35 +607,70 @@ Window {
             interval: 15000
             onTriggered: Core.refreshBluetooth()
         }
-        visible: barWin.visible
+        visible: barWin.visible && (activeTip || tipCard.opacity > 0)
         color: "transparent"
         flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowTransparentForInput
 
-        readonly property int calcW: Math.min(280, Math.max(106, Math.max(tipMain.implicitWidth + (barWin.tooltipShowDot ? 16 : 0), tipSub.implicitWidth) + 24))
-        readonly property int calcH: tipSub.visible ? 42 : 28
+        readonly property int calcW: Math.min(320, Math.max(106, Math.max(tipMain.implicitWidth + (barWin.tooltipShowDot ? 16 : 0), tipSub.implicitWidth) + 24))
+        readonly property int calcH: Math.max(28, Math.min(88, 14 + tipMain.implicitHeight + (tipSub.visible ? tipSub.implicitHeight + 2 : 0)))
+        readonly property int tipGap: 6
 
-        x: {
-            if (barWin.barEdge === "right") return barWin.x - width - 6
+        // Monitor-local coordinates: avoids and dodge rects are monitor-local, while QWindow
+        // x/y are virtual-desktop coordinates (origin added only when placing the HWND).
+        readonly property real originX: barWin.targetScreen && barWin.targetScreen.virtualX !== undefined
+                                        ? barWin.targetScreen.virtualX : 0
+        readonly property real originY: barWin.targetScreen && barWin.targetScreen.virtualY !== undefined
+                                        ? barWin.targetScreen.virtualY : 0
+        readonly property real barLocalX: barWin.x - originX
+        readonly property real barLocalY: barWin.y - originY
+        // Card-anchored target position: the transparent window hugs the card, so the
+        // visual gap to the bar matches the vertical bar's 6px spacing on Top/Bottom too.
+        function baseCardX() {
+            const cw = trayTooltipWin.calcW, gap = trayTooltipWin.tipGap
+            if (barWin.barEdge === "right") return barLocalX - cw - gap
             if (barWin.isHorizontal) {
-                return Math.max(barWin.x + 10, Math.min(barWin.x + barWin.width - width - 10, Math.round(barWin.x + barWin.tooltipAnchorCoord - width * 0.5)))
+                return Math.max(barLocalX + 10, Math.min(barLocalX + barWin.width - cw - 10,
+                    Math.round(barLocalX + barWin.tooltipAnchorCoord - cw * 0.5)))
             }
-            return barWin.x + barWin.width + 6
+            return barLocalX + barWin.width + gap
         }
-        y: {
-            if (barWin.barEdge === "top") return barWin.y + barWin.height + 6
-            if (barWin.barEdge === "bottom") return barWin.y - height - 6
-            return Math.max(barWin.y + 10, Math.min(barWin.y + barWin.height - 52, Math.round(barWin.y + barWin.tooltipAnchorCoord - calcH * 0.5)))
+        function baseCardY() {
+            const ch = trayTooltipWin.calcH, gap = trayTooltipWin.tipGap
+            if (barWin.barEdge === "top") return barLocalY + barWin.height + gap
+            if (barWin.barEdge === "bottom") return barLocalY - ch - gap
+            return Math.max(barLocalY + 10, Math.min(barLocalY + barWin.height - ch - 10,
+                Math.round(barLocalY + barWin.tooltipAnchorCoord - ch * 0.5)))
         }
-        width: 284
-        height: 46
+        readonly property var avoidedCard: {
+            const base = { x: baseCardX(), y: baseCardY(), width: calcW, height: calcH }
+            const obstacles = SurfaceLayout.pixelObstacles(barWin.avoidRects || [])
+            if (!obstacles.length) return base
+            const s = barWin.targetScreen
+            const bounds = s ? { x: 0, y: 0, width: s.width, height: s.height }
+                             : { x: barLocalX, y: barLocalY, width: barWin.width, height: barWin.height }
+            return SurfaceLayout.avoid(base, obstacles, bounds, 8)
+        }
+        x: Math.round(originX + avoidedCard.x)
+        y: Math.round(originY + avoidedCard.y)
+        width: 324
+        height: 92
+        Behavior on x { enabled: trayTooltipWin.activeTip; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+        Behavior on y { enabled: trayTooltipWin.activeTip; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+        // Base (non-dodged) rect so notifications can dodge tooltips without a feedback loop.
+        readonly property var baseScreenRect: {
+            if (!trayTooltipWin.activeTip) return { x: 0, y: 0, width: 0, height: 0 }
+            return { x: baseCardX(), y: baseCardY(), width: calcW, height: calcH }
+        }
 
         Component.onCompleted: {
             WinSurface.configureShellWindow(trayTooltipWin, true, true)
+            WinSurface.registerShellLayer(trayTooltipWin, screenName, "tooltip")
         }
 
         StyledRect {
-            x: barWin.barEdge === "right" ? (parent.width - width) : (barWin.isHorizontal ? Math.round((parent.width - width) * 0.5) : 0)
-            anchors.verticalCenter: parent.verticalCenter
+            id: tipCard
+            x: 0
+            y: 0
             width: trayTooltipWin.calcW
             height: trayTooltipWin.calcH
             radius: 10
@@ -679,6 +709,8 @@ Window {
                         font.pixelSize: 11
                         font.bold: true
                         color: barWin.tooltipShowDot ? barWin.tooltipAccent : Theme.textPrimary
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 2
                         elide: Text.ElideRight
                     }
                 }
@@ -691,6 +723,8 @@ Window {
                     font.pixelSize: 9
                     color: Theme.textSecondary
                     opacity: 0.88
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 3
                     elide: Text.ElideRight
                 }
             }
@@ -2155,7 +2189,7 @@ Window {
                         }
                         onWheel: function(wheel) {
                             barWin.hideTrayTooltip()
-                            const step = wheel.angleDelta.y > 0 ? 5 : -5
+                            const step = wheel.angleDelta.y > 0 ? 1 : -1
                             Core.setBrightness(Math.max(0, Math.min(100, Core.brightnessPercent + step)))
                             wheel.accepted = true
                         }

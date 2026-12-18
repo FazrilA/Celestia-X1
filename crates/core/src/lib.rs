@@ -6,6 +6,7 @@ mod connectivity;
 mod control_center;
 mod crypto;
 mod disks;
+mod everything;
 mod hotkey;
 mod http_client;
 mod ipc_server;
@@ -43,7 +44,7 @@ use control_center::ControlCenter;
 use crypto::CryptoManager;
 use hotkey::HotkeyGuard;
 use ipc_server::IpcHub;
-use launcher::AppIndexer;
+use launcher::{is_file_search_query, AppIndexer};
 use launchpad::LaunchpadManager;
 use lyrics::LyricsManager;
 use media::MediaController;
@@ -158,6 +159,8 @@ fn run_core_main() -> Result<()> {
     let mut sys_providers = SystemProviders::new();
     let mut wp_theme = WallpaperThemeEngine::new(&initial_cfg.theme);
     let mut app_indexer = AppIndexer::new();
+    let (launcher_results_tx, launcher_results_rx) = mpsc::channel();
+    let file_search_tx = app_indexer.start_file_search_worker(launcher_results_tx);
     let mut media_ctrl = MediaController::new();
     let mut perf_mon = PerfMonitor::new();
     let mut controls = ControlCenter::new();
@@ -196,6 +199,7 @@ fn run_core_main() -> Result<()> {
         wp_theme.palette(),
         vd_ctrl.backend_name().to_string(),
     )));
+    state.lock().unwrap().everything_available = app_indexer.everything_available();
     let initial_sys = sys_providers.sample_telemetry();
     let mut last_vol = initial_sys.volume_percent;
     let mut last_muted = initial_sys.muted;
@@ -337,10 +341,16 @@ fn run_core_main() -> Result<()> {
     // Seed real Windows HKCU\Run autostart status on boot
     state.lock().unwrap().autostart_enabled = autostart::is_enabled();
 
+    let mut queued_cmd: Option<UiToCore> = None;
+
     while running.load(Ordering::Relaxed) {
         let mut dirty = false;
         let mut force_snapshot = false;
         let controls_visible = popout_open && popout_section == "controls";
+
+        while let Ok((query, items)) = launcher_results_rx.try_recv() {
+            ipc.broadcast(&CoreToUi::LauncherResults { query, items });
+        }
 
         // 0. Connectivity worker updates (Wi-Fi / Bluetooth)
         while let Ok(maybe_toast) = conn_rx.try_recv() {
@@ -462,7 +472,7 @@ fn run_core_main() -> Result<()> {
                 message: format!("{action}: {err:#}"),
             });
         };
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        while let Some(cmd) = queued_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
             match cmd {
                 UiToCore::Hello { ui_pid } => {
                     info!("UI handshake received (UI PID {ui_pid})");
@@ -893,11 +903,12 @@ fn run_core_main() -> Result<()> {
                     if let Some(ev) = cal_store.add(date, title, time_hm) {
                         let mut st = state.lock().unwrap();
                         st.calendar_events = cal_store.list();
-                        st.push_notification(
-                            "Calendar",
-                            "Reminder Saved",
-                            &format!("{} — {}", ev.date, ev.title),
-                        );
+                        let body = if ev.time_hm.is_empty() {
+                            format!("{} — {}", ev.date, ev.title)
+                        } else {
+                            format!("{} {} — {}", ev.date, ev.time_hm, ev.title)
+                        };
+                        st.push_notification("Calendar", "Reminder Saved", &body);
                         dirty = true;
                     }
                 }
@@ -906,6 +917,10 @@ fn run_core_main() -> Result<()> {
                         state.lock().unwrap().calendar_events = cal_store.list();
                         dirty = true;
                     }
+                }
+                UiToCore::TestReminderSound => {
+                    let sound = state.lock().unwrap().config.presentation.reminder_sound.clone();
+                    calendar_store::play_reminder_sound(&sound);
                 }
                 UiToCore::AddVisualizerWhitelist { app } => {
                     let cleaned = app
@@ -1685,8 +1700,12 @@ fn run_core_main() -> Result<()> {
                     controls.open_settings_uri(&uri);
                 }
                 UiToCore::SearchApps { query } => {
-                    let items = app_indexer.search(&query, 8);
-                    ipc.broadcast(&CoreToUi::LauncherResults { query, items });
+                    if is_file_search_query(&query) {
+                        let _ = file_search_tx.send(query);
+                    } else {
+                        let items = app_indexer.search(&query, 8);
+                        ipc.broadcast(&CoreToUi::LauncherResults { query, items });
+                    }
                 }
                 UiToCore::LaunchApp { path } => {
                     if let Err(err) = app_indexer.launch(&path) {
@@ -1703,8 +1722,27 @@ fn run_core_main() -> Result<()> {
                         report_error("Cannot open file location", err);
                     }
                 }
+                UiToCore::CopyFilePath { path } => {
+                    if let Err(err) = app_indexer.copy_file_path(&path) {
+                        report_error("Cannot copy file path", err);
+                    }
+                }
+                UiToCore::CopyFile { path } => {
+                    if let Err(err) = app_indexer.copy_file(&path) {
+                        report_error("Cannot copy file", err);
+                    }
+                }
                 UiToCore::MediaAction { action } => {
                     media_ctrl.perform_action(&action);
+                    let media_now = media_ctrl.sample();
+                    let lyrics_now = lyrics_mgr.resolve(&media_now);
+                    let mut st = state.lock().unwrap();
+                    st.media = media_now;
+                    st.lyrics = lyrics_now;
+                    dirty = true;
+                }
+                UiToCore::MediaSeek { position_ms } => {
+                    media_ctrl.seek(position_ms);
                     let media_now = media_ctrl.sample();
                     let lyrics_now = lyrics_mgr.resolve(&media_now);
                     let mut st = state.lock().unwrap();
@@ -1911,8 +1949,18 @@ fn run_core_main() -> Result<()> {
             }
         }
 
-        // Media position and lyric progress stay responsive without sending full snapshots.
-        let media_lyrics_interval_ms = if gaming_mode_active { 180 } else { 100 };
+        // Media position and lyric progress stay responsive while playing; throttle when idle.
+        let media_active_now = {
+            let st = state.lock().unwrap();
+            st.media.has_media && st.media.is_playing
+        };
+        let media_lyrics_interval_ms = if gaming_mode_active {
+            if media_active_now { 200 } else { 800 }
+        } else if media_active_now {
+            100
+        } else {
+            450
+        };
         if last_media_lyrics_tick.elapsed() >= Duration::from_millis(media_lyrics_interval_ms) {
             last_media_lyrics_tick = std::time::Instant::now();
             let media_info = media_ctrl.sample();
@@ -2083,6 +2131,35 @@ fn run_core_main() -> Result<()> {
             }
         }
 
+        // 3c. Scheduled Calendar Reminder check (runs every 3s even in gaming mode; O(N) in-memory check)
+        if last_slow_tick.elapsed() >= Duration::from_secs(3) {
+            let now_local = chrono::Local::now();
+            let today_ymd = now_local.format("%Y-%m-%d").to_string();
+            let now_hm = now_local.format("%H:%M").to_string();
+            let due = cal_store.take_due_reminders(&today_ymd, &now_hm);
+            if !due.is_empty() {
+                let (dnd_on, sound) = {
+                    let mut st = state.lock().unwrap();
+                    st.calendar_events = cal_store.list();
+                    for ev in &due {
+                        st.push_notification(
+                            "Calendar Reminder",
+                            &ev.title,
+                            &format!("{} • {}", ev.date, ev.time_hm),
+                        );
+                    }
+                    (
+                        st.controls.dnd_enabled,
+                        st.config.presentation.reminder_sound.clone(),
+                    )
+                };
+                if !dnd_on {
+                    calendar_store::play_reminder_sound(&sound);
+                }
+                dirty = true;
+            }
+        }
+
         // 4. Slow 3s tick (auto-paused during Gaming Low-Usage Mode so games get 100% CPU/GPU)
         if !gaming_mode_active && last_slow_tick.elapsed() >= Duration::from_secs(3) {
             last_slow_tick = std::time::Instant::now();
@@ -2124,8 +2201,16 @@ fn run_core_main() -> Result<()> {
             }
         }
 
-        let sleep_ms = if gaming_mode_active { 60 } else { 30 };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
+        // Wait on IPC command channel with bounded timeout so UI clicks react in 0ms
+        // while idle background wakeups stay minimal.
+        let sleep_ms = if gaming_mode_active {
+            90
+        } else if media_active_now {
+            40
+        } else {
+            75
+        };
+        queued_cmd = cmd_rx.recv_timeout(Duration::from_millis(sleep_ms)).ok();
     }
 
     info!("Shutting down {APP_NAME} cleanly...");

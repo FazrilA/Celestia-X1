@@ -14,6 +14,8 @@ Window {
 
     required property var targetScreen
     property var avoidRects: []
+    property real dashboardCenterX: screenMetrics.width * 0.5
+    property real dashboardCenterY: screenMetrics.height * 0.5
     property bool geometryReady: false
     property var screenMetrics: ({ width: targetScreen ? targetScreen.width : 1920,
                                     height: targetScreen ? targetScreen.height : 1080 })
@@ -26,7 +28,6 @@ Window {
 
     property bool expanded: false
     property bool geometryExpanded: false
-    property int openingWidth: 0
     property bool justOpened: false
     property real panelReveal: expanded ? 1.0 : 0.0
 
@@ -48,6 +49,23 @@ Window {
 
     readonly property var cfg: Core.lyricsConfig || ({})
     readonly property string layerMode: cfg.layer_mode || "always_on_top"
+    readonly property bool clickThrough: !!cfg.click_through
+    readonly property bool hideInFullscreen: !!cfg.hide_in_fullscreen
+    readonly property bool allowOverFullscreen: clickThrough && layerMode === "always_on_top" && !hideInFullscreen
+    readonly property bool blockedByFullscreen: Core.fullscreenActive && !allowOverFullscreen
+    readonly property var currentPosOffset: {
+        const map = presentation.lyrics_offsets
+        const pair = (map && map[position]) ? map[position] : null
+        if (pair && pair.length >= 2) {
+            return [
+                Math.max(0, Math.min(600, Number(pair[0]) || 0)),
+                Math.max(0, Math.min(600, Number(pair[1]) || 0))
+            ]
+        }
+        return [0, 0]
+    }
+    readonly property int offsetX: currentPosOffset[0]
+    readonly property int offsetY: currentPosOffset[1]
     readonly property string animStyle: cfg.animation_style || "scroll"
     readonly property int animDuration: Math.max(80, Math.min(800, cfg.animation_duration_ms || 240))
     readonly property bool karaokeOn: cfg.karaoke_enabled === undefined ? true : !!cfg.karaoke_enabled
@@ -226,7 +244,7 @@ Window {
                                        && (Core.lyricsHasLyrics || (Core.lyricsStatusNote && Core.lyricsStatusNote.length > 0))
                                        && (Core.mediaPlaying || expanded)
                                        && (Core.lyricsCurrentLine.length > 0 || (Core.lyricsStatusNote && Core.lyricsStatusNote.length > 0))
-                                       && !Core.fullscreenActive
+                                       && !blockedByFullscreen
 
     readonly property string barEdge: Core.barPosition || "left"
     readonly property int barSize: Math.max(40, Math.min(72, Core.barWidth || 52))
@@ -247,7 +265,7 @@ Window {
         width: Math.max(1, screenMetrics.width - layoutInsets.left - layoutInsets.right - 16),
         height: Math.max(1, screenMetrics.height - layoutInsets.top - layoutInsets.bottom - 16) })
     readonly property int compactWidth: Math.max(1, Math.min(Math.floor(layoutBounds.width), 542,
-        Math.max(138, Math.ceil(Math.max(measureTxt.implicitWidth, outgoingMeasureTxt.implicitWidth))
+        Math.max(138, Math.ceil(measureTxt.implicitWidth)
                  + Math.ceil(noteIcon.implicitWidth) + Math.ceil(chevron.implicitWidth) + 2 * (12 + 8))))
     readonly property int panelWidth: Math.max(1, Math.min(444, Math.floor(layoutBounds.width)))
     readonly property int panelGap: Math.min(6, Math.max(0, Math.floor(layoutBounds.height) - pillHeight))
@@ -255,13 +273,31 @@ Window {
     readonly property bool panelAbove: position.startsWith("bottom_")
     readonly property real targetHorizontalAnchor: position.endsWith("_left") ? 0 : (position.endsWith("_right") ? 1 : 0.5)
     readonly property real targetVerticalAnchor: position.startsWith("top_") ? 0 : (position.startsWith("bottom_") ? 1 : 0.5)
-    // Keep the window stable while a wide compact pill animates down to panel width.
-    readonly property int winW: Math.max(1, Math.min(Math.floor(layoutBounds.width),
-        Math.ceil(Math.max(pillRect.width, geometryExpanded ? panelWidth : 0,
-                           expanded && pillRect.width > panelWidth ? openingWidth : 0))))
+    // Hold HWND width steady while the pill smoothly shrinks inside the transparent window so
+    // Direct3D11 never reallocates the DXGI swapchain per animation frame (0 stutter, 0 clipping!).
+    readonly property int neededWinW: Math.max(1, Math.min(Math.floor(layoutBounds.width),
+        Math.ceil(Math.max(pillRect.targetWidth, geometryExpanded ? panelWidth : 0))))
+    property int winHoldW: neededWinW
+    onNeededWinWChanged: {
+        if (neededWinW >= winHoldW) {
+            winShrinkTimer.stop()
+            winHoldW = neededWinW
+        } else {
+            winShrinkTimer.restart()
+        }
+    }
+    readonly property int winW: Math.max(1, Math.min(Math.floor(layoutBounds.width), Math.max(neededWinW, winHoldW)))
     readonly property int winH: pillHeight + (geometryExpanded ? panelGap + panelHeight : 0)
-    readonly property var anchorPoint: SurfaceLayout.anchor(position, 0, 0, screenMetrics.width,
-                                                           screenMetrics.height, layoutInsets, 8)
+    readonly property var anchorPoint: {
+        const base = SurfaceLayout.anchor(position, 0, 0, screenMetrics.width,
+                                          screenMetrics.height, layoutInsets, 8)
+        if (position.endsWith("_center")) base.x = dashboardCenterX
+        if (position.startsWith("center_")) base.y = dashboardCenterY
+        const delta = SurfaceLayout.lyricsOffset(position, offsetX, offsetY)
+        base.x += delta.dx
+        base.y += delta.dy
+        return base
+    }
     readonly property var targetRect: ({ x: anchorPoint.x - winW * targetHorizontalAnchor,
         y: anchorPoint.y - winH * targetVerticalAnchor,
         width: winW, height: winH })
@@ -293,7 +329,7 @@ Window {
     Behavior on dodgeY { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 220 } }
 
     screen: targetScreen
-    visible: shouldShow || (geometryExpanded && panelReveal > 0 && !Core.fullscreenActive)
+    visible: shouldShow || (geometryExpanded && panelReveal > 0 && !blockedByFullscreen)
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
 
@@ -323,8 +359,15 @@ Window {
         if (geometryReady) WinSurface.setLyricsLayerMode(lyricsWin, layerMode, expanded)
     }
 
+    function applyClickThrough() {
+        if (geometryReady) WinSurface.setLyricsClickThrough(lyricsWin, clickThrough)
+    }
+
     onLayerModeChanged: applyLayerMode()
+    onClickThroughChanged: applyClickThrough()
     onPositionChanged: Qt.callLater(syncPosition)
+    onOffsetXChanged: Qt.callLater(syncPosition)
+    onOffsetYChanged: Qt.callLater(syncPosition)
     onAvoidDrawersChanged: Qt.callLater(syncPosition)
     onSurfaceInsetsChanged: Qt.callLater(syncPosition)
     onTaskbarHiddenChanged: Qt.callLater(syncPosition)
@@ -340,7 +383,6 @@ Window {
     onExpandedChanged: {
         if (expanded) {
             panelGeometryReleaseTimer.stop()
-            openingWidth = Math.ceil(pillRect.width)
             geometryExpanded = true
             Qt.callLater(fullLyricsList.positionActiveLine)
             Qt.callLater(sourceStrip.revealSelection)
@@ -399,6 +441,13 @@ Window {
                 lyricsWin.syncPosition()
             }
         }
+    }
+
+    Timer {
+        id: winShrinkTimer
+        interval: 280
+        repeat: false
+        onTriggered: lyricsWin.winHoldW = lyricsWin.neededWinW
     }
 
     Behavior on panelReveal {
@@ -470,6 +519,7 @@ Window {
         geometryReady = true
         syncPosition()
         applyLayerMode()
+        applyClickThrough()
     }
 
     Item {
@@ -483,10 +533,8 @@ Window {
             id: pillRect
             x: (lyricsWin.winW - width) * lyricsWin.horizontalAnchor
             y: lyricsWin.geometryExpanded && lyricsWin.panelAbove ? lyricsWin.panelHeight + lyricsWin.panelGap : 0
-            // Grow immediately so a new long line never wraps at the previous narrow width.
             readonly property int targetWidth: lyricsWin.expanded ? lyricsWin.panelWidth : lyricsWin.compactWidth
-            property real trailingWidth: targetWidth
-            width: Math.min(lyricsWin.layoutBounds.width, Math.max(targetWidth, trailingWidth))
+            width: Math.min(lyricsWin.layoutBounds.width, targetWidth)
             height: lyricsWin.pillHeight
             radius: Math.min(22, Math.round(height * 0.5))
             color: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.darkMode ? 0.88 : 0.92)
@@ -495,7 +543,7 @@ Window {
                           ? Theme.accent
                           : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.44)
 
-            Behavior on trailingWidth { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 180 } }
+            Behavior on width { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 240 } }
 
             Text {
                 id: measureTxt
@@ -531,22 +579,27 @@ Window {
                 id: pillText
                 anchors.left: noteIcon.right
                 anchors.leftMargin: 8
+                anchors.right: chevron.left
+                anchors.rightMargin: 8
                 anchors.verticalCenter: parent.verticalCenter
-                // Wrap both lines once at the destination width, independent of the animated shell.
-                width: Math.max(1, (lyricsWin.expanded ? lyricsWin.panelWidth : pillRect.width)
-                                - noteIcon.width - chevron.width - 2 * (12 + 8))
                 height: Math.max(1, parent.height - 12)
                 contentWidth: width
-                contentHeight: Math.max(incomingText.height, lyricsWin.outgoingLine ? outgoingText.height : 0)
+                // Drive pillHeight from the incoming line; outgoing is NoWrap and never pushes the
+                // pill downward while shrinking from a long line to a short line.
+                contentHeight: incomingText.height
                 interactive: contentHeight > height
                 flickableDirection: Flickable.VerticalFlick
                 boundsBehavior: Flickable.StopAtBounds
                 clip: true
                 readonly property real travel: Math.max(24, Math.min(height, contentHeight) + 4)
+                readonly property real maxTextWidth: Math.max(1, Math.min(Math.floor(lyricsWin.layoutBounds.width), 542)
+                                                              - noteIcon.width - chevron.width - 2 * (12 + 8))
+                readonly property real destTextWidth: Math.max(1, (lyricsWin.expanded ? lyricsWin.panelWidth : pillRect.targetWidth)
+                                                               - noteIcon.width - chevron.width - 2 * (12 + 8))
 
                 Text {
                     id: outgoingText
-                    width: pillText.width
+                    width: Math.max(pillText.width, outgoingMeasureTxt.implicitWidth)
                     x: lyricsWin.animStyle === "slide" ? -lyricsWin.transitionProg * 36 : 0
                     y: Math.max(0, (pillText.height - height) * 0.5)
                        - (lyricsWin.animStyle === "scroll" ? lyricsWin.transitionProg * pillText.travel : 0)
@@ -556,12 +609,12 @@ Window {
                     font: outgoingMeasureTxt.font
                     color: lyricsWin.resolvedActiveColor
                     textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
+                    wrapMode: Text.NoWrap
                 }
 
                 Text {
                     id: incomingText
-                    width: pillText.width
+                    width: pillText.destTextWidth
                     x: lyricsWin.animStyle === "slide" ? (1.0 - lyricsWin.transitionProg) * 36 : 0
                     y: Math.max(0, (pillText.height - height) * 0.5)
                        + (lyricsWin.animStyle === "scroll" ? (1.0 - lyricsWin.transitionProg) * pillText.travel : 0)
@@ -574,7 +627,7 @@ Window {
                     font: measureTxt.font
                     color: lyricsWin.resolvedActiveColor
                     textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
+                    wrapMode: measureTxt.implicitWidth > pillText.maxTextWidth + 4 ? Text.Wrap : Text.NoWrap
                 }
             }
 

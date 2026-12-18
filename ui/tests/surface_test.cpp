@@ -2,7 +2,9 @@
 #include "app_icon_provider.hpp"
 #include "win_surface.hpp"
 #include <QImage>
+#include <QPainter>
 #include <QLibrary>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -10,6 +12,7 @@
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QtTest>
+#include <psapi.h>
 #include <algorithm>
 
 // Keep the real QML disconnected from the shell and never reserve desktop space.
@@ -19,9 +22,11 @@ class DrawerCore : public IpcClient {
     Q_PROPERTY(bool topHoverEnabled READ disabled CONSTANT)
     Q_PROPERTY(bool fullscreenActive MEMBER fullscreen NOTIFY fullscreenChanged)
     Q_PROPERTY(QString frameStyle READ frame CONSTANT)
+    Q_PROPERTY(QString barPosition MEMBER edge NOTIFY layoutConfigChanged)
     Q_PROPERTY(QVariantMap presentationConfig READ presentation CONSTANT)
 public:
     bool fullscreen = false;
+    QString edge = "left";
     bool disabled() const { return false; }
     QString frame() const { return QStringLiteral("left_only"); }
     QVariantMap presentation() const { return {{"launchpad_mode", "drawer"}, {"launcher_position", "widget"}}; }
@@ -95,6 +100,8 @@ public:
     QString pairAddress;
     QString bluetoothUri;
     int hotspotClicks = 0;
+    QString addedCoin;
+    Q_INVOKABLE void addCryptoCoin(const QString &coin) { addedCoin = coin; }
     int nightLightClicks = 0;
     QVariant nightLightState = false;
     int magnifierClicks = 0;
@@ -134,6 +141,58 @@ private slots:
         QVERIFY(img.hasAlphaChannel());
         QVERIFY(img.pixelColor(0, 0).alpha() < 32);
         QVERIFY(img.pixelColor(16, 16).alpha() > 128);
+    }
+
+    void artworkLoadsAtDisplayResolutionAndUnloadsWhenHidden() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QImage image(3000, 1500, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        {
+            QPainter painter(&image);
+            painter.fillRect(QRect(750, 0, 1500, 1500), Qt::green);
+        }
+        const QString path = temp.filePath("large-art.png");
+        QVERIFY(image.save(path));
+        QQmlApplicationEngine engine;
+        engine.loadFromModule("CelestiaUI", "RoundedImage");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto item = qobject_cast<QQuickItem *>(engine.rootObjects().first());
+        QVERIFY(item);
+        QQuickWindow window;
+        window.setColor(Qt::transparent);
+        window.resize(120, 120);
+        item->setParentItem(window.contentItem());
+        item->setSize(window.size());
+        QVERIFY(item->setProperty("source", QUrl::fromLocalFile(path)));
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTRY_COMPARE(item->property("status").toInt(), 1);
+        auto source = item->findChild<QQuickItem *>("roundedImageSource");
+        QVERIFY(source);
+        const auto decoded = source->property("sourceSize").toSize();
+        qInfo() << "3000x1500 artwork decoded at" << decoded;
+        QVERIFY(decoded.width() < 3000 && decoded.height() < 1500);
+        QVERIFY(decoded.width() >= 120 * window.devicePixelRatio());
+        QVERIFY(decoded.height() >= 120 * window.devicePixelRatio());
+        auto frame = window.grabWindow();
+        QVERIFY(!frame.isNull());
+        const auto color = frame.pixelColor(frame.width() / 2, frame.height() / 2);
+        QVERIFY(color.green() > 240 && color.red() < 10);
+        QVERIFY(frame.pixelColor(frame.width() / 10, frame.height() / 2).green() > 240);
+        QVERIFY(frame.pixelColor(frame.width() * 9 / 10, frame.height() / 2).green() > 240);
+        QVERIFY(frame.pixelColor(0, 0).alpha() < 10);
+        QVERIFY(item->setProperty("imageScale", 1.75));
+        QTRY_VERIFY(source->property("sourceSize").toSize().width() >= 210 * window.devicePixelRatio());
+        item->setVisible(false);
+        QTRY_VERIFY(source->property("source").toUrl().isEmpty());
+        item->setVisible(true);
+        QTRY_COMPARE(item->property("status").toInt(), 1);
+        window.hide();
+        QTRY_VERIFY(source->property("source").toUrl().isEmpty());
+        window.show();
+        QTRY_COMPARE(item->property("status").toInt(), 1);
+        item->setParentItem(nullptr);
     }
 
     void chartColors() {
@@ -604,6 +663,46 @@ private slots:
         QCOMPARE(mode.toString(), "za");
     }
 
+    void settingsTabsLoadOnVisitAndRetainDraftPages() {
+        ControlsCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.loadFromModule("CelestiaUI", "SettingsView");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto view = engine.rootObjects().first();
+        auto tab0 = view->findChild<QObject *>("settingsTab0Loader");
+        auto tab4 = view->findChild<QObject *>("settingsTab4Loader");
+        QVERIFY(tab0);
+        QVERIFY(tab4);
+        QTRY_VERIFY(tab0->property("item").value<QObject *>());
+        QVERIFY(!tab4->property("item").value<QObject *>());
+        const auto firstTabPage = tab0->property("item").value<QObject *>();
+
+        QVERIFY(view->setProperty("currentTab", 4));
+        QTRY_VERIFY(tab4->property("item").value<QObject *>());
+        const auto cryptoPage = tab4->property("item").value<QObject *>();
+        auto coinInput = cryptoPage->findChild<QObject *>("settingsCoinInput");
+        QVERIFY(coinInput);
+        QVERIFY(coinInput->setProperty("text", "  solana  "));
+        QVERIFY(view->setProperty("currentTab", 1));
+        QVERIFY(!tab0->property("visible").toBool());
+        QVERIFY(!tab4->property("visible").toBool());
+        QCOMPARE(tab0->property("item").value<QObject *>(), firstTabPage);
+        QCOMPARE(tab4->property("item").value<QObject *>(), cryptoPage);
+        QVERIFY(view->setProperty("currentTab", 4));
+        QCOMPARE(coinInput->property("text").toString(), "  solana  ");
+        QVERIFY(QMetaObject::invokeMethod(coinInput, "accepted"));
+        QCOMPARE(core.addedCoin, "solana");
+        QCOMPARE(coinInput->property("text").toString(), "");
+
+        for (int tab = 0; tab <= 10; ++tab) {
+            QVERIFY(view->setProperty("currentTab", tab));
+            QTRY_VERIFY(view->property("activeScrollTarget").value<QObject *>());
+        }
+    }
+
     void numericColumns() {
         IpcClient core;
         WinSurfaceHelper surface;
@@ -665,6 +764,47 @@ private slots:
         }
         QCOMPARE(total, 16);
         view->setParentItem(nullptr);
+    }
+
+    void settingsWindowResourceLifecycle() {
+        ControlsCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.setInitialProperties({{"targetScreen", engine.evaluate("Qt.application.screens[0]").toVariant()}});
+        engine.loadFromModule("CelestiaUI", "SettingsWindow");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QSignalSpy invalidated(window, &QQuickWindow::sceneGraphInvalidated);
+        auto memory = [](const char *stage) {
+            PROCESS_MEMORY_COUNTERS_EX counters{};
+            counters.cb = sizeof(counters);
+            DWORD handles = 0;
+            QVERIFY(GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&counters), sizeof(counters)));
+            QVERIFY(GetProcessHandleCount(GetCurrentProcess(), &handles));
+            qInfo() << stage << "working/private MiB" << counters.WorkingSetSize / 1048576.0
+                    << counters.PrivateUsage / 1048576.0 << "handles" << handles;
+        };
+        memory("before Settings");
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            window->show();
+            QVERIFY(QTest::qWaitForWindowExposed(window));
+            for (int tab = 0; tab <= 10; ++tab) {
+                QVERIFY(window->setProperty("activeTab", tab));
+                QVERIFY(!window->grabWindow().isNull());
+            }
+            memory("all Settings tabs visited");
+            QVERIFY(QMetaObject::invokeMethod(window, "closeWindow"));
+            QVERIFY(!window->isVisible());
+            QTest::qWait(1800);
+            memory("Settings closed");
+            QTRY_VERIFY(!window->isSceneGraphInitialized());
+            QVERIFY(!window->isPersistentSceneGraph());
+            QVERIFY(!window->isPersistentGraphics());
+            QVERIFY(invalidated.count() >= cycle + 1);
+        }
     }
 
     void x1MediaEditorStagesAndAppliesChanges() {
@@ -826,7 +966,7 @@ private slots:
         };
         auto frame = window("screenFrame");
         QVERIFY(frame && QTest::qWaitForWindowExposed(frame));
-        auto obstacles = [root] { return root->property("popupObstacles").toList().size(); };
+        auto obstacles = [&engine] { return engine.evaluate("r.drawerRects(false).length").toInt(); };
         struct Panel { const char *name, *open, *close, *width; };
         const Panel panels[] = {
             {"topDrawer", "r.topDrawer.openOrToggleTab(1)", "r.topDrawer.expanded=false", "drawerWidth"},
@@ -839,7 +979,7 @@ private slots:
             QVERIFY2(w, panel.name);
             auto width = [&] { return frame->property(panel.width).toReal(); };
             QVERIFY(!engine.evaluate(panel.open).isError());
-            QTRY_VERIFY(width() > 100 && obstacles() == 1);
+            QTRY_VERIFY2(width() > 100 && obstacles() == 1, panel.name);
             QVERIFY(!engine.evaluate(panel.close).isError());
             QVERIFY(w->isVisible() && width() > 0);
             QVERIFY(!engine.evaluate(panel.open).isError());
@@ -847,6 +987,7 @@ private slots:
             const QPoint sample = (w->geometry().center() - frame->position()) * frame->devicePixelRatio();
             auto alpha = [&] { return frame->grabWindow().pixelColor(sample).alpha(); };
             QTRY_VERIFY(alpha() > 100);
+            QCOMPARE(obstacles(), 1);
             const auto handle = reinterpret_cast<HWND>(w->winId());
             ShowWindow(handle, SW_HIDE);
             QTRY_VERIFY(IsWindowVisible(handle) && w->isExposed());
@@ -871,20 +1012,45 @@ private slots:
             QVERIFY(!engine.evaluate(panel.open).isError());
             QVERIFY(!engine.evaluate(panel.close).isError());
             QTRY_VERIFY(!w->isVisible() && width() == 0 && obstacles() == 0);
+            QVERIFY(!engine.evaluate(panel.open).isError());
+            QTRY_VERIFY(w->isExposed() && width() > 100);
+            QTRY_VERIFY(alpha() > 100);
+            QVERIFY(!engine.evaluate(panel.close).isError());
+            QTRY_VERIFY(!w->isVisible());
         }
 
         auto osd = window("rightOsd");
         auto notif = window("topRightNotif");
-        QVERIFY(osd && notif);
+        auto bar = window("leftBar");
+        QVERIFY(osd && notif && bar);
         emit core.osdTriggered("volume", 55, false, "55%");
         QTRY_VERIFY(frame->property("osdWidth").toReal() > 0);
         QVERIFY(!engine.evaluate("r.leftPopout.openOrToggle('controls',270)").isError());
-        QVERIFY(osd->property("controlsOpen").toBool());
-        QVERIFY(!osd->property("surfaceOpen").toBool());
         emit core.osdTriggered("volume", 56, false, "56%");
-        QVERIFY(!osd->property("shown").toBool());
+        QVERIFY(osd->property("shown").toBool());
+        auto osdClear = [&] {
+            return engine.evaluate(R"((function() {
+                const p = r.rightOsd.placement;
+                return r.popupObstacles.concat(r.drawerRects(true)).every(o =>
+                    p.x + p.width <= o.x || o.x + o.width <= p.x ||
+                    p.y + p.height <= o.y || o.y + o.height <= p.y);
+            })())").toBool();
+        };
+        QTRY_VERIFY(osdClear());
         QVERIFY(!engine.evaluate("r.leftPopout.close()").isError());
-        QTRY_VERIFY(!osd->property("controlsOpen").toBool());
+        for (const auto section : {"bar_menu", "tray", "traffic", "notifs", "power", "clock", "weather", "crypto", "disk", "wallpaper", "widgets"}) {
+            QVERIFY(!engine.evaluate(QString("r.leftPopout.openSectionFromHover('%1',270)").arg(section)).isError());
+            emit core.osdTriggered("brightness", 73, false, "73%");
+            QTRY_VERIFY(osd->isExposed() && osdClear());
+            QTRY_VERIFY(osd->property("reveal").toReal() == 1.0);
+            QCOMPARE(frame->property("osdX").toReal(), osd->property("visualX").toReal());
+            QCOMPARE(frame->property("osdY").toReal(), osd->property("visualY").toReal());
+            const auto rect = osd->property("placement").toMap();
+            const QPoint sample = QPointF(rect.value("x").toReal() + rect.value("width").toReal() / 2,
+                rect.value("y").toReal() + rect.value("height").toReal() / 2).toPoint() * frame->devicePixelRatio();
+            QTRY_VERIFY(frame->grabWindow().pixelColor(sample).alpha() > 100);
+        }
+        QVERIFY(!engine.evaluate("r.leftPopout.close()").isError());
         for (int i = 0; i < 3; ++i) {
             QVERIFY(!engine.evaluate("r.rightOsd.showOsd('volume',45,false,'45%')").isError());
             QTRY_VERIFY(frame->property("osdWidth").toReal() > 0 && osd->isExposed());
@@ -895,13 +1061,74 @@ private slots:
             osd->close();
             QTRY_VERIFY(!osd->property("surfaceOpen").toBool());
             QVERIFY(!engine.evaluate("r.topRightNotif.enqueueTestNotification()").isError());
-            QTRY_VERIFY(notif->isExposed() && frame->property("notifOpacity").toReal() > 0);
+            QTRY_VERIFY(notif->isExposed() && notif->property("expanded").toBool()
+                        && frame->property("notifOpacity").toReal() == 1.0);
             QVERIFY(notif->close());
             QTRY_VERIFY(!notif->isVisible());
             QCOMPARE(frame->property("notifWidth").toReal(), 0);
             QCOMPARE(frame->property("notifHeight").toReal(), 0);
             QCOMPARE(frame->property("notifOpacity").toReal(), 0);
         }
+        if (core.lowMemoryRenderLoop()) QTRY_VERIFY_WITH_TIMEOUT(!osd->isSceneGraphInitialized() && !notif->isSceneGraphInitialized(), 4000);
+
+        auto tooltip = bar->findChild<QQuickWindow *>("barTooltipWindow");
+        QVERIFY(tooltip && !tooltip->isVisible());
+        auto tooltipBaseRect = [&engine]() {
+            const auto doc = QJsonDocument::fromJson(
+                engine.evaluate("JSON.stringify(r.leftBar.tooltipBaseRect)").toString().toUtf8());
+            return doc.object().toVariantMap();
+        };
+        auto tooltipGap = [&]() {
+            const auto rect = tooltipBaseRect();
+            // Fixture screen origin is (0,0); bar QWindow x/y are screen-local here.
+            const qreal bx = bar->x(), by = bar->y();
+            const QString edge = core.edge;
+            if (edge == QLatin1String("top"))
+                return rect.value("y").toReal() - (by + bar->height());
+            if (edge == QLatin1String("bottom"))
+                return by - (rect.value("y").toReal() + rect.value("height").toReal());
+            if (edge == QLatin1String("right"))
+                return bx - (rect.value("x").toReal() + rect.value("width").toReal());
+            return rect.value("x").toReal() - (bx + bar->width());
+        };
+        for (const auto edge : {"left", "right", "top", "bottom"}) {
+            QVERIFY(core.setProperty("barPosition", edge));
+            QTRY_VERIFY(bar->property("barEdge").toString() == QString::fromLatin1(edge));
+            for (int cycle = 0; cycle < 2; ++cycle) {
+                QVERIFY(bar->setProperty("tooltipText", "Tooltip fixture"));
+                QVERIFY(bar->setProperty("tooltipShown", true));
+                QTRY_VERIFY(tooltip->isExposed());
+                QVERIFY(!tooltip->grabWindow().isNull());
+                // Every bar orientation keeps the same 6px visual gap to the bar edge.
+                QCOMPARE(qRound(tooltipGap()), 6);
+                QVERIFY(bar->setProperty("tooltipShown", false));
+                QTRY_VERIFY(!tooltip->isVisible());
+                if (core.lowMemoryRenderLoop()) QTRY_VERIFY_WITH_TIMEOUT(!tooltip->isSceneGraphInitialized(), 4000);
+                else QTest::qWait(300);
+            }
+        }
+        QVERIFY(core.setProperty("barPosition", "left"));
+        // Tooltip and notification dodge each other without overlapping on the primary screen.
+        QVERIFY(bar->setProperty("tooltipText", "Tooltip fixture"));
+        QVERIFY(bar->setProperty("tooltipShown", true));
+        QTRY_VERIFY(tooltip->isExposed() && tooltipBaseRect().value("width").toReal() > 0);
+        QVERIFY(!engine.evaluate("r.topRightNotif.enqueueTestNotification()").isError());
+        QTRY_VERIFY(notif->isExposed() && notif->property("expanded").toBool());
+        const auto notifRect = [&]() {
+            return QRectF(notif->property("visualX").toReal(), notif->property("visualY").toReal(),
+                          notif->property("visualWidth").toReal(), notif->property("visualHeight").toReal());
+        };
+        const auto tipBase = tooltipBaseRect();
+        QTRY_VERIFY2(!notifRect().intersects(QRectF(tipBase.value("x").toReal(),
+                tipBase.value("y").toReal(),
+                tipBase.value("width").toReal(),
+                tipBase.value("height").toReal())),
+            "notification must dodge the active tooltip");
+        QVERIFY(notif->close());
+        QTRY_VERIFY(!notif->isVisible());
+        QVERIFY(bar->setProperty("tooltipShown", false));
+        QTRY_VERIFY(!tooltip->isVisible());
+        if (core.lowMemoryRenderLoop()) QTRY_VERIFY_WITH_TIMEOUT(!tooltip->isSceneGraphInitialized(), 4000);
 
         auto popout = window("leftPopout");
         QVERIFY(popout);
@@ -916,8 +1143,9 @@ private slots:
         QVERIFY(!engine.evaluate("r.leftPopout.openSectionFromHover('power', 270)").isError());
         QTRY_VERIFY(insetRight("lockButton") && insetRight("exitShellButton") && insetRight("popoutClose"));
         QVERIFY(!engine.evaluate("r.leftPopout.openSectionFromHover('clock', 270)").isError());
-        auto grid = popout->findChild<QQuickItem *>("calendarGrid");
-        QVERIFY(grid);
+        QQuickItem *grid = nullptr;
+        QTRY_VERIFY((grid = popout->findChild<QQuickItem *>("calendarGrid")) != nullptr);
+        QCOMPARE(popout->property("section").toString(), QStringLiteral("clock"));
         auto uniformDays = [grid] {
             const qreal dayWidth = (grid->width() - 6 * grid->property("columnSpacing").toReal()) / 7;
             int days = 0;
@@ -955,6 +1183,40 @@ private slots:
             QVERIFY(!engine.evaluate(showPeek).isError());
             QVERIFY(core.setProperty("fullscreenActive", false));
             QVERIFY(!peek->isVisible());
+        }
+    }
+
+    void osdAvoidsDrawersOnEveryEdge() {
+        DrawerCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.addImageProvider("appicon", new AppIconProvider());
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.loadFromModule("CelestiaUI", "Main");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto root = engine.rootObjects().first();
+        engine.globalObject().setProperty("r", engine.newQObject(root));
+        auto frame = qobject_cast<QQuickWindow *>(root->property("screenFrame").value<QObject *>());
+        auto osd = qobject_cast<QQuickWindow *>(root->property("rightOsd").value<QObject *>());
+        QVERIFY(frame && osd);
+        for (const auto edge : {"left", "right", "top", "bottom"}) {
+            QVERIFY(core.setProperty("barPosition", edge));
+            for (const auto section : {"bar_menu", "tray", "traffic", "notifs", "power", "controls"}) {
+                QVERIFY(!engine.evaluate(QString("r.leftPopout.openSectionFromHover('%1',270)").arg(section)).isError());
+                emit core.osdTriggered("mic", 64, false, "64%");
+                QTRY_VERIFY(osd->isExposed() && osd->property("reveal").toReal() == 1.0);
+                QTRY_VERIFY(engine.evaluate(R"((function() {
+                    const p = r.rightOsd.placement;
+                    return r.popupObstacles.concat(r.drawerRects(true)).every(o =>
+                        p.x + p.width <= o.x || o.x + o.width <= p.x ||
+                        p.y + p.height <= o.y || o.y + o.height <= p.y);
+                })())").toBool());
+                const auto rect = osd->property("placement").toMap();
+                const QPoint sample = QPointF(rect.value("x").toReal() + rect.value("width").toReal() / 2,
+                    rect.value("y").toReal() + rect.value("height").toReal() / 2).toPoint() * frame->devicePixelRatio();
+                QTRY_VERIFY(frame->grabWindow().pixelColor(sample).alpha() > 100);
+            }
         }
     }
 

@@ -33,6 +33,7 @@ pub struct MediaController {
 enum MediaCommand {
     Sample,
     Action(String),
+    Seek(u64),
 }
 
 impl MediaController {
@@ -57,6 +58,11 @@ impl MediaController {
                         }
                         MediaCommand::Action(action) => {
                             session.perform_action(&action);
+                            let media = session.sample();
+                            *latest_bg.lock().unwrap() = media;
+                        }
+                        MediaCommand::Seek(position_ms) => {
+                            session.perform_seek(position_ms);
                             let media = session.sample();
                             *latest_bg.lock().unwrap() = media;
                         }
@@ -91,13 +97,26 @@ impl MediaController {
         }
         let _ = self.tx.send(MediaCommand::Action(action.to_string()));
     }
+
+    pub fn seek(&mut self, position_ms: u64) {
+        let mut latest = self.latest.lock().unwrap();
+        if !latest.has_media || latest.duration_ms == 0 {
+            return;
+        }
+        latest.position_ms = position_ms.min(latest.duration_ms);
+        let position_ms = latest.position_ms;
+        drop(latest);
+        let _ = self.tx.send(MediaCommand::Seek(position_ms));
+    }
 }
 
 struct MediaSession {
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
+    last_mgr_reset: Instant,
     last_track_key: String,
     last_known_playing: bool,
     optimistic_play: Option<(bool, Instant)>,
+    optimistic_seek: Option<(u64, Instant)>,
     last_timeline_pos_ms: u64,
     last_timeline_utc: i64,
     last_timeline_at: Instant,
@@ -165,6 +184,31 @@ mod tests {
         assert_eq!(media.sample().title, "Cached track");
         assert!(!media.sample_pending.load(Ordering::Acquire));
     }
+
+    #[test]
+    fn seek_queues_clamped_position() {
+        let (mut media, rx) = controller();
+        media.latest.lock().unwrap().duration_ms = 5_000;
+        media.seek(7_000);
+        assert_eq!(media.latest.lock().unwrap().position_ms, 5_000);
+        assert!(matches!(rx.try_recv(), Ok(MediaCommand::Seek(5_000))));
+    }
+
+    #[test]
+    fn seek_lock_hides_stale_timeline_until_confirmation_or_timeout() {
+        assert_eq!(
+            apply_seek_lock(20_000, 80_000, Duration::from_millis(500)),
+            (80_000, false)
+        );
+        assert_eq!(
+            apply_seek_lock(80_250, 80_000, Duration::from_millis(500)),
+            (80_250, true)
+        );
+        assert_eq!(
+            apply_seek_lock(20_000, 80_000, Duration::from_secs(3)),
+            (20_000, true)
+        );
+    }
 }
 
 impl MediaSession {
@@ -196,9 +240,11 @@ impl MediaSession {
 
         Self {
             manager,
+            last_mgr_reset: Instant::now(),
             last_track_key: String::new(),
             last_known_playing: false,
             optimistic_play: None,
+            optimistic_seek: None,
             last_timeline_pos_ms: 0,
             last_timeline_utc: 0,
             last_timeline_at: Instant::now(),
@@ -219,7 +265,8 @@ impl MediaSession {
     }
 
     fn ensure_manager(&mut self) -> Option<&GlobalSystemMediaTransportControlsSessionManager> {
-        if self.manager.is_none() {
+        if self.manager.is_none() && self.last_mgr_reset.elapsed() >= Duration::from_secs(3) {
+            self.last_mgr_reset = Instant::now();
             self.manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                 .ok()
                 .and_then(|op| op.get().ok());
@@ -234,8 +281,11 @@ impl MediaSession {
         let session = match mgr.GetCurrentSession() {
             Ok(s) => s,
             Err(_) => {
-                // Self-heal stale GSMTC COM proxy if Explorer lagged or restarted
-                self.manager = None;
+                // No active session returns Err routinely when idle; only drop the manager if
+                // GetSessions() itself fails (broken WinRT proxy after Explorer restart).
+                if mgr.GetSessions().is_err() && self.last_mgr_reset.elapsed() >= Duration::from_secs(4) {
+                    self.manager = None;
+                }
                 self.cached_app_raw.clear();
                 self.cached_title.clear();
                 self.cached_artist.clear();
@@ -272,7 +322,7 @@ impl MediaSession {
 
         // Extract GSMTC timeline (100ns ticks -> ms) + LastUpdatedTime FIRST (fast synchronous read).
         // WinRT GSMTC reports `Position` as of `LastUpdatedTime`, NOT as of "right now".
-        let (raw_pos_ms, duration_ms, last_updated_utc) = session
+        let (mut raw_pos_ms, duration_ms, mut last_updated_utc) = session
             .GetTimelineProperties()
             .map(|tl| {
                 let p = tl
@@ -287,6 +337,17 @@ impl MediaSession {
                 (p, e, u)
             })
             .unwrap_or((0, 0, 0));
+
+        if let Some((target_ms, started_at)) = self.optimistic_seek {
+            let (resolved_ms, release_lock) =
+                apply_seek_lock(raw_pos_ms, target_ms, started_at.elapsed());
+            if release_lock {
+                self.optimistic_seek = None;
+            } else {
+                raw_pos_ms = resolved_ms;
+                last_updated_utc = 0;
+            }
+        }
 
         // Cache expensive cross-process WinRT `TryGetMediaPropertiesAsync().get()` RPC!
         // Refresh immediately on track/app/state/duration/seek-back changes, otherwise every 2s (playing) or 5s (paused).
@@ -455,6 +516,34 @@ impl MediaSession {
             }
             _ => {}
         }
+    }
+
+    fn perform_seek(&mut self, position_ms: u64) {
+        self.optimistic_seek = Some((position_ms, Instant::now()));
+        let Some(mgr) = self.ensure_manager() else {
+            return;
+        };
+        let Ok(session) = mgr.GetCurrentSession() else {
+            self.manager = None;
+            return;
+        };
+        let position_100ns = (position_ms.min(i64::MAX as u64 / 10_000) as i64) * 10_000;
+        if let Ok(op) = session.TryChangePlaybackPositionAsync(position_100ns) {
+            let _ = op.get();
+        }
+        self.last_timeline_pos_ms = position_ms;
+        self.last_timeline_utc = 0;
+        self.last_timeline_at = Instant::now();
+        self.frozen_pos_ms = position_ms;
+        self.awaiting_fresh_timeline = false;
+    }
+}
+
+fn apply_seek_lock(raw_ms: u64, target_ms: u64, elapsed: Duration) -> (u64, bool) {
+    if raw_ms.abs_diff(target_ms) <= 750 || elapsed >= Duration::from_secs(3) {
+        (raw_ms, true)
+    } else {
+        (target_ms, false)
     }
 }
 

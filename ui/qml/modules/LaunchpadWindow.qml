@@ -58,7 +58,7 @@ Window {
 
     Behavior on reveal {
         enabled: lpWin.drawerMode
-        Anim { duration: 260 }
+        NumberAnimation { duration: lpWin.open ? 210 : 170; easing.type: Easing.OutCubic }
     }
 
     Connections {
@@ -363,7 +363,7 @@ Window {
         editorOpen = false
     }
 
-    onSurfaceOpenChanged: if (!surfaceOpen) lpGpuReleaseTimer.restart()
+    onSurfaceOpenChanged: if (!surfaceOpen && Core.lowMemoryRenderLoop) lpGpuReleaseTimer.restart()
 
     Timer {
         id: hoverAutoCloseTimer
@@ -391,7 +391,7 @@ Window {
         interval: 2500
         repeat: false
         onTriggered: {
-            if (!lpWin.open && !lpWin.surfaceOpen) {
+            if (Core.lowMemoryRenderLoop && !lpWin.open && !lpWin.surfaceOpen) {
                 WinSurface.releaseWindowResources(lpWin)
             }
         }

@@ -351,7 +351,9 @@ impl Default for WidgetVisibilityConfig {
 #[serde(default)]
 pub struct LyricsConfig {
     pub cache_enabled: bool,
-    pub layer_mode: String,      // "always_on_top" | "normal" | "desktop"
+    pub layer_mode: String, // "always_on_top" | "normal" | "desktop"
+    pub click_through: bool,
+    pub hide_in_fullscreen: bool,
     pub language_mode: String, // "original" | "romanized" | "translation" | "original_translation"
     pub animation_style: String, // "scroll" | "fade" | "slide"
     pub animation_duration_ms: u32,
@@ -380,6 +382,8 @@ impl Default for LyricsConfig {
         Self {
             cache_enabled: true,
             layer_mode: "always_on_top".into(),
+            click_through: false,
+            hide_in_fullscreen: false,
             language_mode: "original".into(),
             animation_style: "scroll".into(),
             animation_duration_ms: 240,
@@ -699,7 +703,12 @@ pub struct PresentationConfig {
     pub notification_dismiss_animation: String,
     pub notification_avoid_drawers: bool,
     pub lyrics_position: String,
+    #[serde(default)]
+    pub lyrics_offsets: std::collections::BTreeMap<String, [u32; 2]>,
+    pub lyrics_offset_x: u32,
+    pub lyrics_offset_y: u32,
     pub lyrics_avoid_drawers: bool,
+    pub reminder_sound: String,
     pub launcher_position: String,
     pub launchpad_mode: String,
     pub launchpad_position: String,
@@ -748,7 +757,11 @@ impl Default for PresentationConfig {
             notification_dismiss_animation: "slide".into(),
             notification_avoid_drawers: true,
             lyrics_position: "top_left".into(),
+            lyrics_offsets: Default::default(),
+            lyrics_offset_x: 0,
+            lyrics_offset_y: 0,
             lyrics_avoid_drawers: true,
+            reminder_sound: "SystemNotification".into(),
             launcher_position: "bottom".into(),
             launchpad_mode: "standalone".into(),
             launchpad_position: "dashboard".into(),
@@ -847,6 +860,45 @@ impl PresentationConfig {
         }
         if !POSITIONS.contains(&self.lyrics_position.as_str()) {
             self.lyrics_position = "top_left".into();
+        }
+        // Migrate legacy global offsets once into the active position's per-position slot.
+        if (self.lyrics_offset_x > 0 || self.lyrics_offset_y > 0)
+            && !self.lyrics_offsets.contains_key(&self.lyrics_position)
+        {
+            self.lyrics_offsets.insert(
+                self.lyrics_position.clone(),
+                [self.lyrics_offset_x.min(600), self.lyrics_offset_y.min(600)],
+            );
+            self.lyrics_offset_x = 0;
+            self.lyrics_offset_y = 0;
+        }
+        self.lyrics_offset_x = self.lyrics_offset_x.min(600);
+        self.lyrics_offset_y = self.lyrics_offset_y.min(600);
+        self.lyrics_offsets.retain(|pos, pair| {
+            if !POSITIONS.contains(&pos.as_str()) {
+                return false;
+            }
+            pair[0] = pair[0].min(600);
+            pair[1] = pair[1].min(600);
+            pair[0] > 0 || pair[1] > 0
+        });
+        const SOUND_PRESETS: &[&str] = &[
+            "SystemNotification",
+            "SystemAsterisk",
+            "SystemExclamation",
+            "SystemHand",
+            "SystemDefault",
+            "Silent",
+        ];
+        let sound_trimmed = self.reminder_sound.trim();
+        let valid_wav = (sound_trimmed.contains('\\') || sound_trimmed.contains('/'))
+            && sound_trimmed.to_ascii_lowercase().ends_with(".wav")
+            && sound_trimmed.len() <= 512
+            && !sound_trimmed.chars().any(char::is_control);
+        if SOUND_PRESETS.contains(&sound_trimmed) || valid_wav {
+            self.reminder_sound = sound_trimmed.to_string();
+        } else {
+            self.reminder_sound = "SystemNotification".into();
         }
         if !["morph", "slide", "fade", "scale", "bounce"]
             .contains(&self.notification_animation.as_str())

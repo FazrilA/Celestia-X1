@@ -116,7 +116,7 @@ QImage extractLiveWindowIcon(HWND hwnd) {
     }
     auto queryMsg = [&](WPARAM kind) -> HICON {
         DWORD_PTR res = 0;
-        if (SendMessageTimeoutW(hwnd, WM_GETICON, kind, 0, SMTO_ABORTIFHUNG, 120, &res) != 0 && res != 0) {
+        if (SendMessageTimeoutW(hwnd, WM_GETICON, kind, 0, SMTO_ABORTIFHUNG, 40, &res) != 0 && res != 0) {
             return reinterpret_cast<HICON>(res);
         }
         return nullptr;
@@ -167,9 +167,28 @@ QImage AppIconProvider::requestImage(const QString &id, QSize *size, const QSize
         bool ok = false;
         const qulonglong raw = hwndStr.toULongLong(&ok);
         if (ok && raw != 0) {
+            const QString cacheKey = QStringLiteral("hwnd:") + hwndStr + QLatin1Char('|') + fallbackPath;
+            {
+                QMutexLocker lock(&m_mutex);
+                if (const auto cached = m_cache.object(cacheKey)) {
+                    QImage img = *cached;
+                    lock.unlock();
+                    if (requestedSize.isValid() && !img.isNull()) {
+                        img = img.scaled(requestedSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                    }
+                    if (size) {
+                        *size = img.size();
+                    }
+                    return img;
+                }
+            }
             HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(raw));
             QImage liveImg = extractLiveWindowIcon(hwnd);
             if (!liveImg.isNull()) {
+                {
+                    QMutexLocker lock(&m_mutex);
+                    m_cache.insert(cacheKey, new QImage(liveImg), liveImg.sizeInBytes());
+                }
                 if (requestedSize.isValid()) {
                     liveImg = liveImg.scaled(requestedSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
                 }
@@ -266,7 +285,7 @@ QImage AppIconProvider::requestImage(const QString &id, QSize *size, const QSize
     if (SUCCEEDED(com)) CoUninitialize();
     if (!iconImg.isNull()) {
         QMutexLocker lock(&m_mutex);
-        m_cache.insert(decoded, new QImage(iconImg));
+        m_cache.insert(decoded, new QImage(iconImg), iconImg.sizeInBytes());
     }
 
     if (requestedSize.isValid() && !iconImg.isNull()) {

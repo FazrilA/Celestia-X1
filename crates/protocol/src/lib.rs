@@ -341,6 +341,11 @@ mod tests {
         cfg.widgets.clock_auto_place_duration_ms = 1200;
         cfg.widgets.lyrics.karaoke_offset_ms = -2000;
         cfg.widgets.lyrics.line_spacing = 4;
+        cfg.widgets.lyrics.click_through = true;
+        cfg.widgets.lyrics.hide_in_fullscreen = true;
+        cfg.presentation.lyrics_offsets.insert("top_center".into(), [0, 26]);
+        cfg.presentation.lyrics_offsets.insert("bottom_left".into(), [120, 85]);
+        cfg.presentation.reminder_sound = "SystemAsterisk".into();
         cfg.visualizer.bar_width = 12;
         cfg.visualizer.bg_opacity = 1.0;
         cfg.wallpaper.transition_duration_ms = 1040;
@@ -351,6 +356,11 @@ mod tests {
         assert_eq!(loaded.widgets.clock_auto_place_duration_ms, 1200);
         assert_eq!(loaded.widgets.lyrics.karaoke_offset_ms, -2000);
         assert_eq!(loaded.widgets.lyrics.line_spacing, 4);
+        assert!(loaded.widgets.lyrics.click_through);
+        assert!(loaded.widgets.lyrics.hide_in_fullscreen);
+        assert_eq!(loaded.presentation.lyrics_offsets.get("top_center"), Some(&[0, 26]));
+        assert_eq!(loaded.presentation.lyrics_offsets.get("bottom_left"), Some(&[120, 85]));
+        assert_eq!(loaded.presentation.reminder_sound, "SystemAsterisk");
         assert_eq!(loaded.visualizer.bar_width, 12);
         assert_eq!(loaded.visualizer.bg_opacity, 1.0);
         assert_eq!(loaded.wallpaper.transition_duration_ms, 1040);
@@ -388,12 +398,22 @@ mod tests {
         cfg.media_title_speed = 0;
         cfg.media_title_hold_ms = u32::MAX;
         cfg.edge_radius = u32::MAX;
+        cfg.lyrics_position = "top_center".into();
+        cfg.lyrics_offset_x = 9999;
+        cfg.lyrics_offset_y = 9999;
+        cfg.lyrics_offsets.insert("invalid_pos".into(), [10, 20]);
+        cfg.reminder_sound = "not_a_real_preset".into();
         cfg.normalize();
         assert_eq!(cfg.notification_position, "top_right");
         assert_eq!(cfg.launchpad_mode, "standalone");
         assert_eq!(cfg.media_title_speed, 10);
         assert_eq!(cfg.media_title_hold_ms, 10000);
         assert_eq!(cfg.edge_radius, 36);
+        assert_eq!(cfg.lyrics_offset_x, 0);
+        assert_eq!(cfg.lyrics_offset_y, 0);
+        assert_eq!(cfg.lyrics_offsets.get("top_center"), Some(&[600, 600]));
+        assert!(!cfg.lyrics_offsets.contains_key("invalid_pos"));
+        assert_eq!(cfg.reminder_sound, "SystemNotification");
         let patch: UiToCore = serde_json::from_str(r#"{"type":"update_presentation_config","patch":{"notification_position":"bottom_center"}}"#).unwrap();
         match patch {
             UiToCore::UpdatePresentationConfig { patch } => {

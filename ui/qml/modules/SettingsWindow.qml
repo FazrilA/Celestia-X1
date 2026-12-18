@@ -6,7 +6,7 @@ import CelestiaUI
 // - Uses the Dashboard Personalization dark sidebar layout
 // - 100% Segoe Fluent Icons (ZERO emoji!), Minimize / Maximize / Close titlebar controls
 // - Full 8-edge native window resizing (`startSystemResize`) + draggable titlebar (`startSystemMove`)
-// - Lazy Loader + GPU resource release on close -> 0 MB VRAM overhead when closed!
+// - Lazy body and delayed release of the hidden window's render resources
 Window {
     id: settingsWin
     objectName: "celestiaShellSettings"
@@ -17,7 +17,7 @@ Window {
     readonly property var navItems: [
         { tab: 1, title: "Bar & Frame",     sub: "Edge position, styles, sizing & live preview", glyph: "\uE740" },
         { tab: 8, title: "Bar Layout",      sub: "Organize, move & toggle widgets on the bar",   glyph: "\uE8FD" },
-        { tab: 9, title: "Popups & Drawers", sub: "Notifications, lyrics, launchers & scrolling", glyph: "\uEA8F" },
+        { tab: 9, title: "Popups & Drawers", sub: "Notifications, launchers & scrolling", glyph: "\uEA8F" },
         { tab: 0, title: "Desktop & Clock", sub: "Startup, gaming mode, widgets & clock styles", glyph: "\uE7F4" },
         { tab: 2, title: "System Tray",     sub: "Pin, reorder & manage notification icons",     glyph: "\uE9D5" },
         { tab: 3, title: "Lyrics",          sub: "Karaoke style, caching, sources & fonts",      glyph: "\uEC4F" },

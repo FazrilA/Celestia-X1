@@ -19,6 +19,10 @@ Item {
     property int focusSeconds: focusMinutes * 60
     property bool focusRunning: false
     property double lastMonthWheelMs: 0
+    property bool timePickerOpen: false
+    property bool eventTimeEnabled: false
+    property int pickedHour24: 9
+    property int pickedMinute: 0
 
     onConfiguredFocusMinutesChanged: focusMinutes = configuredFocusMinutes
     onFocusMinutesChanged: {
@@ -172,11 +176,66 @@ Item {
         return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s
     }
 
+    function formatTimeDisplay(h24, m, use12h) {
+        if (use12h) {
+            const ampm = h24 >= 12 ? "PM" : "AM"
+            const h12 = (h24 % 12) === 0 ? 12 : (h24 % 12)
+            return pad2(h12) + ":" + pad2(m) + " " + ampm
+        }
+        return pad2(h24) + ":" + pad2(m)
+    }
+
+    function formatStoredTime(hm, use12h) {
+        if (!hm || hm.length === 0) return ""
+        const parts = hm.split(":")
+        if (parts.length !== 2) return hm
+        const h = parseInt(parts[0], 10)
+        const m = parseInt(parts[1], 10)
+        if (isNaN(h) || isNaN(m)) return hm
+        return formatTimeDisplay(h, m, use12h)
+    }
+
+    function toggleTimePicker() {
+        if (!timePickerOpen && !eventTimeEnabled) {
+            const now = new Date()
+            let m = Math.ceil((now.getMinutes() + 1) / 5) * 5
+            let h = now.getHours()
+            if (m >= 60) { m = 0; h = (h + 1) % 24 }
+            pickedHour24 = h
+            pickedMinute = m
+            eventTimeEnabled = true
+        }
+        timePickerOpen = !timePickerOpen
+    }
+
+    function stepPickedHour(delta) {
+        eventTimeEnabled = true
+        if (Core.timeFormat12h) {
+            const pm = pickedHour24 >= 12
+            let h12 = (pickedHour24 % 12) + delta
+            while (h12 < 0) h12 += 12
+            h12 = h12 % 12
+            pickedHour24 = (pm ? 12 : 0) + h12
+        } else {
+            pickedHour24 = (pickedHour24 + delta + 24) % 24
+        }
+    }
+
+    function stepPickedMinute(delta) {
+        eventTimeEnabled = true
+        let total = pickedMinute + delta
+        while (total < 0) total += 60
+        pickedMinute = total % 60
+    }
+
     function saveNewEvent() {
         const t = eventInput.text.trim()
         if (t.length === 0) return
-        Core.addCalendarEvent(selectedDateStr, t, "")
+        const hm = eventTimeEnabled ? (pad2(pickedHour24) + ":" + pad2(pickedMinute)) : ""
+        Core.addCalendarEvent(selectedDateStr, t, hm)
         eventInput.text = ""
+        eventTimeEnabled = false
+        timePickerOpen = false
     }
 
     Timer {
@@ -208,21 +267,44 @@ Item {
                 anchors.rightMargin: 10
                 spacing: 8
 
-                Column {
+                StyledRect {
                     Layout.fillWidth: true
-                    spacing: 1
-                    Row {
-                        spacing: 4
-                        Text { text: Core.timeHm; font.pixelSize: 28; font.bold: true; color: Theme.textPrimary }
-                        Text {
-                            anchors.baseline: parent.children[0].baseline
-                            text: Core.timeSec + (Core.timeAmPm.length > 0 ? (" " + Core.timeAmPm) : "")
-                            font.pixelSize: 13
-                            font.bold: true
-                            color: Theme.accent
+                    Layout.fillHeight: true
+                    Layout.topMargin: 4
+                    Layout.bottomMargin: 4
+                    radius: 8
+                    color: clockLinkMa.containsMouse
+                           ? Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.72)
+                           : "transparent"
+
+                    Column {
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: 4
+                        anchors.rightMargin: 4
+                        spacing: 1
+                        Row {
+                            spacing: 4
+                            Text { text: Core.timeHm; font.pixelSize: 28; font.bold: true; color: Theme.textPrimary }
+                            Text {
+                                anchors.baseline: parent.children[0].baseline
+                                text: Core.timeSec + (Core.timeAmPm.length > 0 ? (" " + Core.timeAmPm) : "")
+                                font.pixelSize: 13
+                                font.bold: true
+                                color: Theme.accent
+                            }
                         }
+                        Text { width: parent.width; text: Core.dateFull; elide: Text.ElideRight; font.pixelSize: 10; color: Theme.textSecondary }
                     }
-                    Text { width: parent.width; text: Core.dateFull; elide: Text.ElideRight; font.pixelSize: 10; color: Theme.textSecondary }
+
+                    MouseArea {
+                        id: clockLinkMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Core.openSystemSettings("ms-settings:dateandtime")
+                    }
                 }
 
                 // Inline Pomodoro Focus pill
@@ -532,12 +614,155 @@ Item {
                     }
 
                     StyledRect {
+                        Layout.preferredWidth: timePillRow.implicitWidth + 14
+                        Layout.preferredHeight: 28
+                        radius: 7
+                        color: root.eventTimeEnabled || root.timePickerOpen
+                               ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22)
+                               : Theme.surfaceContainerHigh
+                        border.width: root.timePickerOpen ? 1 : 0
+                        border.color: Theme.accent
+
+                        Row {
+                            id: timePillRow
+                            anchors.centerIn: parent
+                            spacing: 4
+                            FluentIcon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                glyph: "\uE823"
+                                size: 10
+                                color: root.eventTimeEnabled ? Theme.accent : Theme.textSecondary
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: root.eventTimeEnabled
+                                      ? root.formatTimeDisplay(root.pickedHour24, root.pickedMinute, Core.timeFormat12h)
+                                      : "Time"
+                                font.pixelSize: 10
+                                font.bold: root.eventTimeEnabled
+                                color: root.eventTimeEnabled ? Theme.accent : Theme.textSecondary
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.toggleTimePicker()
+                        }
+                    }
+
+                    StyledRect {
                         Layout.preferredWidth: 28
                         Layout.preferredHeight: 28
                         radius: 7
                         color: Theme.accent
                         FluentIcon { anchors.centerIn: parent; glyph: "\uE710"; size: 11; color: Theme.textOnAccent }
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.saveNewEvent() }
+                    }
+                }
+
+                // Inline Time Picker Strip (auto-syncs with Shell 12H/24H format, wheel + steppers)
+                StyledRect {
+                    visible: root.timePickerOpen
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 34
+                    radius: 7
+                    color: Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.85)
+                    border.width: 1
+                    border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.40)
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 6
+                        spacing: 4
+
+                        // Hour stepper (scroll wheel = ±1h)
+                        StyledRect {
+                            Layout.preferredWidth: 22; Layout.preferredHeight: 22; radius: 5
+                            color: Theme.surfaceContainer
+                            Text { anchors.centerIn: parent; text: "-"; font.bold: true; color: Theme.textPrimary }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.stepPickedHour(-1) }
+                        }
+                        StyledRect {
+                            Layout.preferredWidth: 30; Layout.preferredHeight: 22; radius: 5
+                            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.18)
+                            Text {
+                                anchors.centerIn: parent
+                                text: Core.timeFormat12h
+                                      ? root.pad2((root.pickedHour24 % 12) === 0 ? 12 : (root.pickedHour24 % 12))
+                                      : root.pad2(root.pickedHour24)
+                                font.pixelSize: 11; font.bold: true; color: Theme.accent
+                            }
+                            WheelHandler {
+                                onWheel: function(e) { if (e.angleDelta.y !== 0) root.stepPickedHour(e.angleDelta.y > 0 ? 1 : -1) }
+                            }
+                        }
+                        StyledRect {
+                            Layout.preferredWidth: 22; Layout.preferredHeight: 22; radius: 5
+                            color: Theme.surfaceContainer
+                            Text { anchors.centerIn: parent; text: "+"; font.bold: true; color: Theme.textPrimary }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.stepPickedHour(1) }
+                        }
+
+                        Text { text: ":"; font.pixelSize: 12; font.bold: true; color: Theme.textSecondary }
+
+                        // Minute stepper (click = ±5m, scroll wheel = ±1m)
+                        StyledRect {
+                            Layout.preferredWidth: 22; Layout.preferredHeight: 22; radius: 5
+                            color: Theme.surfaceContainer
+                            Text { anchors.centerIn: parent; text: "-"; font.bold: true; color: Theme.textPrimary }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.stepPickedMinute(-5) }
+                        }
+                        StyledRect {
+                            Layout.preferredWidth: 30; Layout.preferredHeight: 22; radius: 5
+                            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.18)
+                            Text {
+                                anchors.centerIn: parent
+                                text: root.pad2(root.pickedMinute)
+                                font.pixelSize: 11; font.bold: true; color: Theme.accent
+                            }
+                            WheelHandler {
+                                onWheel: function(e) { if (e.angleDelta.y !== 0) root.stepPickedMinute(e.angleDelta.y > 0 ? 1 : -1) }
+                            }
+                        }
+                        StyledRect {
+                            Layout.preferredWidth: 22; Layout.preferredHeight: 22; radius: 5
+                            color: Theme.surfaceContainer
+                            Text { anchors.centerIn: parent; text: "+"; font.bold: true; color: Theme.textPrimary }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.stepPickedMinute(5) }
+                        }
+
+                        // AM / PM toggle (auto-shown when Shell is in 12H mode)
+                        StyledRect {
+                            visible: Core.timeFormat12h
+                            Layout.preferredWidth: 36; Layout.preferredHeight: 22; radius: 5
+                            color: Theme.accent
+                            Text {
+                                anchors.centerIn: parent
+                                text: root.pickedHour24 >= 12 ? "PM" : "AM"
+                                font.pixelSize: 10; font.bold: true; color: Theme.textOnAccent
+                            }
+                            MouseArea {
+                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    root.eventTimeEnabled = true
+                                    root.pickedHour24 = (root.pickedHour24 + 12) % 24
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        StyledRect {
+                            Layout.preferredWidth: 42; Layout.preferredHeight: 22; radius: 5
+                            color: Theme.surfaceContainer
+                            Text { anchors.centerIn: parent; text: "Clear"; font.pixelSize: 9; color: Theme.textSecondary }
+                            MouseArea {
+                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                onClicked: { root.eventTimeEnabled = false; root.timePickerOpen = false }
+                            }
+                        }
                     }
                 }
 
@@ -570,6 +795,21 @@ Item {
                             anchors.rightMargin: 6
                             spacing: 6
                             Rectangle { width: 4; height: 12; radius: 2; color: Theme.accent }
+                            StyledRect {
+                                visible: !!(modelData.time_hm && modelData.time_hm.length > 0)
+                                Layout.preferredWidth: evTimeTxt.implicitWidth + 10
+                                Layout.preferredHeight: 18
+                                radius: 5
+                                color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22)
+                                Text {
+                                    id: evTimeTxt
+                                    anchors.centerIn: parent
+                                    text: root.formatStoredTime(modelData.time_hm, Core.timeFormat12h)
+                                    font.pixelSize: 9
+                                    font.bold: true
+                                    color: Theme.accent
+                                }
+                            }
                             Text {
                                 Layout.fillWidth: true
                                 text: modelData.title

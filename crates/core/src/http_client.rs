@@ -33,7 +33,7 @@ pub fn url_encode(input: &str) -> String {
 pub enum HttpFetchResult {
     Ok(String),
     NotFound,
-    TemporaryError(u16),
+    TemporaryError,
 }
 
 /// Performs an HTTPS/HTTP GET with optional extra headers and returns detailed status
@@ -69,7 +69,7 @@ pub fn http_get_detailed(url: &str, extra_headers: &str, timeout_ms: i32) -> Htt
             0,
         );
         if h_session.is_null() {
-            return HttpFetchResult::TemporaryError(0);
+            return HttpFetchResult::TemporaryError;
         }
         let _ = WinHttpSetTimeouts(h_session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
@@ -77,7 +77,7 @@ pub fn http_get_detailed(url: &str, extra_headers: &str, timeout_ms: i32) -> Htt
         let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), port, 0);
         if h_connect.is_null() {
             let _ = WinHttpCloseHandle(h_session);
-            return HttpFetchResult::TemporaryError(0);
+            return HttpFetchResult::TemporaryError;
         }
 
         let verb_w = to_wide("GET");
@@ -99,7 +99,7 @@ pub fn http_get_detailed(url: &str, extra_headers: &str, timeout_ms: i32) -> Htt
         if h_req.is_null() {
             let _ = WinHttpCloseHandle(h_connect);
             let _ = WinHttpCloseHandle(h_session);
-            return HttpFetchResult::TemporaryError(0);
+            return HttpFetchResult::TemporaryError;
         }
 
         let hdr_str = if extra_headers.is_empty() {
@@ -160,10 +160,10 @@ pub fn http_get_detailed(url: &str, extra_headers: &str, timeout_ms: i32) -> Htt
         let _ = WinHttpCloseHandle(h_session);
 
         if !recv_ok {
-            return HttpFetchResult::TemporaryError(0);
+            return HttpFetchResult::TemporaryError;
         }
         if status_code == 429 || status_code >= 500 {
-            return HttpFetchResult::TemporaryError(status_code as u16);
+            return HttpFetchResult::TemporaryError;
         }
         if status_code >= 400 || body.is_empty() {
             return HttpFetchResult::NotFound;

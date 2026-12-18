@@ -112,7 +112,7 @@ Item {
 
     Connections {
         target: Core
-        function onStateChanged() {
+        function onCryptoChanged() {
             if (root.visible) {
                 if (root.hoverIdx >= (root.chartPoints ? root.chartPoints.length : 0)) {
                     root.hoverIdx = -1

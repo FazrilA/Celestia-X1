@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import CelestiaUI
+import "../components/SurfaceLayout.js" as SurfaceLayout
 
 // Caelestia-Shell Liquid-Merged Left-Bar OSD!
 // - Melts seamlessly rightward from the Left Bar (`caelestia_frame.frag` osdRect) right beside the Controls cluster
@@ -12,40 +13,63 @@ Window {
     required property var targetScreen
     property real anchorCenterY: 640
     property bool shown: false
-    property bool controlsOpen: false
-    onControlsOpenChanged: if (controlsOpen) {
-        autoHideTimer.stop()
-        shown = false
-    }
-    readonly property bool surfaceOpen: shown || (visualWidth > 0 && visualHeight > 0)
+    property var avoidRects: []
+    property var targetRects: []
+    property bool geometryReady: false
+    readonly property bool surfaceOpen: shown || reveal > 0
     property string osdKind: "volume" // "volume" | "mic" | "brightness"
     property int osdValue: 50
     property bool osdMuted: false
     property string osdLabel: "50%"
 
     readonly property string barEdge: Core.barPosition || "left"
-    readonly property bool isHorizontalBar: barEdge === "top" || barEdge === "bottom"
+    readonly property string surfaceEdge: placement.edge
+    readonly property bool isHorizontalOsd: surfaceEdge === "top" || surfaceEdge === "bottom"
     readonly property int barSize: Math.max(40, Math.min(72, Core.barWidth || 52))
-    readonly property int pillW: isHorizontalBar ? 186 : 52
-    readonly property int pillH: isHorizontalBar ? 52 : 186
+    readonly property int pillW: placement.width
+    readonly property int pillH: placement.height
     readonly property string screenName: targetScreen ? targetScreen.name : ""
 
-    property real monitorWidth: targetScreen ? targetScreen.width : Screen.width
-    property real monitorHeight: targetScreen ? targetScreen.height : Screen.height
-    property real localTopY: 500
-    property real localLeftX: 500
-    readonly property real visualCenter: isHorizontalBar ? (localLeftX + pillW * 0.5) : (localTopY + pillH * 0.5)
+    property var screenMetrics: ({width: targetScreen ? targetScreen.width : Screen.width,
+                                  height: targetScreen ? targetScreen.height : Screen.height})
+    readonly property var surfaceInsets: SurfaceLayout.insets(barEdge, barSize, Core.frameStyle || "full",
+        Core.borderEnabled, Core.borderThickness, Core.drawerEdge || "auto")
+    readonly property var layoutInsets: {
+        const m = screenMetrics
+        const wx = m.workX === undefined ? 0 : m.workX
+        const wy = m.workY === undefined ? 0 : m.workY
+        const ww = m.workWidth === undefined ? m.width : m.workWidth
+        const wh = m.workHeight === undefined ? m.height : m.workHeight
+        return {left: Math.ceil(Math.max(surfaceInsets.left, wx)), top: Math.ceil(Math.max(surfaceInsets.top, wy)),
+            right: Math.ceil(Math.max(surfaceInsets.right, m.width - wx - ww)),
+            bottom: Math.ceil(Math.max(surfaceInsets.bottom, m.height - wy - wh))}
+    }
+    readonly property var placement: {
+        const horizontal = barEdge === "top" || barEdge === "bottom"
+        const extent = horizontal ? screenMetrics.width : screenMetrics.height
+        const coord = anchorCenterY > 80 ? anchorCenterY : extent - (horizontal ? 220 : 180)
+        // Reserve the whole capsule and both drawer states throughout reveal/resize animations.
+        return SurfaceLayout.avoidEdge(barEdge, coord, 186, 52, screenMetrics.width, screenMetrics.height,
+            layoutInsets, (avoidRects || []).concat(targetRects || []), 24)
+    }
+    readonly property real localTopY: placement.y
+    readonly property real localLeftX: placement.x
+    readonly property real visualCenter: isHorizontalOsd ? (localLeftX + pillW * 0.5) : (localTopY + pillH * 0.5)
+    readonly property real visualX: localLeftX + (surfaceEdge === "right" ? pillW - visualWidth : 0)
+    readonly property real visualY: localTopY + (surfaceEdge === "bottom" ? pillH - visualHeight : 0)
+    onPlacementChanged: if (geometryReady) placeWindow()
 
     // Bound directly into ScreenFrameWindow.osdWidth / osdHeight for smooth concave liquid morph on ANY edge!
     property real reveal: shown && !Core.fullscreenActive ? 1 : 0
-    Behavior on reveal { enabled: !osdWin.controlsOpen; Anim { duration: 210 } }
-    readonly property real visualWidth: controlsOpen ? 0 : isHorizontalBar ? pillW : pillW * reveal
-    readonly property real visualHeight: controlsOpen ? 0 : isHorizontalBar ? pillH * reveal : pillH
+    Behavior on reveal { Anim { duration: 210 } }
+    readonly property real visualWidth: isHorizontalOsd ? pillW : pillW * reveal
+    readonly property real visualHeight: isHorizontalOsd ? pillH * reveal : pillH
 
-    // Keep click-through OSD window permanently mapped (opacity/clip driven) so scrolling NEVER
-    // creates or destroys a D3D11 DXGI swapchain (100% zero flicker on AMD/Windows DWM!)
     screen: targetScreen
-    visible: !Core.fullscreenActive
+    visible: surfaceOpen && !Core.fullscreenActive
+    onVisibleChanged: {
+        if (visible && geometryReady) syncPosition()
+    }
     onClosing: event => {
         event.accepted = false
         autoHideTimer.stop()
@@ -68,62 +92,21 @@ Window {
         return "\uE993"
     }
 
-    function computeLocalTopY(monH) {
-        const edge = Core.borderEnabled ? Math.max(4, Core.borderThickness) : 0
-        const snapZone = 42
-        const desiredY = anchorCenterY > 80 ? anchorCenterY : (monH - 180)
-        const ideal = Math.round(desiredY - pillH * 0.5)
-        if (ideal + pillH >= monH - edge - snapZone) {
-            return Math.max(edge, monH - edge - pillH)
-        }
-        if (ideal <= edge + snapZone) {
-            return edge
-        }
-        return ideal
-    }
-
-    function computeLocalLeftX(monW) {
-        const edge = Core.borderEnabled ? Math.max(4, Core.borderThickness) : 0
-        const snapZone = 42
-        const desiredX = anchorCenterY > 80 ? anchorCenterY : (monW - 220)
-        const ideal = Math.round(desiredX - pillW * 0.5)
-        if (ideal + pillW >= monW - edge - snapZone) return Math.max(edge, monW - edge - pillW)
-        if (ideal <= edge + snapZone) return edge
-        return ideal
-    }
-
     function syncPosition() {
-        const m = WinSurface.monitorMetrics(osdWin, screenName, Core.taskbarHidden)
-        monitorWidth = m.width
-        monitorHeight = m.height
-        let rx = 0
-        let ry = 0
-        if (barEdge === "left") {
-            rx = barSize
-            ry = computeLocalTopY(m.height)
-            localTopY = ry
-        } else if (barEdge === "right") {
-            rx = Math.max(0, m.width - barSize - pillW)
-            ry = computeLocalTopY(m.height)
-            localTopY = ry
-        } else if (barEdge === "top") {
-            rx = computeLocalLeftX(m.width)
-            ry = barSize
-            localLeftX = rx
-        } else {
-            rx = computeLocalLeftX(m.width)
-            ry = Math.max(0, m.height - barSize - pillH)
-            localLeftX = rx
-        }
-        osdWin.x = m.x + rx
-        osdWin.y = m.y + ry
+        screenMetrics = WinSurface.monitorMetrics(osdWin, screenName, Core.taskbarHidden)
+        placeWindow()
+    }
+
+    function placeWindow() {
+        const m = screenMetrics
+        osdWin.x = m.x + localLeftX
+        osdWin.y = m.y + localTopY
         osdWin.width = pillW
         osdWin.height = pillH
-        WinSurface.placeFlushOnScreen(osdWin, screenName, rx, ry, pillW, pillH)
+        WinSurface.placeFlushOnScreen(osdWin, screenName, localLeftX, localTopY, pillW, pillH)
     }
 
     function showOsd(kind, value, muted, label) {
-        if (controlsOpen) return
         osdKind = kind
         osdValue = value
         osdMuted = muted
@@ -145,6 +128,7 @@ Window {
         WinSurface.configureShellWindow(osdWin, true, true)
         WinSurface.registerShellLayer(osdWin, screenName, "osd")
         syncPosition()
+        geometryReady = true
     }
 
     Connections {
@@ -157,22 +141,34 @@ Window {
         }
     }
 
+    Connections {
+        target: osdWin.targetScreen
+        ignoreUnknownSignals: true
+        function onDevicePixelRatioChanged() { Qt.callLater(osdWin.syncPosition) }
+        function onGeometryChanged() { Qt.callLater(osdWin.syncPosition) }
+        function onWidthChanged() { Qt.callLater(osdWin.syncPosition) }
+        function onHeightChanged() { Qt.callLater(osdWin.syncPosition) }
+        function onVirtualXChanged() { Qt.callLater(osdWin.syncPosition) }
+        function onVirtualYChanged() { Qt.callLater(osdWin.syncPosition) }
+        function onLogicalPixelDensityChanged() { Qt.callLater(osdWin.syncPosition) }
+    }
+
     // Content clips smoothly outward from ANY of the 4 bar edges while ScreenFrameWindow draws the liquid body!
     Item {
-        x: osdWin.barEdge === "right" ? (parent.width - width) : 0
-        y: osdWin.barEdge === "bottom" ? (parent.height - height) : 0
-        width: osdWin.isHorizontalBar ? osdWin.width : osdWin.visualWidth
-        height: osdWin.isHorizontalBar ? osdWin.visualHeight : osdWin.height
+        x: osdWin.surfaceEdge === "right" ? (parent.width - width) : 0
+        y: osdWin.surfaceEdge === "bottom" ? (parent.height - height) : 0
+        width: osdWin.isHorizontalOsd ? osdWin.width : osdWin.visualWidth
+        height: osdWin.isHorizontalOsd ? osdWin.visualHeight : osdWin.height
         clip: true
         opacity: {
-            const dim = osdWin.isHorizontalBar ? osdWin.visualHeight : osdWin.visualWidth
+            const dim = osdWin.isHorizontalOsd ? osdWin.visualHeight : osdWin.visualWidth
             return Math.max(0, Math.min(1, (dim - 14) / 28.0))
         }
 
         // VERTICAL BAR OSD (Left / Right)
         ColumnLayout {
-            visible: !osdWin.isHorizontalBar
-            x: osdWin.barEdge === "right" ? 10 : 8
+            visible: !osdWin.isHorizontalOsd
+            x: osdWin.surfaceEdge === "right" ? 10 : 8
             y: 12
             width: osdWin.pillW - 18
             height: osdWin.pillH - 24
@@ -236,9 +232,9 @@ Window {
 
         // HORIZONTAL BAR OSD (Top / Bottom)
         RowLayout {
-            visible: osdWin.isHorizontalBar
+            visible: osdWin.isHorizontalOsd
             x: 12
-            y: osdWin.barEdge === "bottom" ? 10 : 8
+            y: osdWin.surfaceEdge === "bottom" ? 10 : 8
             width: osdWin.pillW - 24
             height: osdWin.pillH - 18
             spacing: 8

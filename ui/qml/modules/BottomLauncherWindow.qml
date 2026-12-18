@@ -21,6 +21,7 @@ Window {
     property vector4d surfaceRadii: Qt.vector4d(22, 22, 22, 22)
     property var contextApp: null // { name, path } when right-clicking an app row
     readonly property bool allApps: searchInput.text.trim().length === 0
+    property bool fileSearchMode: false
     property bool letterPickerOpen: false
 
     readonly property int expandedWidth: 520
@@ -53,7 +54,7 @@ Window {
                                                 : (surfaceEdge === "bottom" ? panelRect.height - visualHeight
                                                    : (panelRect.height - visualHeight) * 0.5))
 
-    Behavior on reveal { Anim { duration: 260 } }
+    Behavior on reveal { NumberAnimation { duration: launcherWin.open ? 210 : 170; easing.type: Easing.OutCubic } }
 
     screen: targetScreen
     visible: (open || surfaceOpen) && !Core.fullscreenActive
@@ -152,6 +153,7 @@ Window {
             contextApp = null
             selectedIndex = 0
             searchInput.text = ""
+            fileSearchMode = false
             open = true
             justOpened = true
             Core.searchApps("")
@@ -179,6 +181,7 @@ Window {
         justOpened = false
         contextApp = null
         letterPickerOpen = false
+        fileSearchMode = false
         openedFromHover = false
         takeoverPinned = false
         open = false
@@ -303,6 +306,12 @@ Window {
     }
 
     Timer {
+        id: searchDebounceTimer
+        interval: 180
+        onTriggered: Core.searchApps(launcherWin.fileSearchMode ? "/ " + searchInput.text : searchInput.text)
+    }
+
+    Timer {
         id: hoverAutoCloseTimer
         interval: 320
         onTriggered: {
@@ -393,8 +402,7 @@ Window {
             y: launcherWin.panelRect.y - launcherWin.visualY
             width: launcherWin.panelRect.width
             height: launcherWin.panelRect.height
-            opacity: launcherWin.open ? 1.0 : 0.0
-            Behavior on opacity { Anim { duration: 170 } }
+            opacity: Math.min(1.0, launcherWin.reveal * 1.25)
 
             ColumnLayout {
                 anchors.fill: parent
@@ -422,6 +430,21 @@ Window {
                             color: Theme.accent
                         }
 
+                        StyledRect {
+                            visible: launcherWin.fileSearchMode
+                            Layout.preferredWidth: 58
+                            Layout.preferredHeight: 24
+                            radius: 7
+                            color: Theme.accent
+                            Text {
+                                anchors.centerIn: parent
+                                text: "/ Files"
+                                font.pixelSize: 10
+                                font.bold: true
+                                color: Theme.textOnAccent
+                            }
+                        }
+
                         TextInput {
                             id: searchInput
                             objectName: "launcherSearch"
@@ -436,7 +459,11 @@ Window {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width
                                 elide: Text.ElideRight
-                                text: "Search apps or type math..."
+                                text: launcherWin.fileSearchMode
+                                      ? "Search files..."
+                                      : (Core.everythingAvailable
+                                         ? "Search apps, math, or / files..."
+                                         : "Search apps or type math...")
                                 color: Theme.textSecondary
                                 opacity: 0.65
                                 font.pixelSize: 13
@@ -445,7 +472,16 @@ Window {
 
                             // openLauncher already requests the full list after clearing the input.
                             onTextChanged: launcherWin.letterPickerOpen = false
-                            onTextEdited: Core.searchApps(text)
+                            onTextEdited: {
+                                if (!launcherWin.fileSearchMode && text.startsWith("/ ")) {
+                                    launcherWin.fileSearchMode = true
+                                    text = text.substring(2)
+                                    cursorPosition = text.length
+                                } else if (launcherWin.fileSearchMode && text.length === 0) {
+                                    launcherWin.fileSearchMode = false
+                                }
+                                searchDebounceTimer.restart()
+                            }
 
                             Keys.onEscapePressed: {
                                 if (launcherWin.letterPickerOpen) launcherWin.letterPickerOpen = false
@@ -643,82 +679,167 @@ Window {
                     }
                 }
 
-                // Inline Right-Click Context Action Bar (Run as Admin / Open File Location)
+                // Inline Right-Click Context Action Bar
                 StyledRect {
                     visible: launcherWin.contextApp !== null
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 40
+                    Layout.preferredHeight: 68
                     radius: 10
                     color: Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.94)
                     border.width: 1
                     border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.6)
 
-                    RowLayout {
+                    ColumnLayout {
                         anchors.fill: parent
                         anchors.leftMargin: 10
                         anchors.rightMargin: 8
-                        spacing: 6
+                        anchors.topMargin: 7
+                        anchors.bottomMargin: 7
+                        spacing: 5
 
-                        Text {
+                        RowLayout {
                             Layout.fillWidth: true
-                            text: launcherWin.contextApp ? launcherWin.contextApp.name : ""
-                            font.pixelSize: 11
-                            font.bold: true
-                            color: Theme.textPrimary
-                            elide: Text.ElideRight
+                            Layout.preferredHeight: 20
+                            spacing: 6
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: launcherWin.contextApp ? launcherWin.contextApp.name : ""
+                                font.pixelSize: 11
+                                font.bold: true
+                                color: Theme.textPrimary
+                                elide: Text.ElideRight
+                            }
+
+                            StyledRect {
+                                Layout.preferredWidth: 24
+                                Layout.preferredHeight: 24
+                                radius: 6
+                                color: "transparent"
+                                FluentIcon { anchors.centerIn: parent; glyph: "\uE711"; size: 9; color: Theme.textSecondary }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: launcherWin.contextApp = null }
+                            }
                         }
 
-                        StyledRect {
-                            Layout.preferredWidth: 104
+                        RowLayout {
+                            Layout.fillWidth: true
                             Layout.preferredHeight: 28
-                            radius: 7
-                            color: adminMa.containsMouse ? Theme.warning : Theme.surfaceContainer
-                            ContextLabel {
-                                glyph: "\uEA18"
-                                label: "Run as Admin"
-                                iconColor: adminMa.containsMouse ? Theme.background : Theme.warning
-                                textColor: adminMa.containsMouse ? Theme.background : Theme.textPrimary
-                            }
-                            MouseArea {
-                                id: adminMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (launcherWin.contextApp) {
-                                        Core.launchAppAdmin(launcherWin.contextApp.path)
-                                        launcherWin.closeLauncher()
+                            spacing: 6
+
+                            StyledRect {
+                                visible: launcherWin.contextApp && !launcherWin.contextApp.is_file
+                                Layout.preferredWidth: 104
+                                Layout.preferredHeight: 28
+                                radius: 7
+                                color: adminMa.containsMouse ? Theme.warning : Theme.surfaceContainer
+                                ContextLabel {
+                                    glyph: "\uEA18"
+                                    label: "Run as Admin"
+                                    iconColor: adminMa.containsMouse ? Theme.background : Theme.warning
+                                    textColor: adminMa.containsMouse ? Theme.background : Theme.textPrimary
+                                }
+                                MouseArea {
+                                    id: adminMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (launcherWin.contextApp) {
+                                            Core.launchAppAdmin(launcherWin.contextApp.path)
+                                            launcherWin.closeLauncher()
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        StyledRect {
-                            Layout.preferredWidth: 120
-                            Layout.preferredHeight: 28
-                            radius: 7
-                            color: locMa.containsMouse ? Theme.accent : Theme.surfaceContainer
-                            ContextLabel {
-                                glyph: "\uE8B7"
-                                label: "Open Location"
-                                iconColor: locMa.containsMouse ? Theme.textOnAccent : Theme.accent
-                                textColor: locMa.containsMouse ? Theme.textOnAccent : Theme.textPrimary
-                            }
-                            MouseArea {
-                                id: locMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (launcherWin.contextApp) {
-                                        Core.openFileLocation(launcherWin.contextApp.path)
-                                        launcherWin.closeLauncher()
+                            StyledRect {
+                                visible: launcherWin.contextApp && !launcherWin.contextApp.is_file
+                                Layout.preferredWidth: 120
+                                Layout.preferredHeight: 28
+                                radius: 7
+                                color: locMa.containsMouse ? Theme.accent : Theme.surfaceContainer
+                                ContextLabel {
+                                    glyph: "\uE8B7"
+                                    label: "Open Location"
+                                    iconColor: locMa.containsMouse ? Theme.textOnAccent : Theme.accent
+                                    textColor: locMa.containsMouse ? Theme.textOnAccent : Theme.textPrimary
+                                }
+                                MouseArea {
+                                    id: locMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (launcherWin.contextApp) {
+                                            Core.openFileLocation(launcherWin.contextApp.path)
+                                            launcherWin.closeLauncher()
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        StyledRect {
-                            Layout.preferredWidth: 24
-                            Layout.preferredHeight: 24
-                            radius: 6
-                            color: "transparent"
-                            FluentIcon { anchors.centerIn: parent; glyph: "\uE711"; size: 9; color: Theme.textSecondary }
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: launcherWin.contextApp = null }
+                            StyledRect {
+                                visible: launcherWin.contextApp && (launcherWin.contextApp.is_file || launcherWin.contextApp.category === "Folder")
+                                Layout.preferredWidth: 132
+                                Layout.preferredHeight: 28
+                                radius: 7
+                                color: revealFileMa.containsMouse ? Theme.accent : Theme.surfaceContainer
+                                ContextLabel {
+                                    glyph: "\uE8B7"
+                                    label: "Reveal in Explorer"
+                                    iconColor: revealFileMa.containsMouse ? Theme.textOnAccent : Theme.accent
+                                    textColor: revealFileMa.containsMouse ? Theme.textOnAccent : Theme.textPrimary
+                                }
+                                MouseArea {
+                                    id: revealFileMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (launcherWin.contextApp) {
+                                            Core.openFileLocation(launcherWin.contextApp.path)
+                                            launcherWin.closeLauncher()
+                                        }
+                                    }
+                                }
+                            }
+
+                            StyledRect {
+                                visible: launcherWin.contextApp && (launcherWin.contextApp.is_file || launcherWin.contextApp.category === "Folder")
+                                Layout.preferredWidth: 90
+                                Layout.preferredHeight: 28
+                                radius: 7
+                                color: copyPathMa.containsMouse ? Theme.accent : Theme.surfaceContainer
+                                ContextLabel {
+                                    glyph: "\uE8C8"
+                                    label: "Copy Path"
+                                    iconColor: copyPathMa.containsMouse ? Theme.textOnAccent : Theme.accent
+                                    textColor: copyPathMa.containsMouse ? Theme.textOnAccent : Theme.textPrimary
+                                }
+                                MouseArea {
+                                    id: copyPathMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (launcherWin.contextApp) {
+                                            Core.copyFilePath(launcherWin.contextApp.path)
+                                            launcherWin.contextApp = null
+                                        }
+                                    }
+                                }
+                            }
+
+                            StyledRect {
+                                visible: launcherWin.contextApp && launcherWin.contextApp.is_file
+                                Layout.preferredWidth: 86
+                                Layout.preferredHeight: 28
+                                radius: 7
+                                color: copyFileMa.containsMouse ? Theme.accent : Theme.surfaceContainer
+                                ContextLabel {
+                                    glyph: "\uE8C8"
+                                    label: "Copy File"
+                                    iconColor: copyFileMa.containsMouse ? Theme.textOnAccent : Theme.accent
+                                    textColor: copyFileMa.containsMouse ? Theme.textOnAccent : Theme.textPrimary
+                                }
+                                MouseArea {
+                                    id: copyFileMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (launcherWin.contextApp) {
+                                            Core.copyFile(launcherWin.contextApp.path)
+                                            launcherWin.contextApp = null
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

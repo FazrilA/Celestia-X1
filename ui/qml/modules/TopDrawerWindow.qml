@@ -11,7 +11,9 @@ Window {
 
     required property var targetScreen
     property bool expanded: false
-    readonly property bool surfaceOpen: expanded || visualWidth > collapsedWidth || visualHeight > collapsedHeight
+    readonly property bool surfaceOpen: expanded
+                                        || visualWidth > collapsedWidth + 0.5
+                                        || visualHeight > collapsedHeight + 0.5
     property int currentTab: 0
     property bool homeDetailsExpanded: false
     property bool showAudioAppsPicker: false
@@ -49,6 +51,10 @@ Window {
     readonly property real mediaProgress: (Core.hasMedia && Core.mediaDurationMs > 0)
                                           ? Math.max(0.0, Math.min(1.0, Core.mediaPositionMs / Core.mediaDurationMs))
                                           : 0.0
+    property bool mediaSeeking: false
+    property real mediaSeekProgress: 0.0
+    property int mediaSeekTargetMs: 0
+    readonly property real mediaDisplayProgress: mediaSeeking ? mediaSeekProgress : mediaProgress
     readonly property int collapsedWidth: isSideDrawer ? (isBarOnly ? 0 : 6) : 88
     readonly property int collapsedHeight: isSideDrawer ? 88 : (isBarOnly ? 0 : 6)
     readonly property int expandedWidth: 500
@@ -61,7 +67,6 @@ Window {
     }
     readonly property int topOffset: drawerEdge === "top" ? edgeInset : 0
     readonly property string screenName: targetScreen ? targetScreen.name : ""
-
     property real shaderCenter: isSideDrawer ? ((targetScreen ? targetScreen.height : Screen.height) * 0.5)
                                              : ((targetScreen ? targetScreen.width : Screen.width) * 0.5)
 
@@ -70,6 +75,53 @@ Window {
         const m = Math.floor(totalSec / 60)
         const s = totalSec % 60
         return m + ":" + (s < 10 ? "0" + s : "" + s)
+    }
+
+    component MediaSeekArea: MouseArea {
+        hoverEnabled: true
+        enabled: Core.hasMedia && Core.mediaDurationMs > 0
+        cursorShape: Qt.PointingHandCursor
+
+        function updateSeek(mouse) {
+            const ratio = Math.max(0.0, Math.min(1.0, mouse.x / Math.max(1, width)))
+            drawerWin.mediaSeekProgress = ratio
+        }
+
+        onPressed: function(mouse) {
+            drawerWin.mediaSeeking = true
+            updateSeek(mouse)
+        }
+        onPositionChanged: function(mouse) {
+            if (pressed) updateSeek(mouse)
+        }
+        onReleased: function(mouse) {
+            updateSeek(mouse)
+            drawerWin.mediaSeekTargetMs = Math.round(drawerWin.mediaSeekProgress * Core.mediaDurationMs)
+            Core.mediaSeek(drawerWin.mediaSeekTargetMs)
+            mediaSeekCommitTimer.restart()
+        }
+        onCanceled: drawerWin.finishMediaSeek()
+    }
+
+    function finishMediaSeek() {
+        mediaSeekCommitTimer.stop()
+        mediaSeeking = false
+    }
+
+    Timer {
+        id: mediaSeekCommitTimer
+        interval: 2200
+        repeat: false
+        onTriggered: drawerWin.finishMediaSeek()
+    }
+
+    Connections {
+        target: Core
+        function onMediaChanged() {
+            if (mediaSeeking && Math.abs(Core.mediaPositionMs - mediaSeekTargetMs) <= 750) {
+                finishMediaSeek()
+            }
+        }
     }
 
     Timer {
@@ -88,9 +140,7 @@ Window {
 
     // FIXES Pixel / One UI / Win 11 / Cover cropping! Always re-sync Win32 HWND height AFTER expandedHeight finishes evaluating!
     onExpandedHeightChanged: {
-        if (expanded && surfaceOpen) {
-            Qt.callLater(syncPosition)
-        }
+        if (expanded && surfaceOpen) syncPosition()
     }
     onDrawerEdgeChanged: {
         Qt.callLater(syncPosition)
@@ -99,8 +149,8 @@ Window {
     property real visualWidth: expanded ? expandedWidth : collapsedWidth
     property real visualHeight: expanded ? expandedHeight : collapsedHeight
 
-    Behavior on visualWidth { Anim { duration: 260 } }
-    Behavior on visualHeight { Anim { duration: 260 } }
+    Behavior on visualWidth { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
+    Behavior on visualHeight { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
 
     screen: targetScreen
     visible: Core.topDrawerEnabled && !Core.fullscreenActive && (expanded || !isBarOnly || surfaceOpen)
@@ -205,7 +255,6 @@ Window {
     onExpandedChanged: {
         openDelayTimer.stop()
         collapseTimer.stop()
-        Core.setDashboardTab(currentTab)
         Core.setDashboardOpen(expanded)
         if (expanded) WinSurface.enforceZOrder()
     }
@@ -310,9 +359,9 @@ Window {
     }
 
     // Main Dashboard Hub Container (anchors flush to whichever edge drawerEdge is!)
-    Item {
-        id: contentClip
-        x: drawerWin.drawerEdge === "left"
+        Item {
+            id: contentClip
+            x: drawerWin.drawerEdge === "left"
            ? drawerWin.edgeInset
            : (drawerWin.drawerEdge === "right"
               ? Math.max(0, drawerWin.width - drawerWin.edgeInset - drawerWin.visualWidth)
@@ -334,7 +383,7 @@ Window {
             width: drawerWin.expandedWidth
             height: drawerWin.expandedHeight
             opacity: drawerWin.expanded ? 1.0 : 0.0
-            Behavior on opacity { Anim { duration: 180 } }
+            Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
 
             ColumnLayout {
                 anchors.fill: parent
@@ -776,7 +825,7 @@ Window {
                                         Layout.fillWidth: true
                                         Layout.preferredHeight: 20
                                         property real phase: 0.0
-                                        property real prog: drawerWin.mediaProgress
+                                        property real prog: drawerWin.mediaDisplayProgress
                                         property bool isPlaying: Core.mediaPlaying && Core.hasMedia
                                         onProgChanged: requestPaint()
                                         onIsPlayingChanged: requestPaint()
@@ -832,6 +881,8 @@ Window {
                                             ctx.lineTo(reachX, midY + 5.5)
                                             ctx.stroke()
                                         }
+
+                                        MediaSeekArea { anchors.fill: parent }
                                     }
 
                                     RowLayout {
@@ -945,17 +996,23 @@ Window {
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 spacing: 4
-                                Rectangle {
+                                Item {
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: 4
-                                    radius: 2
-                                    color: Qt.rgba(Theme.textPrimary.r, Theme.textPrimary.g, Theme.textPrimary.b, 0.16)
+                                    Layout.preferredHeight: 16
                                     Rectangle {
-                                        width: parent.width * drawerWin.mediaProgress
-                                        height: parent.height
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: parent.width
+                                        height: 4
                                         radius: 2
-                                        color: Theme.textPrimary
+                                        color: Qt.rgba(Theme.textPrimary.r, Theme.textPrimary.g, Theme.textPrimary.b, 0.16)
+                                        Rectangle {
+                                            width: parent.width * drawerWin.mediaDisplayProgress
+                                            height: parent.height
+                                            radius: 2
+                                            color: Theme.textPrimary
+                                        }
                                     }
+                                    MediaSeekArea { anchors.fill: parent }
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true
@@ -1116,7 +1173,7 @@ Window {
                                         radius: 2
                                         color: Qt.rgba(Theme.textPrimary.r, Theme.textPrimary.g, Theme.textPrimary.b, 0.18)
                                         Rectangle {
-                                            width: parent.width * drawerWin.mediaProgress
+                                            width: parent.width * drawerWin.mediaDisplayProgress
                                             height: parent.height
                                             radius: 2
                                             color: Theme.accent
@@ -1124,7 +1181,7 @@ Window {
                                     }
                                     // Win11 circular thumb knob
                                     Rectangle {
-                                        x: Math.max(0, Math.min(parent.width - width, parent.width * drawerWin.mediaProgress - width * 0.5))
+                                        x: Math.max(0, Math.min(parent.width - width, parent.width * drawerWin.mediaDisplayProgress - width * 0.5))
                                         anchors.verticalCenter: parent.verticalCenter
                                         width: 14; height: 14; radius: 7
                                         color: Theme.darkMode ? "#454545" : "#FFFFFF"
@@ -1136,6 +1193,7 @@ Window {
                                             color: Theme.accent
                                         }
                                     }
+                                    MediaSeekArea { anchors.fill: parent }
                                 }
 
                                 Text { text: drawerWin.formatMediaTime(Core.mediaDurationMs); font.pixelSize: 9; color: Theme.textSecondary }
@@ -1215,17 +1273,23 @@ Window {
                             }
 
                             // Crisp white overlay progress line
-                            Rectangle {
+                            Item {
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: 3.5
-                                radius: 2
-                                color: Qt.rgba(1, 1, 1, 0.30)
+                                Layout.preferredHeight: 16
                                 Rectangle {
-                                    width: parent.width * drawerWin.mediaProgress
-                                    height: parent.height
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: parent.width
+                                    height: 3.5
                                     radius: 2
-                                    color: "#FFFFFF"
+                                    color: Qt.rgba(1, 1, 1, 0.30)
+                                    Rectangle {
+                                        width: parent.width * drawerWin.mediaDisplayProgress
+                                        height: parent.height
+                                        radius: 2
+                                        color: "#FFFFFF"
+                                    }
                                 }
+                                MediaSeekArea { anchors.fill: parent }
                             }
 
                             Row {

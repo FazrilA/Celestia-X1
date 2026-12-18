@@ -335,6 +335,8 @@ pub struct CalendarEventItem {
     pub date: String, // "YYYY-MM-DD"
     pub title: String,
     pub time_hm: String, // optional e.g. "09:00" or ""
+    #[serde(default)]
+    pub notified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,6 +470,8 @@ pub struct AppEntry {
     pub path: String,
     pub category: String,
     pub is_calc: bool,
+    #[serde(default)]
+    pub is_file: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,6 +519,8 @@ pub struct ShellStateSnapshot {
     pub autostart_enabled: bool,
     #[serde(default)]
     pub gaming_mode_active: bool,
+    #[serde(default)]
+    pub everything_available: bool,
     pub virtual_desktop_backend: String,
     pub time_hm: String,
     pub time_sec: String,
@@ -722,6 +728,7 @@ pub enum UiToCore {
     DeleteCalendarEvent {
         id: u64,
     },
+    TestReminderSound,
     AddVisualizerWhitelist {
         app: String,
     },
@@ -933,8 +940,17 @@ pub enum UiToCore {
     OpenFileLocation {
         path: String,
     },
+    CopyFilePath {
+        path: String,
+    },
+    CopyFile {
+        path: String,
+    },
     MediaAction {
         action: String,
+    },
+    MediaSeek {
+        position_ms: u64,
     },
     SetDashboardOpen {
         open: bool,

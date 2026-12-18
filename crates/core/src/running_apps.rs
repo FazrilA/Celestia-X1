@@ -6,9 +6,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{GUID, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -18,20 +19,23 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetLastActivePopup, GetMessageW, GetPropW, GetWindow, GetWindowLongW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync, TranslateMessage,
-    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow, DispatchMessageW,
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetMessageW,
+    GetPropW, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, RegisterClassW, RegisterShellHookWindow,
+    RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
+    TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, MSG, SC_RESTORE, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
+    GW_OWNER, HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED,
+    HSHELL_WINDOWDESTROYED, MSG, SC_MINIMIZE, SC_RESTORE, SMTO_ABORTIFHUNG, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND,
+    WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
+    WS_POPUP,
 };
 
 static WINDOWS_DIRTY: AtomicBool = AtomicBool::new(true);
 static FS_CHECK_DIRTY: AtomicBool = AtomicBool::new(true);
+static SHELLHOOK_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn is_system_task_manager(name: &str, path: &str, system_root: &str) -> bool {
     let expected = format!(
@@ -43,8 +47,8 @@ fn is_system_task_manager(name: &str, path: &str, system_root: &str) -> bool {
 
 unsafe extern "system" fn window_event_proc(
     _hook: HWINEVENTHOOK,
-    event: u32,
-    hwnd: HWND,
+    _event: u32,
+    _hwnd: HWND,
     id_object: i32,
     id_child: i32,
     _event_thread: u32,
@@ -54,61 +58,109 @@ unsafe extern "system" fn window_event_proc(
     if id_object != 0 || id_child != 0 {
         return;
     }
-    if event == EVENT_OBJECT_LOCATIONCHANGE {
-        // Only react to foreground window rect changes (e.g. YouTube/VLC/F11 fullscreen toggle!)
-        if !hwnd.0.is_null() && hwnd == GetForegroundWindow() {
-            FS_CHECK_DIRTY.store(true, Ordering::Relaxed);
-        }
-        return;
-    }
-    // A control can report OBJID_WINDOW too. Destroyed HWNDs may already be invalid.
-    if matches!(
-        event,
-        EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_NAMECHANGE
-    ) && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD.0 != 0
-    {
-        return;
-    }
     WINDOWS_DIRTY.store(true, Ordering::Relaxed);
-    if event != EVENT_OBJECT_NAMECHANGE {
-        FS_CHECK_DIRTY.store(true, Ordering::Relaxed);
-    }
+    FS_CHECK_DIRTY.store(true, Ordering::Relaxed);
 }
 
-/// Starts a lightweight out-of-context WinEventHook watcher (exact YASB event-driven pattern)
-/// so `list_running_windows()` only runs when a window actually opens/closes/focuses/minimizes/renames,
-/// AND fullscreen enter/exit (including browser video F11/YouTube) is detected within ~120ms!
+unsafe extern "system" fn shell_hook_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let sh_msg = SHELLHOOK_MSG.load(Ordering::Relaxed);
+    if sh_msg != 0 && msg == sh_msg {
+        // Mask HSHELL_HIGHBIT (0x8000) so HSHELL_RUDEAPPACTIVATED & HSHELL_FLASH match cleanly.
+        let code = (wparam.0 as u32) & 0x7FFF;
+        match code {
+            HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWACTIVATED => {
+                WINDOWS_DIRTY.store(true, Ordering::Relaxed);
+                FS_CHECK_DIRTY.store(true, Ordering::Relaxed);
+            }
+            HSHELL_REDRAW => {
+                WINDOWS_DIRTY.store(true, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Starts a lightweight event-driven window watcher matching YASB's architecture:
+/// - `RegisterShellHookWindow` tracks top-level window create/destroy/activate/title-redraw
+///   with ZERO global accessibility hooks (avoids WinUI 3 / Task Manager UIA churn on scroll/tab/close).
+/// - Narrow WinEvent hooks ONLY for foreground, minimize/restore, and UWP cloak/uncloak
+///   (explicitly omitting `EVENT_OBJECT_CREATE/DESTROY/SHOW/HIDE/LOCATIONCHANGE/NAMECHANGE`).
 pub fn start_window_event_watcher() {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| unsafe {
-        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        let events = [
-            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
-            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
-        ];
-        let mut hooks = Vec::new();
-        for (min_ev, max_ev) in events {
-            let h = SetWinEventHook(min_ev, max_ev, None, Some(window_event_proc), 0, 0, flags);
-            if !h.is_invalid() {
-                hooks.push(h);
+    std::thread::Builder::new()
+        .name("celestia-win-events".into())
+        .spawn(|| unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let class_name = windows::core::w!("CelestiaX1ShellHookHost");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(shell_hook_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let shell_hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class_name,
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .ok();
+            let shell_registered = if let Some(hwnd) = shell_hwnd {
+                let msg_id = RegisterWindowMessageW(windows::core::w!("SHELLHOOK"));
+                SHELLHOOK_MSG.store(msg_id, Ordering::Relaxed);
+                msg_id != 0 && RegisterShellHookWindow(hwnd).as_bool()
+            } else {
+                false
+            };
+
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let events = [
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            ];
+            let mut hooks = Vec::new();
+            for (min_ev, max_ev) in events {
+                let h = SetWinEventHook(min_ev, max_ev, None, Some(window_event_proc), 0, 0, flags);
+                if !h.is_invalid() {
+                    hooks.push(h);
+                }
             }
-        }
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        for h in hooks {
-            let _ = UnhookWinEvent(h);
-        }
-    });
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            for h in hooks {
+                let _ = UnhookWinEvent(h);
+            }
+            if let Some(hwnd) = shell_hwnd {
+                if shell_registered {
+                    let _ = DeregisterShellHookWindow(hwnd);
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+        })
+        .ok();
 }
 
 pub fn take_windows_dirty() -> bool {
@@ -179,7 +231,7 @@ pub fn process_info_for_pid(pid: u32) -> Option<(String, String)> {
     process_identity_for_pid(pid).map(|(stem, path, _)| (stem, path))
 }
 
-fn process_identity_for_pid(pid: u32) -> Option<(String, String, u64)> {
+pub(crate) fn process_identity_for_pid(pid: u32) -> Option<(String, String, u64)> {
     let info = unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut created = FILETIME::default();
@@ -462,61 +514,81 @@ unsafe fn task_manager_identity(hwnd: HWND) -> Option<(u32, u64)> {
 }
 
 fn minimize_task_manager(raw: u64, identity: (u32, u64)) {
+    use std::sync::mpsc;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationWindowPattern, UIA_NativeWindowHandlePropertyId,
-        UIA_ProcessIdPropertyId, UIA_WindowPatternId, WindowVisualState_Minimized,
+        CUIAutomation, IUIAutomation, IUIAutomationWindowPattern, UIA_WindowPatternId,
+        WindowVisualState_Minimized,
     };
 
-    // UIA can block on an external provider. Allow at most one outstanding request.
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let worker = std::thread::Builder::new().spawn(move || unsafe {
-        let hwnd = HWND(raw as usize as *mut c_void);
-        if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-            let result = (|| -> windows::core::Result<()> {
-                let automation: IUIAutomation =
-                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-                // Batch cross-process lookups for this click only. Recheck live ownership below.
-                let cache = automation.CreateCacheRequest()?;
-                cache.AddProperty(UIA_NativeWindowHandlePropertyId)?;
-                cache.AddProperty(UIA_ProcessIdPropertyId)?;
-                cache.AddPattern(UIA_WindowPatternId)?;
-                let element = automation.ElementFromHandleBuildCache(hwnd, &cache)?;
-                let pattern: IUIAutomationWindowPattern =
-                    element.GetCachedPatternAs(UIA_WindowPatternId)?;
-                if element.CachedNativeWindowHandle()? == hwnd
-                    && element.CachedProcessId()? as u32 == identity.0
-                    && pattern.CurrentCanMinimize()?.as_bool()
-                    && task_manager_identity(hwnd) == Some(identity)
-                    && !IsIconic(hwnd).as_bool()
-                    && GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == hwnd
-                {
-                    pattern.SetWindowVisualState(WindowVisualState_Minimized)?;
+    // Reuse one lazy UIA worker (spawned only on first elevated Task Manager minimize) so subsequent
+    // clicks skip cold COM/UIA initialization, and run local Win32 guards BEFORE touching UIA.
+    static WORKER: OnceLock<Mutex<Option<mpsc::SyncSender<(u64, (u32, u64))>>>> = OnceLock::new();
+    let lock = WORKER.get_or_init(|| Mutex::new(None));
+    let mut guard = match lock.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if guard.is_none() {
+        let (tx, rx) = mpsc::sync_channel::<(u64, (u32, u64))>(1);
+        let spawned = std::thread::Builder::new()
+            .name("celestia-uia-min".into())
+            .spawn(move || unsafe {
+                if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                    return;
                 }
-                Ok(())
-            })();
-            CoUninitialize();
-            if let Err(err) = result {
-                tracing::warn!(%err, "Task Manager minimize unavailable");
-            }
-            mark_windows_dirty();
+                let automation: Option<IUIAutomation> =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                while let Ok((hwnd_raw, id)) = rx.recv() {
+                    let hwnd = HWND(hwnd_raw as usize as *mut c_void);
+                    if task_manager_identity(hwnd) != Some(id)
+                        || IsIconic(hwnd).as_bool()
+                        || GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) != hwnd
+                    {
+                        continue;
+                    }
+                    if let Some(ref auto) = automation {
+                        let result = (|| -> windows::core::Result<()> {
+                            let element = auto.ElementFromHandle(hwnd)?;
+                            let pattern: IUIAutomationWindowPattern =
+                                element.GetCurrentPatternAs(UIA_WindowPatternId)?;
+                            if pattern.CurrentCanMinimize()?.as_bool() {
+                                pattern.SetWindowVisualState(WindowVisualState_Minimized)?;
+                            }
+                            Ok(())
+                        })();
+                        if let Err(err) = result {
+                            tracing::warn!(%err, "Task Manager minimize unavailable");
+                        }
+                    }
+                    mark_windows_dirty();
+                }
+                drop(automation);
+                CoUninitialize();
+            });
+        if spawned.is_ok() {
+            *guard = Some(tx);
         }
-        BUSY.store(false, Ordering::Release);
-    });
-    if let Err(err) = worker {
-        BUSY.store(false, Ordering::Release);
-        tracing::warn!(%err, "Could not start Task Manager minimize worker");
+    }
+    if let Some(ref tx) = *guard {
+        let _ = tx.try_send((raw, identity));
     }
 }
 
 /// Toggle the selected window, directing activation to its visible owned dialog.
 pub fn activate_or_toggle_window(raw_hwnd: u64) {
+    activate_window_impl(raw_hwnd, true);
+}
+
+/// Activate the selected window without minimizing it when it is already foreground.
+pub fn activate_window(raw_hwnd: u64) {
+    activate_window_impl(raw_hwnd, false);
+}
+
+fn activate_window_impl(raw_hwnd: u64, toggle: bool) {
     if raw_hwnd == 0 {
         return;
     }
@@ -578,8 +650,13 @@ pub fn activate_or_toggle_window(raw_hwnd: u64) {
         let popup_minimized = target != root_hwnd && IsIconic(target).as_bool();
 
         // Only minimize if the window is genuinely foreground & NOT minimized
-        if !root_minimized && !popup_minimized && (fg == target || fg == root_hwnd) {
-            if !ShowWindowAsync(root_hwnd, SW_MINIMIZE).as_bool() {
+        if toggle && !root_minimized && !popup_minimized && (fg == target || fg == root_hwnd) {
+            // Try PostMessage(WM_SYSCOMMAND, SC_MINIMIZE) first (matches YASB & native taskbar animation),
+            // then ShowWindowAsync(SW_MINIMIZE), and only fall back to UIA for elevated Task Manager.
+            if PostMessageW(root_hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0))
+                .is_err()
+                && !ShowWindowAsync(root_hwnd, SW_MINIMIZE).as_bool()
+            {
                 if let Some(identity) = task_manager_identity(root_hwnd) {
                     minimize_task_manager(raw_hwnd, identity);
                 }
@@ -696,9 +773,11 @@ fn target_identity_matches(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_system_task_manager, target_identity_matches, window_event_proc};
+    use super::{
+        is_system_task_manager, shell_hook_wnd_proc, target_identity_matches, window_event_proc,
+    };
     use windows::core::w;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -856,28 +935,25 @@ mod tests {
     fn child_controls_do_not_trigger_scans_but_window_changes_do() {
         unsafe {
             let root = fixture(WS_OVERLAPPEDWINDOW, HWND::default());
-            let child = fixture(WS_CHILD, root);
-            let notify =
-                |hwnd, event| window_event_proc(Default::default(), event, hwnd, 0, 0, 0, 0);
             super::take_windows_dirty();
             super::take_fs_dirty();
-            for event in [
-                EVENT_OBJECT_CREATE,
-                EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_HIDE,
-                EVENT_OBJECT_NAMECHANGE,
-            ] {
-                notify(child, event);
-                assert!(!super::take_windows_dirty());
-                assert!(!super::take_fs_dirty());
-                notify(root, event);
-                assert!(super::take_windows_dirty());
-                assert_eq!(super::take_fs_dirty(), event != EVENT_OBJECT_NAMECHANGE);
-            }
-            DestroyWindow(root).unwrap();
-            notify(root, EVENT_OBJECT_DESTROY);
+            // Non-window object IDs (child controls / items) must be ignored.
+            window_event_proc(Default::default(), EVENT_SYSTEM_FOREGROUND, root, -4, 0, 0, 0);
+            assert!(!super::take_windows_dirty());
+            assert!(!super::take_fs_dirty());
+            // Top-level object (OBJID_WINDOW == 0, child == 0) marks dirty.
+            window_event_proc(Default::default(), EVENT_SYSTEM_FOREGROUND, root, 0, 0, 0, 0);
             assert!(super::take_windows_dirty());
             assert!(super::take_fs_dirty());
+            // SHELLHOOK high-bit variants (HSHELL_FLASH / HSHELL_RUDEAPPACTIVATED) must also mark dirty.
+            super::SHELLHOOK_MSG.store(WM_APP + 77, std::sync::atomic::Ordering::Relaxed);
+            shell_hook_wnd_proc(root, WM_APP + 77, WPARAM((HSHELL_REDRAW | 0x8000) as usize), LPARAM(root.0 as isize));
+            assert!(super::take_windows_dirty());
+            assert!(!super::take_fs_dirty());
+            shell_hook_wnd_proc(root, WM_APP + 77, WPARAM((HSHELL_WINDOWACTIVATED | 0x8000) as usize), LPARAM(root.0 as isize));
+            assert!(super::take_windows_dirty());
+            assert!(super::take_fs_dirty());
+            DestroyWindow(root).unwrap();
         }
     }
 

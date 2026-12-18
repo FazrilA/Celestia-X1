@@ -6,10 +6,8 @@
 #include <QQmlContext>
 #include <QQuickWindow>
 #include <QSurfaceFormat>
-#include <QTimer>
 #include <windows.h>
 #include <shellapi.h>
-#include <psapi.h>
 
 #include "app_icon_provider.hpp"
 #include "ipc_client.hpp"
@@ -63,18 +61,6 @@ extern "C" __declspec(dllexport) int celestia_run_ui(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty(QStringLiteral("WinSurface"), &surfaceHelper);
 
     ipcClient.start();
-
-    // Idle memory diet: every 30s, hand cold (not recently touched) pages back to Windows.
-    // Hot pages fault straight back in on demand, so there is no functional or visual change;
-    // it only removes the long-lived "high-water mark" of decoded images / shader & QML compile
-    // scratch from the Working Set that Task Manager reports.
-    QTimer workingSetTrimTimer;
-    workingSetTrimTimer.setInterval(45000);
-    QObject::connect(&workingSetTrimTimer, &QTimer::timeout, &app, []() {
-        EmptyWorkingSet(GetCurrentProcess());
-    });
-    workingSetTrimTimer.start();
-    QTimer::singleShot(10000, &app, []() { EmptyWorkingSet(GetCurrentProcess()); });
 
     QObject::connect(
         &engine,

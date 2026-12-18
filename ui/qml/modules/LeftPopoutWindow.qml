@@ -1,4 +1,4 @@
-import QtQuick
+﻿import QtQuick
 import QtQuick.Layouts
 import CelestiaUI
 
@@ -166,7 +166,7 @@ Window {
 
     // Share the reveal fraction across section and edge changes, including reversals.
     property real reveal: expanded ? 1 : 0
-    Behavior on reveal { Anim { duration: 240 } }
+    Behavior on reveal { NumberAnimation { duration: popoutWin.expanded ? 210 : 170; easing.type: Easing.OutCubic } }
     readonly property real visualWidth: targetWidth * (isHorizontalBar ? 1 : reveal)
     readonly property real visualHeight: targetHeight * (isHorizontalBar ? reveal : 1)
     readonly property real visualCenter: clampedCenter
@@ -199,7 +199,7 @@ Window {
     function openSectionFromHover(nextSection, anchorCoord) {
         if (Core.fullscreenActive) return
         if (nextSection === "settings") {
-            openSettingsWindowRequested(0)
+            openSettingsWindowRequested(1)
             return
         }
         hoverAutoCloseTimer.stop()
@@ -215,7 +215,7 @@ Window {
         if (Core.fullscreenActive) return
         if (nextSection === "settings") {
             close()
-            openSettingsWindowRequested(0)
+            openSettingsWindowRequested(1)
             return
         }
         hoverAutoCloseTimer.stop()
@@ -330,7 +330,7 @@ Window {
 
     onActiveChanged: {
         if (active && trayMenuHold) {
-            // User clicked back onto our Tray popout — keep it open and release hold!
+            // User clicked back onto our Tray popout â€” keep it open and release hold!
             trayMenuHold = false
             trayMenuSeenNative = false
             trayMenuWatchTimer.stop()
@@ -397,16 +397,16 @@ Window {
 
     onSurfaceOpenChanged: {
         if (surfaceOpen) gpuReleaseTimer.stop()
-        else gpuReleaseTimer.restart()
+        else if (Core.lowMemoryRenderLoop) gpuReleaseTimer.restart()
     }
 
-    // Release idle popout D3D11 swapchain & render thread 2.5s after closing (saves ~35MB private RAM + ~10 threads!)
+    // Release idle popout D3D11 swapchain & render thread only when Low-Memory Render Loop is ON.
     Timer {
         id: gpuReleaseTimer
         interval: 2500
         repeat: false
         onTriggered: {
-            if (!popoutWin.surfaceOpen && !popoutWin.expanded) {
+            if (Core.lowMemoryRenderLoop && !popoutWin.surfaceOpen && !popoutWin.expanded) {
                 WinSurface.releaseWindowResources(popoutWin)
             }
         }
@@ -451,8 +451,7 @@ Window {
             id: innerPanel
             width: popoutWin.targetWidth
             height: popoutWin.targetHeight
-            opacity: popoutWin.expanded ? 1.0 : 0.0
-            Behavior on opacity { Anim { duration: 180 } }
+            opacity: Math.min(1.0, popoutWin.reveal * 1.25)
 
             focus: true
             Keys.onEscapePressed: popoutWin.close()

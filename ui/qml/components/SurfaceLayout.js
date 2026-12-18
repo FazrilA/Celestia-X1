@@ -31,6 +31,16 @@ function anchor(position, w, h, sw, sh, inset, margin) {
     }
 }
 
+// Convert inward edge/corner offsets into signed screen deltas matching `position`.
+function lyricsOffset(position, offsetX, offsetY) {
+    const ox = Math.max(0, Number(offsetX) || 0)
+    const oy = Math.max(0, Number(offsetY) || 0)
+    return {
+        dx: position.endsWith("_left") ? ox : (position.endsWith("_right") ? -ox : 0),
+        dy: position.startsWith("top_") ? oy : (position.startsWith("bottom_") ? -oy : 0)
+    }
+}
+
 function edgeRect(edge, coord, w, h, sw, sh, inset) {
     const cx = coord >= 0 ? coord : sw / 2
     const cy = coord >= 0 ? coord : sh / 2
@@ -96,6 +106,52 @@ function pixelObstacles(rects) {
         out.push({x: x, y: y, width: Math.ceil(r.x + r.width) - x, height: Math.ceil(r.y + r.height) - y})
     }
     return out
+}
+
+function avoidEdge(edge, coord, length, depth, sw, sh, inset, obstacles, gap) {
+    const vertical = edge === "left" || edge === "right"
+    const opposite = {left: "right", right: "left", top: "bottom", bottom: "top"}
+    const choices = [edge, opposite[edge]].concat(vertical ? ["top", "bottom"] : ["left", "right"])
+    const bounds = {x: inset.left, y: inset.top,
+        width: Math.max(1, sw - inset.left - inset.right),
+        height: Math.max(1, sh - inset.top - inset.bottom)}
+    const occupied = pixelObstacles(obstacles || [])
+    let best = null
+    let leastOverlap = Infinity
+    for (let i = 0; i < choices.length; ++i) {
+        const side = choices[i]
+        const sideVertical = side === "left" || side === "right"
+        const rect = edgeRect(side, sideVertical === vertical ? coord : -1,
+            sideVertical ? depth : length, sideVertical ? length : depth, sw, sh, inset)
+        const axis = sideVertical ? "y" : "x"
+        const start = sideVertical ? bounds.y : bounds.x
+        const end = start + (sideVertical ? bounds.height - rect.height : bounds.width - rect.width)
+        rect[axis] = Math.max(start, Math.min(end, Math.round(rect[axis])))
+        if (rect[axis] >= end - 42) rect[axis] = end
+        else if (rect[axis] <= start + 42) rect[axis] = start
+        // Constrain the search to this edge; a free 2D position could detach the shader body.
+        const rail = {x: rect.x, y: rect.y,
+            width: sideVertical ? rect.width : bounds.width,
+            height: sideVertical ? bounds.height : rect.height}
+        if (sideVertical) rail.y = bounds.y
+        else rail.x = bounds.x
+        const point = avoid(rect, occupied, rail, gap)
+        const candidate = {x: point.x, y: point.y, width: rect.width, height: rect.height, edge: side}
+        if (!point.blocked) return candidate
+        let overlap = 0
+        for (let k = 0; k < occupied.length; ++k) {
+            const o = occupied[k]
+            overlap += Math.max(0, Math.min(point.x + rect.width + gap, o.x + o.width) - Math.max(point.x - gap, o.x))
+                     * Math.max(0, Math.min(point.y + rect.height + gap, o.y + o.height) - Math.max(point.y - gap, o.y))
+        }
+        if (overlap < leastOverlap) {
+            leastOverlap = overlap
+            best = candidate
+        }
+    }
+    // No edge fits: keep the OSD visible at the least occupied bounded position.
+    best.blocked = true
+    return best
 }
 
 function cornerRadii(rect, bounds, radius, neighbors) {

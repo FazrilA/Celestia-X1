@@ -25,7 +25,9 @@ Window {
     property real launchpadHeight: 0
     property real launchpadCornerRadius: 22
     property string launchpadEdge: "top"
-    property real osdCenter: 640
+    property real osdX: 0
+    property real osdY: 0
+    property string osdEdge: barEdge
     property real osdWidth: 0
     property real osdHeight: 186
     property real osdCornerRadius: 20
@@ -169,6 +171,13 @@ Window {
         function onLogicalPixelDensityChanged() { Qt.callLater(frameWin.syncGeometry) }
     }
 
+    // Guarantee DWM receives a clean zeroed frame whenever any animated surface closes.
+    onLeftPopoutWidthChanged: if (leftPopoutWidth <= 0) WinSurface.requestWindowUpdate(frameWin)
+    onLeftPopoutHeightChanged: if (leftPopoutHeight <= 0) WinSurface.requestWindowUpdate(frameWin)
+    onLauncherHeightChanged: if (launcherHeight <= 0) WinSurface.requestWindowUpdate(frameWin)
+    onLaunchpadHeightChanged: if (launchpadHeight <= 0) WinSurface.requestWindowUpdate(frameWin)
+    onDrawerHeightChanged: if (drawerHeight <= 0) WinSurface.requestWindowUpdate(frameWin)
+
     ShaderEffect {
         id: frameShader
         anchors.fill: parent
@@ -195,11 +204,15 @@ Window {
         )
         property vector4d launchpadRect: Qt.vector4d(frameWin.launchpadX, frameWin.launchpadY, frameWin.launchpadWidth, frameWin.launchpadHeight)
         property vector4d osdRect: Qt.vector4d(
-            frameWin.osdCenter,
+            frameWin.osdX,
+            frameWin.osdY,
             frameWin.osdWidth,
-            frameWin.osdHeight,
-            frameWin.osdCornerRadius
+            frameWin.osdHeight
         )
+        property vector4d osdRadii: frameWin.osdWidth > 0 && frameWin.osdHeight > 0
+            ? frameWin.surfaceRadii(frameWin.osdX, frameWin.osdY, frameWin.osdWidth, frameWin.osdHeight, frameWin.osdCornerRadius, [])
+            : Qt.vector4d(frameWin.osdCornerRadius, frameWin.osdCornerRadius, frameWin.osdCornerRadius, frameWin.osdCornerRadius)
+        property real osdEdge: frameWin.edgeToId(frameWin.osdEdge)
         property vector4d leftPopoutRect: Qt.vector4d(
             frameWin.leftPopoutCenter,
             frameWin.leftPopoutWidth,
@@ -212,17 +225,23 @@ Window {
             frameWin.notifWidth,
             frameWin.notifHeight
         )
-        property vector4d launcherRadii: frameWin.surfaceRadii(
-            frameWin.launcherX, frameWin.launcherY, frameWin.launcherWidth, frameWin.launcherHeight,
-            frameWin.launcherCornerRadius, frameWin.notifContact)
-        property vector4d launchpadRadii: frameWin.surfaceRadii(
-            frameWin.launchpadX, frameWin.launchpadY, frameWin.launchpadWidth, frameWin.launchpadHeight,
-            frameWin.launchpadCornerRadius, frameWin.notifContact)
+        property vector4d launcherRadii: frameWin.launcherWidth > 0 && frameWin.launcherHeight > 0
+            ? frameWin.surfaceRadii(frameWin.launcherX, frameWin.launcherY, frameWin.launcherWidth, frameWin.launcherHeight,
+                                    frameWin.launcherCornerRadius, frameWin.notifContact)
+            : Qt.vector4d(frameWin.launcherCornerRadius, frameWin.launcherCornerRadius, frameWin.launcherCornerRadius, frameWin.launcherCornerRadius)
+        property vector4d launchpadRadii: frameWin.launchpadWidth > 0 && frameWin.launchpadHeight > 0
+            ? frameWin.surfaceRadii(frameWin.launchpadX, frameWin.launchpadY, frameWin.launchpadWidth, frameWin.launchpadHeight,
+                                    frameWin.launchpadCornerRadius, frameWin.notifContact)
+            : Qt.vector4d(frameWin.launchpadCornerRadius, frameWin.launchpadCornerRadius, frameWin.launchpadCornerRadius, frameWin.launchpadCornerRadius)
         property vector4d notifRadii: frameWin.notificationRadii
-        property vector4d drawerLimits: frameWin.panelLimits(frameWin.resolvedDrawerEdge, frameWin.drawerCenter,
-            frameWin.drawerWidth, frameWin.drawerHeight, frameWin.drawerCornerRadius)
-        property vector4d popoutLimits: frameWin.panelLimits(frameWin.barEdge, frameWin.leftPopoutCenter,
-            frameWin.leftPopoutWidth, frameWin.leftPopoutHeight, frameWin.leftPopoutCornerRadius)
+        property vector4d drawerLimits: frameWin.notifContact.length > 0 && frameWin.drawerWidth > 0 && frameWin.drawerHeight > 0
+            ? frameWin.panelLimits(frameWin.resolvedDrawerEdge, frameWin.drawerCenter,
+                                   frameWin.drawerWidth, frameWin.drawerHeight, frameWin.drawerCornerRadius)
+            : Qt.vector4d(frameWin.drawerCornerRadius, frameWin.drawerCornerRadius, frameWin.drawerCornerRadius, frameWin.drawerCornerRadius)
+        property vector4d popoutLimits: frameWin.notifContact.length > 0 && frameWin.leftPopoutWidth > 0 && frameWin.leftPopoutHeight > 0
+            ? frameWin.panelLimits(frameWin.barEdge, frameWin.leftPopoutCenter,
+                                   frameWin.leftPopoutWidth, frameWin.leftPopoutHeight, frameWin.leftPopoutCornerRadius)
+            : Qt.vector4d(frameWin.leftPopoutCornerRadius, frameWin.leftPopoutCornerRadius, frameWin.leftPopoutCornerRadius, frameWin.leftPopoutCornerRadius)
         property real notifOpacity: frameWin.notifOpacity
         property vector4d barStyle: Qt.vector4d(frameWin.presentation.bar_style === "adaptive" && frameWin.presentation.islands ? 1 : 0,
             frameWin.presentation.rail_height || 0,

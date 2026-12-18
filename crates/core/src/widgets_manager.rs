@@ -96,10 +96,6 @@ impl WidgetsManager {
         self.widgets_dir.to_string_lossy().to_string()
     }
 
-    pub fn edit_mode(&self) -> bool {
-        self.edit_mode
-    }
-
     pub fn set_edit_mode(&mut self, enabled: bool) {
         self.edit_mode = enabled;
     }

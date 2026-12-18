@@ -17,7 +17,23 @@ QtObject {
         return SurfaceLayout.edgeRect(edge, center, w, h, screenFrame.width, screenFrame.height, surfaceInsets)
     }
 
-    readonly property var popupObstacles: drawerRects(false)
+    // Actual notification footprint: notifications dodge tooltips using the tooltip's base rect,
+    // so tooltips avoiding this resolved rect cannot form a feedback loop.
+    readonly property var notificationRect: (topRightNotif && topRightNotif.visible && topRightNotif.visualWidth > 0)
+        ? [{ x: topRightNotif.visualX, y: topRightNotif.visualY,
+             width: topRightNotif.visualWidth, height: topRightNotif.visualHeight }] : []
+    // Monitor-local base rect of the active bar tooltip (used only for dodge calculations).
+    readonly property var tooltipObstacle: {
+        const t = leftBar ? leftBar.tooltipBaseRect : null
+        if (!t || t.width <= 0 || t.height <= 0) return []
+        const pad = 8
+        return [{ x: t.x - pad, y: t.y - pad, width: t.width + 2 * pad, height: t.height + 2 * pad }]
+    }
+
+    // Skip per-frame obstacle array churn during drawer animations unless a floating popup is visible.
+    readonly property var popupObstacles: (topRightNotif && topRightNotif.visible)
+        || (rightOsd && rightOsd.visible) || (topLyrics && topLyrics.visible)
+        ? drawerRects(false) : []
 
     function drawerRects(target) {
         let out = []
@@ -56,9 +72,11 @@ QtObject {
         launchpadHeight: launchpadWin.visible && launchpadWin.drawerMode ? launchpadWin.visualHeight : 0
         launchpadCornerRadius: 22
         launchpadEdge: launchpadWin.surfaceEdge
-        osdCenter: rightOsd.visualCenter
-        osdWidth: rightOsd.visible && !leftPopout.expanded ? rightOsd.visualWidth : 0
-        osdHeight: rightOsd.visible && !leftPopout.expanded ? rightOsd.visualHeight : 0
+        osdX: rightOsd.visualX
+        osdY: rightOsd.visualY
+        osdEdge: rightOsd.surfaceEdge
+        osdWidth: rightOsd.visible && rightOsd.surfaceOpen ? rightOsd.visualWidth : 0
+        osdHeight: rightOsd.visible && rightOsd.surfaceOpen ? rightOsd.visualHeight : 0
         osdCornerRadius: 20
         leftPopoutCenter: leftPopout.visualCenter
         leftPopoutWidth: leftPopout.visible ? leftPopout.visualWidth : 0
@@ -70,7 +88,7 @@ QtObject {
         notifX: topRightNotif.visualX
         notifY: topRightNotif.visualY
         notifOpacity: topRightNotif.visible ? topRightNotif.surfaceOpacity : 0
-        notifNeighbors: topRightNotif.avoidDrawers ? root.popupObstacles : []
+        notifNeighbors: (topRightNotif.visible && topRightNotif.avoidDrawers) ? root.popupObstacles : []
         barGroupRects: leftBar.groupRects
     }
 
@@ -78,6 +96,7 @@ QtObject {
         targetScreen: root.primaryScreen
         activePopoutSection: bottomLauncher.open ? "search" : (launchpadWin.open ? "launchpad" : (leftPopout.expanded ? leftPopout.section : ""))
         osdActive: rightOsd.shown
+        avoidRects: root.notificationRect
         onOpenDashboardTabRequested: function(tabIndex) {
             leftPopout.close()
             bottomLauncher.closeLauncher()
@@ -173,10 +192,22 @@ QtObject {
 
     property var topDrawer: TopDrawerWindow {
         targetScreen: root.primaryScreen
+        onExpandedChanged: WinSurface.setOutsideClickWatch(expanded)
         onOpenSettingsRequested: {
             leftPopout.close()
             topDrawer.expanded = false
             settingsWindow.openWindow(1)
+        }
+
+        property var outsideClickWatcher: Connections {
+            target: WinSurface
+            function onOutsideMousePressed(x, y) {
+                if (topDrawer.expanded
+                        && !WinSurface.pointInsideWindow(topDrawer, x, y)
+                        && !WinSurface.pointInsideWindow(leftBar, x, y)) {
+                    topDrawer.expanded = false
+                }
+            }
         }
     }
 
@@ -201,7 +232,7 @@ QtObject {
         surfaceRadii: screenFrame.notificationRadii
         targetScreen: root.primaryScreen
         avoidRects: root.popupObstacles
-        targetRects: root.drawerRects(true)
+        targetRects: root.drawerRects(true).concat(root.tooltipObstacle)
     }
 
     property var shortcutWatcher: Connections {
@@ -246,7 +277,11 @@ QtObject {
     }
 
     property var rightOsd: OsdWindow {
-        controlsOpen: leftPopout.surfaceOpen && leftPopout.section === "controls"
+        avoidRects: root.popupObstacles.concat(topDrawer.visible && !topDrawer.surfaceOpen
+            ? [root.panelRect(topDrawer.drawerEdge, topDrawer.shaderCenter, topDrawer.visualWidth, topDrawer.visualHeight)] : [])
+            .concat(topRightNotif.visible ? [{x: topRightNotif.visualX,
+            y: topRightNotif.visualY, width: topRightNotif.visualWidth, height: topRightNotif.visualHeight}] : [])
+        targetRects: root.drawerRects(true)
         targetScreen: root.primaryScreen
         anchorCenterY: leftBar.statusClusterCenterY()
     }
@@ -273,6 +308,10 @@ QtObject {
     property var topLyrics: TopLyricsWindow {
         targetScreen: root.primaryScreen
         avoidRects: root.popupObstacles
+        dashboardCenterX: topDrawer.drawerEdge === "top" || topDrawer.drawerEdge === "bottom"
+                          ? topDrawer.shaderCenter : (topDrawer.targetScreen ? topDrawer.targetScreen.width * 0.5 : Screen.width * 0.5)
+        dashboardCenterY: topDrawer.drawerEdge === "left" || topDrawer.drawerEdge === "right"
+                          ? topDrawer.shaderCenter : (topDrawer.targetScreen ? topDrawer.targetScreen.height * 0.5 : Screen.height * 0.5)
     }
 
     // Phase 4: Persistent In-Place Desktop Widgets Model (NEVER destroys/blinks windows on drag/resize!)
@@ -432,9 +471,13 @@ QtObject {
     property var connWatcher: Connections {
         target: Core
         function onConnectedChanged() {
+            WinSurface.setLowMemoryRenderLoop(Core.lowMemoryRenderLoop)
             if (Core.connected) {
                 root.pinTimer.restart()
             }
+        }
+        function onStateChanged() {
+            WinSurface.setLowMemoryRenderLoop(Core.lowMemoryRenderLoop)
         }
     }
 }

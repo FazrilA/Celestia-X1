@@ -17,6 +17,7 @@
 
 namespace {
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\CelestiaX1Core";
+constexpr DWORD kIpcWriteTimeoutMs = 250;
 }
 
 IpcClient::IpcClient(QObject *parent) : QObject(parent) {
@@ -84,9 +85,7 @@ void IpcClient::start() {
 }
 
 void IpcClient::stop() {
-    if (!m_running.exchange(false)) {
-        return;
-    }
+    m_running.store(false);
     {
         QMutexLocker lock(&m_pipeMutex);
         if (m_pipe != INVALID_HANDLE_VALUE) {
@@ -197,8 +196,10 @@ void IpcClient::readerLoop() {
                         emit shortcutTriggered(action);
                     }, Qt::QueuedConnection);
                 } else if (type == QStringLiteral("launcher_results")) {
+                    const QString query = obj.value(QStringLiteral("query")).toString();
                     const QVariantList items = obj.value(QStringLiteral("items")).toArray().toVariantList();
-                    QMetaObject::invokeMethod(this, [this, items]() {
+                    QMetaObject::invokeMethod(this, [this, query, items]() {
+                        if (query != m_latestLauncherQuery) return;
                         m_launcherResults = items;
                         emit launcherResultsChanged();
                     }, Qt::QueuedConnection);
@@ -278,7 +279,14 @@ bool IpcClient::sendJsonLine(const QByteArray &jsonLine) {
         &ov
     );
     if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        ok = GetOverlappedResult(m_pipe, &ov, &written, TRUE);
+        const DWORD waitResult = WaitForSingleObject(writeEvent, kIpcWriteTimeoutMs);
+        if (waitResult != WAIT_OBJECT_0) {
+            // Do not let a stalled Core pipe freeze the Qt GUI or shutdown path.
+            CancelIoEx(m_pipe, &ov);
+            ok = GetOverlappedResult(m_pipe, &ov, &written, TRUE);
+        } else {
+            ok = GetOverlappedResult(m_pipe, &ov, &written, FALSE);
+        }
     }
     CloseHandle(writeEvent);
     return ok && written == payload.size();
@@ -311,6 +319,7 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     m_maximizedActive = s.value(QStringLiteral("maximized_active"), false).toBool();
     m_autostartEnabled = s.value(QStringLiteral("autostart_enabled"), false).toBool();
     m_gamingModeActive = s.value(QStringLiteral("gaming_mode_active"), false).toBool();
+    m_everythingAvailable = s.value(QStringLiteral("everything_available"), false).toBool();
     m_vdBackend = s.value(QStringLiteral("virtual_desktop_backend"), m_vdBackend).toString();
     // Clock fields are driven locally by `m_clockTimer` (`clockChanged()`) to avoid 1Hz IPC churn.
     m_activeWindowTitle = s.value(QStringLiteral("active_window_title"), QStringLiteral("Desktop")).toString();
@@ -546,6 +555,7 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     m_runningWindows = s.value(QStringLiteral("running_windows")).toList();
     m_trayApps = s.value(QStringLiteral("tray_apps")).toList();
     m_weather = s.value(QStringLiteral("weather")).toMap();
+    const QVariantMap previousCrypto = m_crypto;
     m_crypto = s.value(QStringLiteral("crypto")).toMap();
     m_disks = s.value(QStringLiteral("disks")).toList();
     m_smartClockXNorm = s.value(QStringLiteral("smart_clock_x_norm"), 0.72).toDouble();
@@ -581,6 +591,7 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     if (previousNotifications != m_notifications) emit notificationsChanged();
     if (previousWindows != m_runningWindows) emit runningWindowsChanged();
     if (previousTray != m_trayApps) emit trayAppsChanged();
+    if (previousCrypto != m_crypto) emit cryptoChanged();
     emit stateChanged();
     if (mediaStateChanged)
         emit mediaChanged();
@@ -1489,6 +1500,12 @@ void IpcClient::testNotification() {
     emit testNotificationRequested();
 }
 
+void IpcClient::testReminderSound() {
+    QJsonObject obj;
+    obj[QStringLiteral("type")] = QStringLiteral("test_reminder_sound");
+    sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
 void IpcClient::launchLaunchpadApp(const QString &path) {
     if (m_corePid > 0) AllowSetForegroundWindow(static_cast<DWORD>(m_corePid));
     QJsonObject obj;
@@ -1605,6 +1622,7 @@ void IpcClient::openSystemSettings(const QString &uri) {
 }
 
 void IpcClient::searchApps(const QString &query) {
+    m_latestLauncherQuery = query;
     QJsonObject obj;
     obj[QStringLiteral("type")] = QStringLiteral("search_apps");
     obj[QStringLiteral("query")] = query;
@@ -1633,10 +1651,31 @@ void IpcClient::openFileLocation(const QString &path) {
     sendAppCommand(obj);
 }
 
+void IpcClient::copyFilePath(const QString &path) {
+    QJsonObject obj;
+    obj[QStringLiteral("type")] = QStringLiteral("copy_file_path");
+    obj[QStringLiteral("path")] = path;
+    sendAppCommand(obj);
+}
+
+void IpcClient::copyFile(const QString &path) {
+    QJsonObject obj;
+    obj[QStringLiteral("type")] = QStringLiteral("copy_file");
+    obj[QStringLiteral("path")] = path;
+    sendAppCommand(obj);
+}
+
 void IpcClient::mediaAction(const QString &action) {
     QJsonObject obj;
     obj[QStringLiteral("type")] = QStringLiteral("media_action");
     obj[QStringLiteral("action")] = action;
+    sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+void IpcClient::mediaSeek(qint64 positionMs) {
+    QJsonObject obj;
+    obj[QStringLiteral("type")] = QStringLiteral("media_seek");
+    obj[QStringLiteral("position_ms")] = positionMs;
     sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
 }
 

@@ -26,6 +26,7 @@ class IpcClient : public QObject {
     Q_PROPERTY(bool gamingLowUsage READ gamingLowUsage NOTIFY stateChanged)
     Q_PROPERTY(bool lowMemoryRenderLoop READ lowMemoryRenderLoop NOTIFY stateChanged)
     Q_PROPERTY(bool gamingModeActive READ gamingModeActive NOTIFY stateChanged)
+    Q_PROPERTY(bool everythingAvailable READ everythingAvailable NOTIFY stateChanged)
     Q_PROPERTY(QString virtualDesktopBackend READ virtualDesktopBackend NOTIFY stateChanged)
     Q_PROPERTY(QString shellMode READ shellMode NOTIFY stateChanged)
     Q_PROPERTY(QString timeHm READ timeHm NOTIFY clockChanged)
@@ -172,7 +173,7 @@ class IpcClient : public QObject {
     Q_PROPERTY(QVariantList runningWindows READ runningWindows NOTIFY runningWindowsChanged)
     Q_PROPERTY(QVariantList trayApps READ trayApps NOTIFY trayAppsChanged)
     Q_PROPERTY(QVariantMap weather READ weather NOTIFY stateChanged)
-    Q_PROPERTY(QVariantMap crypto READ crypto NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap crypto READ crypto NOTIFY cryptoChanged)
     Q_PROPERTY(QVariantList disks READ disks NOTIFY stateChanged)
     Q_PROPERTY(QString primaryDiskDrive READ primaryDiskDrive NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap traffic READ traffic NOTIFY perfChanged)
@@ -198,6 +199,7 @@ public:
     bool gamingLowUsage() const { return m_gamingLowUsage; }
     bool lowMemoryRenderLoop() const { return m_lowMemoryRenderLoop; }
     bool gamingModeActive() const { return m_gamingModeActive; }
+    bool everythingAvailable() const { return m_everythingAvailable; }
     QString virtualDesktopBackend() const { return m_vdBackend; }
     QString shellMode() const { return m_shellMode; }
     QString timeHm() const { return m_timeHm; }
@@ -460,6 +462,7 @@ public:
     Q_INVOKABLE void actionNotification(qulonglong id, const QString &arguments, const QString &activationType);
     Q_INVOKABLE void refreshNotifications();
     Q_INVOKABLE void testNotification();
+    Q_INVOKABLE void testReminderSound();
     Q_INVOKABLE void launchLaunchpadApp(const QString &path);
     Q_INVOKABLE void addLaunchpadApp(const QString &title, const QString &path, const QString &icon, const QString &group);
     Q_INVOKABLE void updateLaunchpadApp(qulonglong id, const QString &title, const QString &path, const QString &icon, const QString &group);
@@ -480,7 +483,10 @@ public:
     Q_INVOKABLE void launchApp(const QString &path);
     Q_INVOKABLE void launchAppAdmin(const QString &path);
     Q_INVOKABLE void openFileLocation(const QString &path);
+    Q_INVOKABLE void copyFilePath(const QString &path);
+    Q_INVOKABLE void copyFile(const QString &path);
     Q_INVOKABLE void mediaAction(const QString &action);
+    Q_INVOKABLE void mediaSeek(qint64 positionMs);
     Q_INVOKABLE void setDashboardOpen(bool open);
     Q_INVOKABLE void setDashboardTab(int tab);
     Q_INVOKABLE void setPopoutState(bool open, const QString &section);
@@ -500,6 +506,7 @@ signals:
     void notificationsChanged();
     void runningWindowsChanged();
     void trayAppsChanged();
+    void cryptoChanged();
     void mediaChanged();
     void lyricsProgressChanged();
     void lyricsContentChanged();
@@ -545,6 +552,7 @@ private:
     bool m_gamingLowUsage{true};
     bool m_lowMemoryRenderLoop{false};
     bool m_gamingModeActive{false};
+    bool m_everythingAvailable{false};
     QString m_vdBackend{QStringLiteral("Win11 Native COM")};
     QString m_shellMode{QStringLiteral("safe_companion")};
     QString m_timeHm{QStringLiteral("--:--")};
@@ -698,6 +706,7 @@ private:
     QString m_primaryDiskDrive{QStringLiteral("C")};
     QVariantMap m_traffic;
     QVariantList m_launcherResults;
+    QString m_latestLauncherQuery;
     QVariantList m_spectrumBars;
     QString m_lastToast;
 };

@@ -1,5 +1,6 @@
 //! Native Windows Application Indexer, Fuzzy Search, Inline Calculator, and Shell Launcher.
 
+use crate::everything::EverythingBackend;
 use anyhow::{ensure, Context, Result};
 use celestia_protocol::ipc::AppEntry;
 use std::collections::{HashMap, HashSet};
@@ -7,12 +8,20 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
 use tracing::info;
 use windows::core::{w, Interface, GUID, PCWSTR};
+use windows::Win32::Foundation::GlobalFree;
+use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{
     DoEnvironmentSubstW, FOLDERID_CommonPrograms, FOLDERID_CommonStartMenu, FOLDERID_Programs,
     FOLDERID_StartMenu, IShellLinkW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
@@ -38,6 +47,8 @@ pub struct AppIndexer {
     shortcuts: Vec<AppEntry>,
     builtins: Vec<AppEntry>,
     launch_counts: HashMap<String, u32>,
+    everything_available: bool,
+    everything: Option<EverythingBackend>,
 }
 
 impl AppIndexer {
@@ -99,18 +110,52 @@ impl AppIndexer {
                 path: cmd.to_string(),
                 category: cat.to_string(),
                 is_calc: false,
+                is_file: false,
             });
         }
 
+        let everything = EverythingBackend::new();
+        let everything_available = everything.available();
         Self {
             shortcuts,
             builtins,
             launch_counts: HashMap::new(),
+            everything_available,
+            everything: Some(everything),
         }
+    }
+
+    pub fn everything_available(&self) -> bool {
+        self.everything_available
+    }
+
+    pub fn start_file_search_worker(
+        &mut self,
+        results_tx: Sender<(String, Vec<AppEntry>)>,
+    ) -> Sender<String> {
+        let backend = self.everything.take();
+        let (query_tx, query_rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            while let Ok(mut query) = query_rx.recv() {
+                while let Ok(newer) = query_rx.try_recv() {
+                    query = newer;
+                }
+                let items = file_query(&query)
+                    .map(|query| search_file_results(backend.as_ref(), query, 8))
+                    .unwrap_or_default();
+                if results_tx.send((query, items)).is_err() {
+                    break;
+                }
+            }
+        });
+        query_tx
     }
 
     pub fn search(&self, raw_query: &str, match_limit: usize) -> Vec<AppEntry> {
         let q = raw_query.trim();
+        if let Some(file_query) = file_query(raw_query) {
+            return search_file_results(self.everything.as_ref(), file_query, match_limit);
+        }
         if q.is_empty() {
             return self.shortcuts.clone();
         }
@@ -123,6 +168,7 @@ impl AppIndexer {
                 path: format!("calc-result:{calc_val}"),
                 category: "Calculator".into(),
                 is_calc: true,
+                is_file: false,
             });
         }
 
@@ -189,6 +235,121 @@ impl AppIndexer {
             result?;
         }
         Ok(())
+    }
+
+    pub fn copy_file_path(&self, path: &str) -> Result<()> {
+        ensure!(
+            !path.is_empty() && !path.contains(['\0', '\r', '\n']),
+            "Invalid file path"
+        );
+        copy_clipboard_text(path)
+    }
+
+    pub fn copy_file(&self, path: &str) -> Result<()> {
+        ensure!(
+            !path.is_empty() && !path.contains(['\0', '\r', '\n']) && Path::new(path).is_file(),
+            "File no longer exists"
+        );
+        copy_file_to_clipboard(path)
+    }
+}
+
+fn search_file_results(
+    backend: Option<&EverythingBackend>,
+    query: &str,
+    limit: usize,
+) -> Vec<AppEntry> {
+    let Some(backend) = backend.filter(|backend| backend.available()) else {
+        return Vec::new();
+    };
+    backend
+        .search(query, limit)
+        .into_iter()
+        .map(|item| AppEntry {
+            name: item.name,
+            path: item.path,
+            category: if item.is_folder { "Folder" } else { "File" }.into(),
+            is_calc: false,
+            is_file: !item.is_folder,
+        })
+        .collect()
+}
+
+pub fn is_file_search_query(raw_query: &str) -> bool {
+    file_query(raw_query).is_some()
+}
+
+#[repr(C)]
+struct DropFiles {
+    p_files: u32,
+    point: POINT,
+    f_nc: i32,
+    f_wide: i32,
+}
+
+fn copy_clipboard_text(text: &str) -> Result<()> {
+    let mut bytes: Vec<u16> = text.encode_utf16().collect();
+    bytes.push(0);
+    let data = unsafe {
+        std::slice::from_raw_parts(
+            bytes.as_ptr().cast::<u8>(),
+            bytes.len() * std::mem::size_of::<u16>(),
+        )
+    };
+    set_clipboard_data(CF_UNICODETEXT.0 as u32, data)
+}
+
+fn copy_file_to_clipboard(path: &str) -> Result<()> {
+    let header = DropFiles {
+        p_files: std::mem::size_of::<DropFiles>() as u32,
+        point: POINT::default(),
+        f_nc: 0,
+        f_wide: 1,
+    };
+    let mut bytes = Vec::with_capacity(std::mem::size_of::<DropFiles>() + path.len() * 2 + 4);
+    bytes.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(
+            (&header as *const DropFiles).cast::<u8>(),
+            std::mem::size_of::<DropFiles>(),
+        )
+    });
+    let mut wide = path.encode_utf16().collect::<Vec<u16>>();
+    wide.push(0);
+    wide.push(0);
+    bytes.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(
+            wide.as_ptr().cast::<u8>(),
+            wide.len() * std::mem::size_of::<u16>(),
+        )
+    });
+    set_clipboard_data(CF_HDROP.0 as u32, &bytes)
+}
+
+fn set_clipboard_data(format: u32, data: &[u8]) -> Result<()> {
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
+        let ptr = GlobalLock(memory);
+        if ptr.is_null() {
+            let _ = GlobalFree(memory);
+            anyhow::bail!("Cannot lock clipboard memory");
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+        // GlobalUnlock returns FALSE when the lock count reaches zero, even on success.
+        let _ = GlobalUnlock(memory);
+        if let Err(err) = OpenClipboard(HWND::default()) {
+            let _ = GlobalFree(memory);
+            return Err(err.into());
+        }
+        let result = (|| {
+            EmptyClipboard()?;
+            SetClipboardData(format, HANDLE(memory.0))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        if result.is_err() {
+            let _ = GlobalFree(memory);
+        }
+        result
     }
 }
 
@@ -378,6 +539,7 @@ fn scan_dir(root: &Path, dir: &Path, visited: &mut HashSet<String>, out: &mut Ve
             path: path.to_string_lossy().into_owned(),
             category,
             is_calc: false,
+            is_file: false,
         });
     }
 }
@@ -524,6 +686,15 @@ fn parse_factor(b: &[u8], p: &mut usize) -> Option<f64> {
     std::str::from_utf8(&b[start..*p]).ok()?.parse::<f64>().ok()
 }
 
+fn file_query(raw_query: &str) -> Option<&str> {
+    let tail = raw_query.strip_prefix('/')?;
+    if !tail.chars().next()?.is_whitespace() {
+        return None;
+    }
+    let query = tail.trim_start().trim();
+    (!query.is_empty()).then_some(query)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,5 +817,14 @@ mod tests {
         let result = index.search("= 2 + 3", 8);
         assert!(result[0].is_calc);
         assert_eq!(result[0].path, "calc-result:5");
+    }
+
+    #[test]
+    fn file_search_requires_slash_and_whitespace() {
+        assert_eq!(file_query("/ report"), Some("report"));
+        assert_eq!(file_query("/\treport"), Some("report"));
+        assert_eq!(file_query("/   report"), Some("report"));
+        assert_eq!(file_query("/report"), None);
+        assert_eq!(file_query("/ "), None);
     }
 }

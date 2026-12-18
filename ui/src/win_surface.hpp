@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QQuickItem>
+#include <QTimer>
 #include <QtQml/qqmlregistration.h>
 #include <QWindow>
 #include <QHash>
@@ -37,6 +38,9 @@ public:
 
     /// Return raw HWND values of all registered shell windows.
     Q_INVOKABLE QVariantList registeredHwnds() const;
+
+    /// Return whether a global desktop point is inside a shell window.
+    Q_INVOKABLE bool pointInsideWindow(QWindow *window, int x, int y) const;
 
     /// Query exact logical bounds & visible taskbar height for a specific monitor (`\\.\DISPLAY1`, etc.).
     Q_INVOKABLE QVariantMap monitorMetrics(QWindow *window, const QString &screenName, bool taskbarHidden);
@@ -82,6 +86,9 @@ public:
     /// Configure Top Lyrics Pill z-order mode: "always_on_top" | "normal" (raise on expand) | "desktop" (HWND_BOTTOM).
     Q_INVOKABLE void setLyricsLayerMode(QWindow *window, const QString &mode, bool expanded);
 
+    /// Toggle native hit-testing for the Top Lyrics Pill.
+    Q_INVOKABLE void setLyricsClickThrough(QWindow *window, bool enabled);
+
     /// Convert a local file path to a `file:///` URL string for QML Loader.
     Q_INVOKABLE QString toFileUrl(const QString &localPath) const;
     Q_INVOKABLE QSize x1MediaSize(const QString &source) const;
@@ -111,13 +118,23 @@ public:
     /// Returns true while a native Win32 context menu (`#32768`) or small app tray popup menu is open.
     Q_INVOKABLE bool isNativeMenuOrPopupOpen(QWindow *ignoreWindow) const;
 
-    /// Release a hidden QQuickWindow's idle D3D11 swapchain, render thread, and GPU textures to save RAM/VRAM.
+    /// Release a hidden QQuickWindow's scene graph and graphics resources.
     Q_INVOKABLE void releaseWindowResources(QWindow *window);
+
+    /// Controls whether idle hidden drawers release their D3D11 swapchains on hide.
+    Q_INVOKABLE void setLowMemoryRenderLoop(bool enabled);
+
+    /// Request a render update on a QQuickWindow (used when ScreenFrame clears a closed drawer).
+    Q_INVOKABLE void requestWindowUpdate(QWindow *window);
+
+    /// Watch for outside mouse clicks via lightweight on-demand polling (zero global WH_MOUSE_LL hook!).
+    Q_INVOKABLE void setOutsideClickWatch(bool active);
 
     bool nativeEventFilter(const QByteArray &eventType, void *message, qintptr *result) override;
 
 signals:
     void shellSurfaceCreated(QWindow *window);
+    void outsideMousePressed(int x, int y);
 
 private:
     bool eventFilter(QObject *object, QEvent *event) override;
@@ -125,9 +142,12 @@ private:
     void arrangeLayers(bool repairOnly);
     bool m_arrangingLayers{false};
     bool m_layerCheckQueued{false};
+    bool m_lowMemoryRenderLoop{false};
+    QTimer m_outsideClickTimer;
+    bool m_prevMouseDown{false};
 
     struct ScreenLayers {
-        QPointer<QWindow> frame, bar, lyrics, peek, popout, drawer, launcher, launchpad, osd, notifPopup;
+        QPointer<QWindow> frame, bar, tooltip, lyrics, peek, popout, drawer, launcher, launchpad, osd, notifPopup;
     };
 
     QHash<quintptr, QString> m_registeredAppBarWidths;

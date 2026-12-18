@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QQuickWindow>
 #include <QScreen>
+#include <QTimer>
 #include <QScopedValueRollback>
 #include <QMouseEvent>
 #include <QPlatformSurfaceEvent>
@@ -316,13 +317,43 @@ HWND layerHandle(QWindow *window) {
 } // namespace
 
 WinSurfaceHelper::WinSurfaceHelper(QObject *parent) : QObject(parent) {
+    // Never install a global WH_MOUSE_LL hook on the Qt GUI thread (causes system-wide cursor freezes
+    // and scroll lag whenever Qt initializes/paints). Poll mouse button rising edge ONLY when needed.
+    m_outsideClickTimer.setInterval(55);
+    connect(&m_outsideClickTimer, &QTimer::timeout, this, [this]() {
+        const bool down = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)
+                       || ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0)
+                       || ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+        if (down && !m_prevMouseDown) {
+            POINT pt{};
+            if (GetCursorPos(&pt)) {
+                emit outsideMousePressed(pt.x, pt.y);
+            }
+        }
+        m_prevMouseDown = down;
+    });
     if (qApp) {
         qApp->installNativeEventFilter(this);
         connect(qApp, &QGuiApplication::focusWindowChanged, this, &WinSurfaceHelper::queueLayerCheck);
     }
 }
 
+void WinSurfaceHelper::setOutsideClickWatch(bool active) {
+    if (active) {
+        m_prevMouseDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)
+                       || ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0)
+                       || ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+        if (!m_outsideClickTimer.isActive()) {
+            m_outsideClickTimer.start();
+        }
+    } else {
+        m_outsideClickTimer.stop();
+        m_prevMouseDown = false;
+    }
+}
+
 WinSurfaceHelper::~WinSurfaceHelper() {
+    m_outsideClickTimer.stop();
     if (qApp) {
         qApp->removeNativeEventFilter(this);
     }
@@ -479,7 +510,7 @@ void WinSurfaceHelper::focusShellWindow(QWindow *window) {
 
 void WinSurfaceHelper::registerShellLayer(QWindow *window, const QString &screenName, const QString &role) {
     static const QHash<QString, QPointer<QWindow> ScreenLayers::*> roles{
-        {"frame", &ScreenLayers::frame}, {"bar", &ScreenLayers::bar},
+        {"frame", &ScreenLayers::frame}, {"bar", &ScreenLayers::bar}, {"tooltip", &ScreenLayers::tooltip},
         {"lyrics", &ScreenLayers::lyrics}, {"peek", &ScreenLayers::peek},
         {"popout", &ScreenLayers::popout}, {"drawer", &ScreenLayers::drawer},
         {"launcher", &ScreenLayers::launcher}, {"launchpad", &ScreenLayers::launchpad},
@@ -522,8 +553,18 @@ void WinSurfaceHelper::registerShellLayer(QWindow *window, const QString &screen
 }
 
 bool WinSurfaceHelper::eventFilter(QObject *object, QEvent *event) {
-    if (event->type() != QEvent::PlatformSurface) return false;
     QPointer<QWindow> window = qobject_cast<QWindow *>(object);
+    if (event->type() == QEvent::Hide && window) {
+        if (m_lowMemoryRenderLoop || window->property("_celestiaDisposeOnHide").toBool()) {
+            QTimer::singleShot(2500, this, [this, window] {
+                if (window && !window->isVisible()
+                    && (m_lowMemoryRenderLoop || window->property("_celestiaDisposeOnHide").toBool())) {
+                    releaseWindowResources(window);
+                }
+            });
+        }
+    }
+    if (event->type() != QEvent::PlatformSurface) return false;
     if (static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
         window->setProperty("_celestiaRestorePending", false);
         if (HWND h = layerHandle(window)) {
@@ -585,10 +626,11 @@ void WinSurfaceHelper::arrangeLayers(bool repairOnly) {
                 }
             }
         }
-        HWND ordered[10] = {
+        HWND ordered[11] = {
             layerHandle(l.notifPopup), layerHandle(l.launchpad), layerHandle(l.launcher),
             layerHandle(l.drawer), layerHandle(l.popout), layerHandle(l.peek), layerHandle(l.osd),
-            lyricsOnTop ? layerHandle(l.lyrics) : nullptr, layerHandle(l.bar), layerHandle(l.frame),
+            lyricsOnTop ? layerHandle(l.lyrics) : nullptr, layerHandle(l.tooltip), layerHandle(l.bar),
+            layerHandle(l.frame),
         };
         int validCount = 0;
         for (HWND h : ordered) {
@@ -601,30 +643,23 @@ void WinSurfaceHelper::arrangeLayers(bool repairOnly) {
         }
         if (repairOnly) {
             // A later activation can split the band without changing visibility.
-            // Leave unrelated topmost windows above the complete band alone.
-            bool intact = (GetWindowLongPtrW(ordered[validCount - 1], GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-            for (int i = 1; i < validCount; ++i) {
+            // Check topmost state at both ends of the band and consecutive HWNDs throughout.
+            bool intact = (GetWindowLongPtrW(ordered[0], GWL_EXSTYLE) & WS_EX_TOPMOST) != 0
+                          && (GetWindowLongPtrW(ordered[validCount - 1], GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            for (int i = 1; intact && i < validCount; ++i) {
                 HWND above = GetWindow(ordered[i], GW_HWNDPREV);
                 while (above && !IsWindowVisible(above)) above = GetWindow(above, GW_HWNDPREV);
                 if (above != ordered[i - 1]) {
                     intact = false;
-                    break;
                 }
             }
             if (intact) continue;
         }
-        HDWP hdwp = BeginDeferWindowPos(validCount);
+        // Apply sequential SetWindowPos rather than mixing HWND_TOPMOST and un-committed sibling
+        // handles in a single DeferWindowPos batch, guaranteeing ScreenFrame never slips behind popouts.
         HWND prev = HWND_TOPMOST;
-        for (int i = 0; hdwp && i < validCount; ++i) {
-            // A failed DeferWindowPos invalidates the whole batch.
-            hdwp = DeferWindowPos(hdwp, ordered[i], prev, 0, 0, 0, 0, flags);
-            prev = ordered[i];
-        }
-        if (!hdwp || !EndDeferWindowPos(hdwp)) {
-            prev = HWND_TOPMOST;
-            for (int i = 0; i < validCount; ++i) {
-                if (SetWindowPos(ordered[i], prev, 0, 0, 0, 0, flags)) prev = ordered[i];
-            }
+        for (int i = 0; i < validCount; ++i) {
+            if (SetWindowPos(ordered[i], prev, 0, 0, 0, 0, flags)) prev = ordered[i];
         }
     }
 }
@@ -633,13 +668,23 @@ QVariantList WinSurfaceHelper::registeredHwnds() const {
     QVariantList list;
     for (auto it = m_layersByScreen.cbegin(); it != m_layersByScreen.cend(); ++it) {
         const ScreenLayers &layers = it.value();
-        for (const auto &layer : {layers.frame, layers.bar, layers.lyrics, layers.peek, layers.popout,
+        for (const auto &layer : {layers.frame, layers.bar, layers.tooltip, layers.lyrics, layers.peek, layers.popout,
                                   layers.drawer, layers.launcher, layers.launchpad, layers.osd, layers.notifPopup}) {
             if (HWND h = layerHandle(layer); h && IsWindow(h))
                 list.append(static_cast<qulonglong>(reinterpret_cast<uintptr_t>(h)));
         }
     }
     return list;
+}
+
+bool WinSurfaceHelper::pointInsideWindow(QWindow *window, int x, int y) const {
+    HWND target = layerHandle(window);
+    if (!target || !IsWindow(target)) {
+        return false;
+    }
+    POINT point{x, y};
+    HWND hit = WindowFromPoint(point);
+    return hit && (hit == target || GetAncestor(hit, GA_ROOT) == target);
 }
 
 QVariantMap WinSurfaceHelper::monitorMetrics(QWindow *window, const QString &screenName, bool taskbarHidden) {
@@ -971,6 +1016,7 @@ void WinSurfaceHelper::setLyricsLayerMode(QWindow *window, const QString &mode, 
     if (!window) {
         return;
     }
+
     HWND hwnd = reinterpret_cast<HWND>(window->winId());
     if (!hwnd || !IsWindow(hwnd)) {
         return;
@@ -1000,6 +1046,19 @@ void WinSurfaceHelper::setLyricsLayerMode(QWindow *window, const QString &mode, 
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
+}
+
+void WinSurfaceHelper::setLyricsClickThrough(QWindow *window, bool enabled) {
+    if (!window) {
+        return;
+    }
+    HWND hwnd = reinterpret_cast<HWND>(window->winId());
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    window->setProperty("_celestiaClickThrough", enabled);
+    configureShellWindow(window, false, enabled);
+    setLyricsLayerMode(window, m_lyricsLayerMode, m_lyricsExpanded);
 }
 
 QString WinSurfaceHelper::toFileUrl(const QString &localPath) const {
@@ -1286,9 +1345,24 @@ bool WinSurfaceHelper::isNativeMenuOrPopupOpen(QWindow *ignoreWindow) const {
     return false;
 }
 
+void WinSurfaceHelper::setLowMemoryRenderLoop(bool enabled) {
+    m_lowMemoryRenderLoop = enabled;
+}
+
+void WinSurfaceHelper::requestWindowUpdate(QWindow *window) {
+    if (auto *qw = qobject_cast<QQuickWindow *>(window)) {
+        if (qw->isVisible()) {
+            qw->update();
+        }
+    }
+}
+
 void WinSurfaceHelper::releaseWindowResources(QWindow *window) {
     if (auto *qw = qobject_cast<QQuickWindow *>(window)) {
         if (!qw->isVisible()) {
+            // Qt otherwise retains the scene graph and RHI even after releaseResources().
+            qw->setPersistentSceneGraph(false);
+            qw->setPersistentGraphics(false);
             qw->releaseResources();
         }
     }

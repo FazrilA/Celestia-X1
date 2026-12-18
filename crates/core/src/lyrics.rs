@@ -37,7 +37,6 @@ struct SourceLyrics {
     id: String,
     label: String,
     origin: String, // "manual" | "cache" | "online"
-    raw_lrc: String,
     lines: Vec<LyricLineItem>,
 }
 
@@ -705,7 +704,6 @@ fn fetch_all_sources(
                         id: "manual".into(),
                         label: "Manual .lrc".into(),
                         origin: "manual".into(),
-                        raw_lrc: decoded,
                         lines,
                     },
                 );
@@ -804,7 +802,6 @@ fn fetch_all_sources(
                                 id: pid_s.clone(),
                                 label: lbl_s.clone(),
                                 origin: "cache".into(),
-                                raw_lrc: cached_raw,
                                 lines,
                             });
                         } else {
@@ -866,7 +863,6 @@ fn fetch_all_sources(
                                 id: pid_s.clone(),
                                 label: lbl_s.clone(),
                                 origin: "online".into(),
-                                raw_lrc: decoded,
                                 lines,
                             })
                         } else {
@@ -999,7 +995,7 @@ fn fetch_legato(artist: &str, title: &str, dur_sec: u64) -> ProviderFetch {
         dur_sec
     );
     match http_get_detailed(&url, "", 4800) {
-        HttpFetchResult::TemporaryError(_) => ProviderFetch::TemporaryFailure,
+        HttpFetchResult::TemporaryError => ProviderFetch::TemporaryFailure,
         HttpFetchResult::NotFound => ProviderFetch::Miss,
         HttpFetchResult::Ok(raw) => {
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1025,7 +1021,7 @@ fn fetch_portato(artist: &str, title: &str, dur_sec: u64) -> ProviderFetch {
         dur_sec
     );
     match http_get_detailed(&url, "", 4800) {
-        HttpFetchResult::TemporaryError(_) => ProviderFetch::TemporaryFailure,
+        HttpFetchResult::TemporaryError => ProviderFetch::TemporaryFailure,
         HttpFetchResult::NotFound => ProviderFetch::Miss,
         HttpFetchResult::Ok(raw) => {
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1050,7 +1046,7 @@ fn fetch_unison(artist: &str, title: &str, dur_sec: u64, lang_mode: &str) -> Pro
         dur_sec
     );
     match http_get_detailed(&url, "", 4800) {
-        HttpFetchResult::TemporaryError(_) => ProviderFetch::TemporaryFailure,
+        HttpFetchResult::TemporaryError => ProviderFetch::TemporaryFailure,
         HttpFetchResult::NotFound => ProviderFetch::Miss,
         HttpFetchResult::Ok(raw) => {
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1100,7 +1096,7 @@ fn fetch_lrclib(artist: &str, title: &str, dur_sec: u64) -> ProviderFetch {
         )
     };
     match http_get_detailed(&exact_url, "", 4800) {
-        HttpFetchResult::TemporaryError(_) => return ProviderFetch::TemporaryFailure,
+        HttpFetchResult::TemporaryError => return ProviderFetch::TemporaryFailure,
         HttpFetchResult::Ok(raw) => {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(s) = val
@@ -1123,7 +1119,7 @@ fn fetch_lrclib(artist: &str, title: &str, dur_sec: u64) -> ProviderFetch {
     };
     let search_url = format!("https://lrclib.net/api/search?q={}", url_encode(&q));
     match http_get_detailed(&search_url, "", 4800) {
-        HttpFetchResult::TemporaryError(_) => ProviderFetch::TemporaryFailure,
+        HttpFetchResult::TemporaryError => ProviderFetch::TemporaryFailure,
         HttpFetchResult::NotFound => ProviderFetch::Miss,
         HttpFetchResult::Ok(raw) => {
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1197,7 +1193,7 @@ fn fetch_qqmusic(artist: &str, title: &str, dur_sec: u64) -> ProviderFetch {
         url_encode(&q)
     );
     let song_mid = match http_get_detailed(&search_url, "Referer: https://y.qq.com/", 4800) {
-        HttpFetchResult::TemporaryError(_) => return ProviderFetch::TemporaryFailure,
+        HttpFetchResult::TemporaryError => return ProviderFetch::TemporaryFailure,
         HttpFetchResult::NotFound => return ProviderFetch::Miss,
         HttpFetchResult::Ok(raw) => {
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1243,7 +1239,7 @@ fn fetch_qqmusic(artist: &str, title: &str, dur_sec: u64) -> ProviderFetch {
         url_encode(&song_mid)
     );
     match http_get_detailed(&lyr_url, "Referer: https://y.qq.com/", 4800) {
-        HttpFetchResult::TemporaryError(_) => ProviderFetch::TemporaryFailure,
+        HttpFetchResult::TemporaryError => ProviderFetch::TemporaryFailure,
         HttpFetchResult::NotFound => ProviderFetch::Miss,
         HttpFetchResult::Ok(raw) => {
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1272,7 +1268,7 @@ fn fetch_binilyrics(artist: &str, title: &str, lang_mode: &str) -> ProviderFetch
         url_encode(&q)
     );
     let lyrics_url = match http_get_detailed(&url, "", 4800) {
-        HttpFetchResult::TemporaryError(_) => return ProviderFetch::TemporaryFailure,
+        HttpFetchResult::TemporaryError => return ProviderFetch::TemporaryFailure,
         HttpFetchResult::NotFound => return ProviderFetch::Miss,
         HttpFetchResult::Ok(raw) => {
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1336,7 +1332,7 @@ fn fetch_binilyrics(artist: &str, title: &str, lang_mode: &str) -> ProviderFetch
     };
 
     match http_get_detailed(&lyrics_url, "", 4800) {
-        HttpFetchResult::TemporaryError(_) => ProviderFetch::TemporaryFailure,
+        HttpFetchResult::TemporaryError => ProviderFetch::TemporaryFailure,
         HttpFetchResult::NotFound => ProviderFetch::Miss,
         HttpFetchResult::Ok(ttml) => match ttml_to_lrc(&ttml, lang_mode) {
             Some(lrc) => ProviderFetch::Found(lrc),
@@ -1358,7 +1354,7 @@ fn fetch_better_lyrics_ttml(
         dur_sec
     );
     match http_get_detailed(&url, "", 4800) {
-        HttpFetchResult::TemporaryError(_) => ProviderFetch::TemporaryFailure,
+        HttpFetchResult::TemporaryError => ProviderFetch::TemporaryFailure,
         HttpFetchResult::NotFound => ProviderFetch::Miss,
         HttpFetchResult::Ok(raw) => {
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1767,7 +1763,6 @@ mod tests {
             id: id.into(),
             label: id.into(),
             origin: "cache".into(),
-            raw_lrc: "[00:00.00]line".into(),
             lines: vec![LyricLineItem {
                 time_ms: 0,
                 text: "line".into(),

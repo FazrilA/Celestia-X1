@@ -184,37 +184,6 @@ Flickable {
         }
     }
 
-    component NumberSetting: ColumnLayout {
-        id: number
-        property string label
-        property string unit
-        property int value
-        property int minimum
-        property int maximum
-        property int step: 1
-        signal edited(int newValue)
-
-        Layout.fillWidth: true
-        spacing: 3
-        opacity: enabled ? 1.0 : 0.45
-
-        RowLayout {
-            Layout.fillWidth: true
-            SettingsText { Layout.fillWidth: true; text: number.label; color: Theme.textPrimary; wrapMode: Text.WordWrap }
-            SettingsText { text: numberSlider.liveValue + " " + number.unit; font.bold: true; color: Theme.accent }
-        }
-        FluentSlider {
-            id: numberSlider
-            Layout.fillWidth: true
-            Layout.preferredHeight: 24
-            from: number.minimum
-            to: number.maximum
-            wheelStep: number.step
-            value: number.value
-            onValueEdited: function(val) { number.edited(val) }
-        }
-    }
-
     ColumnLayout {
         id: settingsColumn
         width: root.width
@@ -222,103 +191,165 @@ Flickable {
 
         SettingsText {
             Layout.fillWidth: true
-            text: "Choose where popups appear and how launchers and media titles behave."
+            text: "Choose where popups and launchers appear."
             color: Theme.textSecondary
             wrapMode: Text.WordWrap
         }
 
-        Repeater {
-            model: [
-                { title: "NOTIFICATIONS", positionKey: "notification_position", avoidKey: "notification_avoid_drawers", defaultPosition: "top_right", notification: true },
-                { title: "LYRICS PILL", positionKey: "lyrics_position", avoidKey: "lyrics_avoid_drawers", defaultPosition: "top_left", notification: false }
-            ]
-            delegate: SettingsCard {
-                id: popupCard
-                required property var modelData
-                title: modelData.title
+        SettingsCard {
+            title: "NOTIFICATIONS"
 
-                PositionGrid {
-                    value: root.setting(popupCard.modelData.positionKey, popupCard.modelData.defaultPosition)
-                    onEdited: function(val) { root.patchSetting(popupCard.modelData.positionKey, val) }
-                }
-                ToggleSetting {
-                    label: "Avoid open drawers"
-                    checked: !!root.setting(popupCard.modelData.avoidKey, true)
-                    onEdited: function(val) { root.patchSetting(popupCard.modelData.avoidKey, val) }
-                }
+            PositionGrid {
+                value: root.setting("notification_position", "top_right")
+                onEdited: function(val) { root.patchSetting("notification_position", val) }
+            }
+            ToggleSetting {
+                label: "Avoid open drawers"
+                checked: !!root.setting("notification_avoid_drawers", true)
+                onEdited: function(val) { root.patchSetting("notification_avoid_drawers", val) }
+            }
+            SettingsText {
+                Layout.fillWidth: true
+                text: "Move clear of open drawers while keeping the selected anchor as the preferred position."
+                color: Theme.textSecondary
+                wrapMode: Text.WordWrap
+            }
+            SettingsText {
+                text: "APPEARANCE ANIMATION"
+                level: SettingsText.Subheader
+                font.bold: true
+                color: Theme.textSecondary
+            }
+            ChoiceButtons {
+                value: root.setting("notification_animation", "morph")
+                options: [
+                    { value: "morph", label: "Morph" },
+                    { value: "slide", label: "Slide" },
+                    { value: "fade", label: "Fade" },
+                    { value: "scale", label: "Scale" },
+                    { value: "bounce", label: "Bounce" }
+                ]
+                onEdited: function(val) { root.patchSetting("notification_animation", val) }
+            }
+            SettingsText {
+                text: "DRAWER DISMISS ANIMATION"
+                level: SettingsText.Subheader
+                font.bold: true
+                color: Theme.textSecondary
+            }
+            ChoiceButtons {
+                value: root.setting("notification_dismiss_animation", "slide")
+                options: [
+                    { value: "slide", label: "Slide" },
+                    { value: "fade", label: "Fade" },
+                    { value: "scale", label: "Scale" },
+                    { value: "off", label: "Off" }
+                ]
+                onEdited: function(val) { root.patchSetting("notification_dismiss_animation", val) }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
                 SettingsText {
                     Layout.fillWidth: true
-                    text: "Move clear of open drawers while keeping the selected anchor as the preferred position."
+                    text: "Preview the notification popup without creating a Windows notification."
                     color: Theme.textSecondary
                     wrapMode: Text.WordWrap
                 }
-                SettingsText {
-                    visible: popupCard.modelData.notification
-                    text: "APPEARANCE ANIMATION"
-                    level: SettingsText.Subheader
-                    font.bold: true
-                    color: Theme.textSecondary
-                }
-                ChoiceButtons {
-                    visible: popupCard.modelData.notification
-                    value: root.setting("notification_animation", "morph")
-                    options: [
-                        { value: "morph", label: "Morph" },
-                        { value: "slide", label: "Slide" },
-                        { value: "fade", label: "Fade" },
-                        { value: "scale", label: "Scale" },
-                        { value: "bounce", label: "Bounce" }
-                    ]
-                    onEdited: function(val) { root.patchSetting("notification_animation", val) }
-                }
-                SettingsText {
-                    visible: popupCard.modelData.notification
-                    text: "DRAWER DISMISS ANIMATION"
-                    level: SettingsText.Subheader
-                    font.bold: true
-                    color: Theme.textSecondary
-                }
-                ChoiceButtons {
-                    visible: popupCard.modelData.notification
-                    value: root.setting("notification_dismiss_animation", "slide")
-                    options: [
-                        { value: "slide", label: "Slide" },
-                        { value: "fade", label: "Fade" },
-                        { value: "scale", label: "Scale" },
-                        { value: "off", label: "Off" }
-                    ]
-                    onEdited: function(val) { root.patchSetting("notification_dismiss_animation", val) }
-                }
-                RowLayout {
-                    visible: popupCard.modelData.notification
-                    Layout.fillWidth: true
-                    spacing: 8
+                StyledRect {
+                    Layout.preferredWidth: 136
+                    Layout.preferredHeight: 30
+                    radius: 8
+                    color: testNotificationMouse.containsMouse ? Theme.accent : Theme.surfaceContainerHigh
 
                     SettingsText {
-                        Layout.fillWidth: true
-                        text: "Preview the notification popup without creating a Windows notification."
-                        color: Theme.textSecondary
-                        wrapMode: Text.WordWrap
+                        anchors.centerIn: parent
+                        text: "Test Notification"
+                        font.bold: true
+                        color: testNotificationMouse.containsMouse ? Theme.textOnAccent : Theme.textPrimary
                     }
-                    StyledRect {
-                        Layout.preferredWidth: 136
-                        Layout.preferredHeight: 30
-                        radius: 8
-                        color: testNotificationMouse.containsMouse ? Theme.accent : Theme.surfaceContainerHigh
+                    MouseArea {
+                        id: testNotificationMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Core.testNotification()
+                    }
+                }
+            }
+        }
 
-                        SettingsText {
-                            anchors.centerIn: parent
-                            text: "Test Notification"
-                            font.bold: true
-                            color: testNotificationMouse.containsMouse ? Theme.textOnAccent : Theme.textPrimary
+        SettingsCard {
+            id: reminderSoundCard
+            title: "CALENDAR REMINDER SOUND"
+
+            readonly property string currentSound: root.setting("reminder_sound", "SystemNotification")
+            readonly property bool isCustomWav: currentSound.indexOf("\\") >= 0 || currentSound.indexOf("/") >= 0
+
+            ChoiceButtons {
+                value: reminderSoundCard.isCustomWav ? "" : reminderSoundCard.currentSound
+                options: [
+                    { value: "SystemNotification", label: "Notification" },
+                    { value: "SystemAsterisk", label: "Chime" },
+                    { value: "SystemExclamation", label: "Alert" },
+                    { value: "SystemHand", label: "Urgent" },
+                    { value: "SystemDefault", label: "Default" },
+                    { value: "Silent", label: "Silent" }
+                ]
+                onEdited: function(val) { root.patchSetting("reminder_sound", val) }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                SettingsText {
+                    Layout.fillWidth: true
+                    text: reminderSoundCard.isCustomWav
+                          ? ("Custom: " + reminderSoundCard.currentSound.split(/[\\/]/).pop())
+                          : "Plays when a scheduled calendar reminder time is reached."
+                    color: reminderSoundCard.isCustomWav ? Theme.accent : Theme.textSecondary
+                    elide: Text.ElideRight
+                }
+                StyledRect {
+                    Layout.preferredWidth: 102
+                    Layout.preferredHeight: 28
+                    radius: 8
+                    color: pickWavMa.containsMouse ? Theme.accent : Theme.surfaceContainerHigh
+                    SettingsText {
+                        anchors.centerIn: parent
+                        text: "Choose .wav"
+                        font.bold: true
+                        color: pickWavMa.containsMouse ? Theme.textOnAccent : Theme.textPrimary
+                    }
+                    MouseArea {
+                        id: pickWavMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            const picked = WinSurface.pickFileDialog("Select Reminder Sound (.wav)", "WAV Audio", "*.wav")
+                            if (picked && picked.length > 0) root.patchSetting("reminder_sound", picked)
                         }
-                        MouseArea {
-                            id: testNotificationMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: Core.testNotification()
-                        }
+                    }
+                }
+                StyledRect {
+                    Layout.preferredWidth: 94
+                    Layout.preferredHeight: 28
+                    radius: 8
+                    color: testSoundMa.containsMouse ? Theme.accent : Theme.surfaceContainerHigh
+                    SettingsText {
+                        anchors.centerIn: parent
+                        text: "Test Sound"
+                        font.bold: true
+                        color: testSoundMa.containsMouse ? Theme.textOnAccent : Theme.textPrimary
+                    }
+                    MouseArea {
+                        id: testSoundMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Core.testReminderSound()
                     }
                 }
             }
@@ -379,105 +410,5 @@ Flickable {
             }
         }
 
-        SettingsCard {
-            title: "MEDIA TITLE MOTION"
-
-            ChoiceButtons {
-                value: root.setting("media_title_animation", "scroll-hold")
-                options: [
-                    { value: "scroll-hold", label: "Scroll and hold" },
-                    { value: "none", label: "None" },
-                    { value: "left", label: "Scroll left" },
-                    { value: "right", label: "Scroll right" },
-                    { value: "bounce", label: "Bounce" },
-                    { value: "bounce-ease", label: "Eased bounce" }
-                ]
-                onEdited: function(val) { root.patchSetting("media_title_animation", val) }
-            }
-            NumberSetting {
-                label: "Scroll speed"
-                unit: "px/s"
-                minimum: 10
-                maximum: 150
-                step: 5
-                value: root.setting("media_title_speed", 35)
-                enabled: root.setting("media_title_animation", "scroll-hold") !== "none"
-                onEdited: function(val) { root.patchSetting("media_title_speed", val) }
-            }
-            NumberSetting {
-                label: "Hold at each end"
-                unit: "ms"
-                minimum: 250
-                maximum: 10000
-                step: 250
-                value: root.setting("media_title_hold_ms", 2500)
-                enabled: root.setting("media_title_animation", "scroll-hold") === "scroll-hold"
-                onEdited: function(val) { root.patchSetting("media_title_hold_ms", val) }
-            }
-            SettingsText {
-                Layout.fillWidth: true
-                text: "Motion applies to titles that overflow their space. Hold time applies to Scroll and hold."
-                color: Theme.textSecondary
-                wrapMode: Text.WordWrap
-            }
-        }
-
-        SettingsCard {
-            title: "X1 DASHBOARD WIDGET"
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 12
-
-                SettingsText {
-                    Layout.fillWidth: true
-                    text: "Replace the X1 label with a cropped photo or animated GIF."
-                    color: Theme.textSecondary
-                    wrapMode: Text.WordWrap
-                }
-                X1WidgetVisual {
-                    readonly property int barPillSize: Math.max(28, Math.max(40, Math.min(72, Core.barWidth || 52)) - 16)
-                    Layout.alignment: Qt.AlignVCenter
-                    Layout.preferredWidth: barPillSize
-                    Layout.preferredHeight: barPillSize
-                    width: barPillSize
-                    height: barPillSize
-                    imageSource: root.setting("x1_media_source", "")
-                    cropZoom: root.setting("x1_media_zoom", 1)
-                    cropX: root.setting("x1_media_x", 0)
-                    cropY: root.setting("x1_media_y", 0)
-                    widgetStyle: Core.barWidgetStyle || "filled"
-                    adaptiveBar: root.setting("bar_style", "solid") === "adaptive"
-                    interactive: false
-                    textScale: Math.max(0.8, Math.min(1.4, Core.barFontScale || 1))
-                }
-                StyledRect {
-                    Layout.preferredWidth: 108
-                    Layout.preferredHeight: 34
-                    radius: 8
-                    color: x1EditorMouse.containsMouse ? Theme.accent : Theme.surfaceContainerHigh
-                    SettingsText {
-                        anchors.centerIn: parent
-                        text: "Edit Photo/GIF"
-                        color: x1EditorMouse.containsMouse ? Theme.textOnAccent : Theme.textPrimary
-                    }
-                    MouseArea {
-                        id: x1EditorMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: x1MediaEditor.beginEdit()
-                    }
-                }
-            }
-            SettingsText {
-                Layout.fillWidth: true
-                text: "X1 is restored automatically if the selected image is unavailable. The original file must stay at its saved location."
-                color: Theme.textSecondary
-                wrapMode: Text.WordWrap
-            }
-        }
     }
-
-    X1MediaEditor { id: x1MediaEditor }
 }

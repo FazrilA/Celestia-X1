@@ -45,6 +45,7 @@ pub struct CoreState {
     pub maximized_active: bool,
     pub autostart_enabled: bool,
     pub gaming_mode_active: bool,
+    pub everything_available: bool,
 }
 
 impl CoreState {
@@ -91,6 +92,7 @@ impl CoreState {
             maximized_active: false,
             autostart_enabled: false,
             gaming_mode_active: false,
+            everything_available: false,
         };
         st
     }
@@ -148,6 +150,7 @@ impl CoreState {
             maximized_active: self.maximized_active,
             autostart_enabled: self.autostart_enabled,
             gaming_mode_active: self.gaming_mode_active,
+            everything_available: self.everything_available,
             virtual_desktop_backend: self.virtual_desktop_backend.clone(),
             time_hm: now.format("%H:%M").to_string(),
             // Clock seconds are ticked locally in celestia-ui (0 bytes/sec IPC!).

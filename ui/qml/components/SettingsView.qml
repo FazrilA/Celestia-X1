@@ -8,7 +8,7 @@ import CelestiaUI
 // - Tab 2 (Tray)   : Native System Tray Pin/Unpin to Left Bar + Reorder Up/Down + Refresh
 // - Tab 3 (Lyrics) : Cache & Manual `.lrc` Manager, Language Mode (Original/Romanized/Translation), Visual Style, Animation & Per-Script Custom Fonts + Live Preview!
 // - Tab 4 (Crypto) : Add/Remove Crypto coins by name + IDR/USD toggle
-// - Tab 9 (Popups & Drawers): Popup placement, drawer modes and media title motion
+// - Tab 9 (Popups & Drawers): Popup placement and launcher/drawer modes
 Item {
     id: root
 
@@ -156,14 +156,6 @@ Item {
         return !!v[key]
     }
 
-    function submitCoin() {
-        const q = coinInput.text.trim()
-        if (q.length > 0) {
-            Core.addCryptoCoin(q)
-            coinInput.text = ""
-        }
-    }
-
     function barWidgetLabel(id) {
         switch (id) {
         case "x1": return "X1 Dashboard"
@@ -210,7 +202,10 @@ Item {
     function patchLyrics(patch) {
         let copy = Object.assign({
             cache_enabled: true,
+            layer_mode: "always_on_top",
             language_mode: "original",
+            click_through: false,
+            hide_in_fullscreen: false,
             animation_style: "scroll",
             animation_duration_ms: 240,
             karaoke_enabled: true,
@@ -290,15 +285,15 @@ Item {
 
     readonly property Flickable activeScrollTarget: {
         switch (currentTab) {
-        case 0: return tab0Flick
-        case 1: return tab1Flick
-        case 2: return tab2List
-        case 3: return tab3Flick
-        case 4: return tab4List
-        case 5: return tab5Flick
-        case 6: return tab6Flick
-        case 7: return tab7Flick
-        case 8: return tab8List
+        case 0: return tab0Loader.item
+        case 1: return tab1Loader.item
+        case 2: return tab2Loader.item ? tab2Loader.item.scrollTarget : null
+        case 3: return tab3Loader.item
+        case 4: return tab4Loader.item ? tab4Loader.item.scrollTarget : null
+        case 5: return tab5Loader.item
+        case 6: return tab6Loader.item
+        case 7: return tab7Loader.item
+        case 8: return tab8Loader.item ? tab8Loader.item.scrollTarget : null
         case 9: return tab9Loader.item
         case 10: return typographyLoader.item
         default: return null
@@ -373,11 +368,10 @@ Item {
         // =================================================================
         // TAB 0: DESKTOP WIDGETS LOCK + END-4 CLOCK SMOOTH AUTO-PLACE
         // =================================================================
-        Flickable {
+        Component {
+            id: tab0Component
+            Flickable {
             id: tab0Flick
-            visible: root.currentTab === 0
-            Layout.fillWidth: true
-            Layout.fillHeight: true
             clip: true
             contentWidth: width
             contentHeight: desktopCol.implicitHeight
@@ -724,6 +718,58 @@ Item {
                         SettingsText { text: "NOW PLAYING CARD STYLE"; level: SettingsText.Subheader; font.bold: true; color: Theme.textSecondary }
                         DesktopStylePicker { target: "media" }
 
+                        SettingsText { text: "MEDIA TITLE MOTION"; level: SettingsText.Subheader; font.bold: true; color: Theme.textSecondary }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Repeater {
+                                model: [
+                                    { id: "scroll-hold", label: "Scroll + hold" },
+                                    { id: "none", label: "None" },
+                                    { id: "left", label: "Left" },
+                                    { id: "right", label: "Right" },
+                                    { id: "bounce", label: "Bounce" },
+                                    { id: "bounce-ease", label: "Eased" }
+                                ]
+                                delegate: StyledRect {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 24
+                                    radius: 6
+                                    readonly property bool active: root.presentationValue("media_title_animation", "scroll-hold") === modelData.id
+                                    color: active ? Theme.accent : Theme.surfaceContainerHigh
+                                    SettingsText { anchors.centerIn: parent; width: parent.width - 6; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: modelData.label; font.pixelSize: 9; font.bold: active; color: active ? Theme.textOnAccent : Theme.textPrimary }
+                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.patchPresentation("media_title_animation", modelData.id) }
+                                }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            SettingsText { Layout.fillWidth: true; text: "Scroll speed"; font.bold: true; color: Theme.textPrimary }
+                            SettingsText { text: root.presentationValue("media_title_speed", 35) + " px/s"; font.bold: true; color: Theme.accent }
+                        }
+                        FluentSlider {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 22
+                            from: 10; to: 150; wheelStep: 5
+                            value: root.presentationValue("media_title_speed", 35)
+                            enabled: root.presentationValue("media_title_animation", "scroll-hold") !== "none"
+                            onValueEdited: function(val) { root.patchPresentation("media_title_speed", val) }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            SettingsText { Layout.fillWidth: true; text: "Hold at each end"; font.bold: true; color: Theme.textPrimary }
+                            SettingsText { text: root.presentationValue("media_title_hold_ms", 2500) + " ms"; font.bold: true; color: Theme.accent }
+                        }
+                        FluentSlider {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 22
+                            from: 250; to: 10000; wheelStep: 250
+                            value: root.presentationValue("media_title_hold_ms", 2500)
+                            enabled: root.presentationValue("media_title_animation", "scroll-hold") === "scroll-hold"
+                            onValueEdited: function(val) { root.patchPresentation("media_title_hold_ms", val) }
+                        }
+
                         SettingsText { text: "SYSTEM MONITOR STYLE"; level: SettingsText.Subheader; font.bold: true; color: Theme.textSecondary }
                         DesktopStylePicker { target: "system" }
                     }
@@ -781,16 +827,17 @@ Item {
                     }
                 }
             }
+            }
         }
+        Loader { id: tab0Loader; objectName: "settingsTab0Loader"; Layout.fillWidth: true; Layout.fillHeight: true; visible: root.currentTab === 0; active: root.currentTab === 0 || item !== null; sourceComponent: tab0Component }
 
         // =================================================================
         // TAB 1: BAR & FRAME APPEARANCE (4-EDGE MOVABLE BAR + LIVE MINI-MONITOR PREVIEW!)
         // =================================================================
-        Flickable {
+        Component {
+            id: tab1Component
+            Flickable {
             id: tab1Flick
-            visible: root.currentTab === 1
-            Layout.fillWidth: true
-            Layout.fillHeight: true
             clip: true
             contentWidth: width
             contentHeight: barFrameCol.implicitHeight + 12
@@ -1342,6 +1389,68 @@ Item {
                                 }
                             }
                         }
+
+                    }
+                }
+
+                StyledRect {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.max(112, x1WidgetCard.implicitHeight + 20)
+                    radius: 12
+                    color: Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.88)
+                    border.width: 1
+                    border.color: Qt.rgba(Theme.outline.r, Theme.outline.g, Theme.outline.b, 0.28)
+
+                    ColumnLayout {
+                        id: x1WidgetCard
+                        anchors.fill: parent
+                        anchors.margins: 12
+                        spacing: 8
+                        SettingsText { text: "X1 DASHBOARD WIDGET"; level: SettingsText.Subheader; font.bold: true; color: Theme.textSecondary }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+                            SettingsText {
+                                Layout.fillWidth: true
+                                text: "Replace the X1 label with a cropped photo or animated GIF."
+                                color: Theme.textSecondary
+                                wrapMode: Text.WordWrap
+                            }
+                            X1WidgetVisual {
+                                readonly property int barPillSize: Math.max(28, Math.max(40, Math.min(72, Core.barWidth || 52)) - 16)
+                                Layout.alignment: Qt.AlignVCenter
+                                Layout.preferredWidth: barPillSize
+                                Layout.preferredHeight: barPillSize
+                                width: barPillSize
+                                height: barPillSize
+                                imageSource: root.presentationValue("x1_media_source", "")
+                                cropZoom: root.presentationValue("x1_media_zoom", 1)
+                                cropX: root.presentationValue("x1_media_x", 0)
+                                cropY: root.presentationValue("x1_media_y", 0)
+                                widgetStyle: Core.barWidgetStyle || "filled"
+                                adaptiveBar: root.presentationValue("bar_style", "solid") === "adaptive"
+                                interactive: false
+                                textScale: Math.max(0.8, Math.min(1.4, Core.barFontScale || 1))
+                            }
+                            StyledRect {
+                                Layout.preferredWidth: 108
+                                Layout.preferredHeight: 34
+                                radius: 8
+                                color: x1EditorMouse.containsMouse ? Theme.accent : Theme.surfaceContainerHigh
+                                SettingsText {
+                                    anchors.centerIn: parent
+                                    text: "Edit Photo/GIF"
+                                    color: x1EditorMouse.containsMouse ? Theme.textOnAccent : Theme.textPrimary
+                                }
+                                MouseArea {
+                                    id: x1EditorMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: x1MediaEditor.beginEdit()
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1495,15 +1604,18 @@ Item {
                     }
                 }
             }
+            }
         }
+        Loader { id: tab1Loader; objectName: "settingsTab1Loader"; Layout.fillWidth: true; Layout.fillHeight: true; visible: root.currentTab === 1; active: root.currentTab === 1 || item !== null; sourceComponent: tab1Component }
 
         // =================================================================
         // TAB 2: SYSTEM TRAY PINNING & ORDERING
         // =================================================================
-        ColumnLayout {
-            visible: root.currentTab === 2
-            Layout.fillWidth: true
-            Layout.fillHeight: true
+        Component {
+            id: tab2Component
+            ColumnLayout {
+            id: tab2Page
+            readonly property Flickable scrollTarget: tab2List
             spacing: 7
 
             RowLayout {
@@ -1634,16 +1746,17 @@ Item {
                     }
                 }
             }
+            }
         }
+        Loader { id: tab2Loader; objectName: "settingsTab2Loader"; Layout.fillWidth: true; Layout.fillHeight: true; active: root.currentTab === 2 || item !== null; visible: root.currentTab === 2; sourceComponent: tab2Component }
 
         // =================================================================
         // TAB 3: LYRICS ENGINE, CACHE, MANUAL .LRC, VISUAL & PER-SCRIPT FONTS
         // =================================================================
-        Flickable {
+        Component {
+            id: tab3Component
+            Flickable {
             id: tab3Flick
-            visible: root.currentTab === 3
-            Layout.fillWidth: true
-            Layout.fillHeight: true
             clip: true
             contentWidth: width
             contentHeight: lyricsSettingsCol.implicitHeight
@@ -1796,6 +1909,164 @@ Item {
                                     SettingsText { anchors.centerIn: parent; width: parent.width - 6; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: modelData.label; font.bold: active; color: active ? Theme.textOnAccent : Theme.textPrimary }
                                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.patchLyrics({ layer_mode: modelData.id }) }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                StyledRect {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.max(154, lyricsPlacementRows.implicitHeight + 16)
+                    radius: Theme.radiusSmall
+                    color: Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.86)
+                    ColumnLayout {
+                        id: lyricsPlacementRows
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        spacing: 6
+                        readonly property string lyrPos: root.presentationValue("lyrics_position", "top_left")
+                        readonly property bool hasHorizOffset: lyrPos.endsWith("_left") || lyrPos.endsWith("_right")
+                        readonly property bool hasVertOffset: lyrPos.startsWith("top_") || lyrPos.startsWith("bottom_")
+                        readonly property bool showFullscreenHide: (root.lyrCfg.layer_mode || "always_on_top") === "always_on_top" && !!root.lyrCfg.click_through
+                        readonly property var lyrOffsetsMap: root.presentationValue("lyrics_offsets", ({})) || ({})
+                        readonly property var currentPosOffsets: {
+                            const pair = lyrOffsetsMap[lyrPos]
+                            if (pair && pair.length >= 2) return [Number(pair[0]) || 0, Number(pair[1]) || 0]
+                            return [0, 0]
+                        }
+                        function setPosOffset(axisIdx, val) {
+                            let nextMap = {}
+                            const src = lyrOffsetsMap || {}
+                            for (const k in src) {
+                                if (src[k] && src[k].length >= 2) nextMap[k] = [Number(src[k][0]) || 0, Number(src[k][1]) || 0]
+                            }
+                            let cur = nextMap[lyrPos] ? [nextMap[lyrPos][0], nextMap[lyrPos][1]] : [0, 0]
+                            cur[axisIdx] = Math.max(0, Math.min(600, Math.round(val)))
+                            nextMap[lyrPos] = cur
+                            root.patchPresentation("lyrics_offsets", nextMap)
+                        }
+                        SettingsText { text: "LYRICS PILL POSITION"; level: SettingsText.Subheader; font.bold: true; color: Theme.textSecondary }
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: 3
+                            rowSpacing: 4
+                            columnSpacing: 4
+                            Repeater {
+                                model: [
+                                    { id: "top_left", label: "Top left" }, { id: "top_center", label: "Top center" }, { id: "top_right", label: "Top right" },
+                                    { id: "center_left", label: "Middle left" }, null, { id: "center_right", label: "Middle right" },
+                                    { id: "bottom_left", label: "Bottom left" }, { id: "bottom_center", label: "Bottom center" }, { id: "bottom_right", label: "Bottom right" }
+                                ]
+                                delegate: StyledRect {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 28
+                                    radius: 6
+                                    opacity: modelData ? 1.0 : 0.0
+                                    readonly property bool active: modelData && lyricsPlacementRows.lyrPos === modelData.id
+                                    color: active ? Theme.accent : Theme.surfaceContainerHigh
+                                    SettingsText { anchors.centerIn: parent; width: parent.width - 6; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: modelData ? modelData.label : ""; font.pixelSize: 11; font.bold: active; color: active ? Theme.textOnAccent : Theme.textPrimary }
+                                    MouseArea { anchors.fill: parent; enabled: !!modelData; cursorShape: Qt.PointingHandCursor; onClicked: if (modelData) root.patchPresentation("lyrics_position", modelData.id) }
+                                }
+                            }
+                        }
+                        // Per-position Dynamic Offset Slider(s): 1 slider for edge-center, 2 (Horizontal + Vertical) for corners.
+                        ColumnLayout {
+                            visible: lyricsPlacementRows.hasHorizOffset
+                            Layout.fillWidth: true
+                            spacing: 2
+                            RowLayout {
+                                Layout.fillWidth: true
+                                SettingsText {
+                                    Layout.fillWidth: true
+                                    text: lyricsPlacementRows.lyrPos.endsWith("_left")
+                                          ? (lyricsPlacementRows.hasVertOffset ? "Horizontal offset (Right)" : "Move right")
+                                          : (lyricsPlacementRows.hasVertOffset ? "Horizontal offset (Left)" : "Move left")
+                                    color: Theme.textPrimary
+                                }
+                                SettingsText {
+                                    text: Math.round(lyrOffsetXSlider.liveValue) + " px"
+                                    font.bold: true
+                                    color: Theme.accent
+                                }
+                            }
+                            FluentSlider {
+                                id: lyrOffsetXSlider
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 22
+                                from: 0
+                                to: 500
+                                wheelStep: 5
+                                value: lyricsPlacementRows.currentPosOffsets[0]
+                                onValueEdited: function(val) { lyricsPlacementRows.setPosOffset(0, val) }
+                            }
+                        }
+                        ColumnLayout {
+                            visible: lyricsPlacementRows.hasVertOffset
+                            Layout.fillWidth: true
+                            spacing: 2
+                            RowLayout {
+                                Layout.fillWidth: true
+                                SettingsText {
+                                    Layout.fillWidth: true
+                                    text: lyricsPlacementRows.lyrPos.startsWith("top_")
+                                          ? (lyricsPlacementRows.hasHorizOffset ? "Vertical offset (Down)" : "Move down")
+                                          : (lyricsPlacementRows.hasHorizOffset ? "Vertical offset (Up)" : "Move up")
+                                    color: Theme.textPrimary
+                                }
+                                SettingsText {
+                                    text: Math.round(lyrOffsetYSlider.liveValue) + " px"
+                                    font.bold: true
+                                    color: Theme.accent
+                                }
+                            }
+                            FluentSlider {
+                                id: lyrOffsetYSlider
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 22
+                                from: 0
+                                to: 500
+                                wheelStep: 5
+                                value: lyricsPlacementRows.currentPosOffsets[1]
+                                onValueEdited: function(val) { lyricsPlacementRows.setPosOffset(1, val) }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            SettingsText { Layout.fillWidth: true; text: "Avoid open drawers"; color: Theme.textPrimary }
+                            StyledRect {
+                                Layout.preferredWidth: 38; Layout.preferredHeight: 20; radius: 10
+                                readonly property bool on: !!root.presentationValue("lyrics_avoid_drawers", true)
+                                color: on ? Theme.accent : Theme.surfaceContainerHigh
+                                Rectangle { width: 14; height: 14; radius: 7; anchors.verticalCenter: parent.verticalCenter; x: parent.on ? (parent.width - width - 3) : 3; color: parent.on ? Theme.textOnAccent : Theme.textSecondary }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.patchPresentation("lyrics_avoid_drawers", !parent.on) }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            SettingsText { Layout.fillWidth: true; text: "Click through"; color: Theme.textPrimary }
+                            StyledRect {
+                                Layout.preferredWidth: 38; Layout.preferredHeight: 20; radius: 10
+                                readonly property bool on: !!root.lyrCfg.click_through
+                                color: on ? Theme.accent : Theme.surfaceContainerHigh
+                                Rectangle { width: 14; height: 14; radius: 7; anchors.verticalCenter: parent.verticalCenter; x: parent.on ? (parent.width - width - 3) : 3; color: parent.on ? Theme.textOnAccent : Theme.textSecondary }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.patchLyrics({ click_through: !parent.on }) }
+                            }
+                        }
+                        RowLayout {
+                            visible: lyricsPlacementRows.showFullscreenHide
+                            Layout.fillWidth: true
+                            Column {
+                                Layout.fillWidth: true
+                                SettingsText { text: "Hide in fullscreen apps/games"; color: Theme.textPrimary }
+                                SettingsText { text: "Hides on true fullscreen (not maximized windows)"; font.pixelSize: 10; color: Theme.textSecondary }
+                            }
+                            StyledRect {
+                                Layout.preferredWidth: 38; Layout.preferredHeight: 20; radius: 10
+                                readonly property bool on: !!root.lyrCfg.hide_in_fullscreen
+                                color: on ? Theme.accent : Theme.surfaceContainerHigh
+                                Rectangle { width: 14; height: 14; radius: 7; anchors.verticalCenter: parent.verticalCenter; x: parent.on ? (parent.width - width - 3) : 3; color: parent.on ? Theme.textOnAccent : Theme.textSecondary }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.patchLyrics({ hide_in_fullscreen: !parent.on }) }
                             }
                         }
                     }
@@ -1964,16 +2235,27 @@ Item {
                     }
                 }
             }
+            }
         }
+        Loader { id: tab3Loader; objectName: "settingsTab3Loader"; Layout.fillWidth: true; Layout.fillHeight: true; visible: root.currentTab === 3; active: root.currentTab === 3 || item !== null; sourceComponent: tab3Component }
 
         // =================================================================
         // TAB 4: CRYPTO WATCHLIST MANAGER
         // =================================================================
-        ColumnLayout {
-            visible: root.currentTab === 4
-            Layout.fillWidth: true
-            Layout.fillHeight: true
+        Component {
+            id: tab4Component
+            ColumnLayout {
+            id: tab4Page
+            readonly property Flickable scrollTarget: tab4List
             spacing: 8
+
+            function submitCoin() {
+                const query = coinInput.text.trim()
+                if (query.length > 0) {
+                    Core.addCryptoCoin(query)
+                    coinInput.text = ""
+                }
+            }
 
             RowLayout {
                 Layout.fillWidth: true; spacing: 6
@@ -1985,10 +2267,11 @@ Item {
 
                     TextInput {
                         id: coinInput
+                        objectName: "settingsCoinInput"
                         anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
                         verticalAlignment: TextInput.AlignVCenter
                         font.family: SettingsFonts.body; font.pixelSize: SettingsFonts.bodySize; color: Theme.textPrimary; selectionColor: Theme.accent; clip: true
-                        onAccepted: root.submitCoin()
+                        onAccepted: tab4Page.submitCoin()
                         SettingsText {
                             anchors.verticalCenter: parent.verticalCenter
                             text: "Add coin (e.g. solana, eth, doge, pepe)..."
@@ -2000,7 +2283,7 @@ Item {
                 StyledRect {
                     Layout.preferredWidth: 58; Layout.preferredHeight: 36; radius: 9; color: Theme.accent
                     SettingsText { anchors.centerIn: parent; width: parent.width - 6; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: "+ Add"; font.bold: true; color: Theme.textOnAccent }
-                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.submitCoin() }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: tab4Page.submitCoin() }
                 }
             }
 
@@ -2044,16 +2327,17 @@ Item {
                     }
                 }
             }
+            }
         }
+        Loader { id: tab4Loader; objectName: "settingsTab4Loader"; Layout.fillWidth: true; Layout.fillHeight: true; active: root.currentTab === 4 || item !== null; visible: root.currentTab === 4; sourceComponent: tab4Component }
 
         // =================================================================
         // TAB 5: AUDIO VISUALIZER CUSTOMIZATION + LIVE PREVIEW (#5)
         // =================================================================
-        Flickable {
+        Component {
+            id: tab5Component
+            Flickable {
             id: tab5Flick
-            visible: root.currentTab === 5
-            Layout.fillWidth: true
-            Layout.fillHeight: true
             clip: true
             contentWidth: width
             contentHeight: vizSettingsCol.implicitHeight
@@ -2212,16 +2496,17 @@ Item {
                     }
                 }
             }
+            }
         }
+        Loader { id: tab5Loader; objectName: "settingsTab5Loader"; Layout.fillWidth: true; Layout.fillHeight: true; visible: root.currentTab === 5; active: root.currentTab === 5 || item !== null; sourceComponent: tab5Component }
 
         // =================================================================
         // TAB 6: GLOBAL HOTKEYS & MODE-2 WIN-KEY INTEGRATION (#6)
         // =================================================================
-        Flickable {
+        Component {
+            id: tab6Component
+            Flickable {
             id: tab6Flick
-            visible: root.currentTab === 6
-            Layout.fillWidth: true
-            Layout.fillHeight: true
             clip: true
             contentWidth: width
             contentHeight: hkSettingsCol.implicitHeight
@@ -2377,16 +2662,17 @@ Item {
                     }
                 }
             }
+            }
         }
+        Loader { id: tab6Loader; objectName: "settingsTab6Loader"; Layout.fillWidth: true; Layout.fillHeight: true; visible: root.currentTab === 6; active: root.currentTab === 6 || item !== null; sourceComponent: tab6Component }
 
         // =================================================================
         // TAB 7: WALLPAPER SWITCHER & TRANSITIONS (#7)
         // =================================================================
-        Flickable {
+        Component {
+            id: tab7Component
+            Flickable {
             id: tab7Flick
-            visible: root.currentTab === 7
-            Layout.fillWidth: true
-            Layout.fillHeight: true
             clip: true
             contentWidth: width
             contentHeight: wpSettingsCol.implicitHeight
@@ -2526,15 +2812,18 @@ Item {
                     }
                 }
             }
+            }
         }
+        Loader { id: tab7Loader; objectName: "settingsTab7Loader"; Layout.fillWidth: true; Layout.fillHeight: true; visible: root.currentTab === 7; active: root.currentTab === 7 || item !== null; sourceComponent: tab7Component }
 
         // =================================================================
         // TAB 8: DEDICATED SPACIOUS BAR LAYOUT WIDGET ORGANIZER
         // =================================================================
-        ColumnLayout {
-            visible: root.currentTab === 8
-            Layout.fillWidth: true
-            Layout.fillHeight: true
+        Component {
+            id: tab8Component
+            ColumnLayout {
+            id: tab8Page
+            readonly property Flickable scrollTarget: tab8List
             spacing: 8
 
             readonly property bool barIsHoriz: (Core.barPosition === "top" || Core.barPosition === "bottom")
@@ -2692,7 +2981,9 @@ Item {
                     }
                 }
             }
+            }
         }
+        Loader { id: tab8Loader; objectName: "settingsTab8Loader"; Layout.fillWidth: true; Layout.fillHeight: true; active: root.currentTab === 8 || item !== null; visible: root.currentTab === 8; sourceComponent: tab8Component }
 
         Loader {
             id: tab9Loader
@@ -2720,4 +3011,6 @@ Item {
         anchors.right: parent.right
         target: root.activeScrollTarget
     }
+
+    X1MediaEditor { id: x1MediaEditor }
 }

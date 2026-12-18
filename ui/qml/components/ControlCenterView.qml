@@ -3,6 +3,7 @@ import QtQuick.Layouts
 import QtQuick.Controls.Basic as Controls
 import CelestiaUI
 import "Bluetooth.js" as Bluetooth
+import "BatteryGlyph.js" as BatteryGlyph
 
 // Complete Native Windows 11 Control Center View:
 // - Split Tiles: Wi-Fi (connected SSID + inline networks) & Bluetooth (connected device name + inline devices)
@@ -145,18 +146,7 @@ Item {
     }
 
     function batteryGlyph(pct, charging) {
-        if (charging) {
-            if (pct >= 90) return "\uEBB5"
-            if (pct >= 70) return "\uEBB3"
-            if (pct >= 50) return "\uEBB0"
-            if (pct >= 25) return "\uEBAD"
-            return "\uEBAB"
-        }
-        if (pct >= 90) return "\uE83F"
-        if (pct >= 70) return "\uE85A"
-        if (pct >= 50) return "\uE856"
-        if (pct >= 25) return "\uE853"
-        return "\uE850"
+        return BatteryGlyph.glyph(pct, charging)
     }
 
     function wifiSignalGlyph(pct) {
@@ -1584,7 +1574,7 @@ Item {
                         id: brightSlider
                         Layout.fillWidth: true
                         Layout.preferredHeight: 30
-                        from: 0; to: 100; wheelStep: 5
+                        from: 0; to: 100; wheelStep: 1
                         value: Core.brightnessPercent
                         fillColor: Theme.accentSecondary
                         handleWheelDirectly: false

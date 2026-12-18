@@ -13,12 +13,13 @@ layout(std140, binding = 0) uniform buf {
     vec4 drawerRect;     // x=centerAlongEdge, y=width, z=height, w=cornerRadius (Dashboard Drawer)
     vec4 launcherRect;   // x/y position, z/w size in local screen coordinates
     vec4 launchpadRect;
-    vec4 osdRect;        // x=centerAlongBar, y=width, z=height, w=cornerRadius (Bar-merged OSD)
+    vec4 osdRect;        // x/y position, z/w size in local screen coordinates
     vec4 leftPopoutRect; // x=centerAlongBar, y=width, z=height, w=cornerRadius (Bar-merged Side Popout)
     vec4 notifRect;      // x/y position, z/w animated notification size
     vec4 launcherRadii;  // top-left, top-right, bottom-right, bottom-left
     vec4 launchpadRadii;
     vec4 notifRadii;
+    vec4 osdRadii;
     vec4 drawerLimits;
     vec4 popoutLimits;
     vec4 barMeta;        // x=barEdgeId, y=drawerEdgeId, z=launchpadEdgeId, w=launcherEdgeId
@@ -30,6 +31,7 @@ layout(std140, binding = 0) uniform buf {
     float innerRadius;   // screen frame concave corner radius
     float filletK;       // liquid concave shoulder radius
     float notifOpacity;
+    float osdEdge;
 };
 
 #include "surface_sdf.glsl"
@@ -156,7 +158,7 @@ float mergeFromEdge(float dSolid, vec2 p, vec4 rect, float edgeId, float kScale,
     }
 }
 
-float mergeSurface(float dSolid, vec2 p, vec4 rect, vec4 radii, float preferredEdge) {
+float mergeSurface(float dSolid, vec2 p, vec4 rect, vec4 radii, float preferredEdge, float kScale) {
     if (rect.z <= 0.5 || rect.w <= 0.5) return dSolid;
     vec4 gaps = vec4(rect.x - edges.x, (resolution.x - edges.z) - rect.x - rect.z,
                      rect.y - edges.y, (resolution.y - edges.w) - rect.y - rect.w);
@@ -168,12 +170,12 @@ float mergeSurface(float dSolid, vec2 p, vec4 rect, vec4 radii, float preferredE
             if (abs(gaps[i]) <= 1.0) { attachment = i; break; }
         }
     }
-    if (attachment < 0) return smin(dSolid, cardDistance(p, rect, radii), filletK);
+    if (attachment < 0) return smin(dSolid, cardDistance(p, rect, radii), filletK * kScale);
 
     float radius = max(max(radii.x, radii.y), max(radii.z, radii.w));
     float center = attachment < 2 ? rect.y + rect.w * 0.5 : rect.x + rect.z * 0.5;
     // mergeFromEdge always takes physical axes (width,height), including side drawers.
-    return mergeFromEdge(dSolid, p, vec4(center, rect.z, rect.w, radius), float(attachment), 1.0, 1.0, radii);
+    return mergeFromEdge(dSolid, p, vec4(center, rect.z, rect.w, radius), float(attachment), kScale, 1.0, radii);
 }
 
 void main() {
@@ -233,17 +235,17 @@ void main() {
     // 2. Dashboard Drawer melting from `barMeta.y` (Top / Bottom / Left / Right)
     dSolid = mergeFromEdge(dSolid, p, drawerRect, barMeta.y, 1.0, 8.0, drawerLimits);
 
-    dSolid = mergeSurface(dSolid, p, launcherRect, launcherRadii, barMeta.w);
-    dSolid = mergeSurface(dSolid, p, launchpadRect, launchpadRadii, barMeta.z);
+    dSolid = mergeSurface(dSolid, p, launcherRect, launcherRadii, barMeta.w, 1.0);
+    dSolid = mergeSurface(dSolid, p, launchpadRect, launchpadRadii, barMeta.z, 1.0);
 
-    // 4. Bar-merged OSD (Volume / Mic / Brightness) melting from `barMeta.x`
-    dSolid = mergeFromEdge(dSolid, p, osdRect, barMeta.x, 0.90, 8.0, vec4(osdRect.w));
+    // 4. OSD follows the same obstacle-free rectangle as its content window.
+    dSolid = mergeSurface(dSolid, p, osdRect, osdRadii, osdEdge, 0.90);
 
     // 5. Bar-merged Side Popout (Clock / Controls / Tray / Notifs / Power) melting from `barMeta.x`
     dSolid = mergeFromEdge(dSolid, p, leftPopoutRect, barMeta.x, 1.0, 8.0, popoutLimits);
 
     float dBase = dSolid;
-    dSolid = mergeSurface(dSolid, p, notifRect, notifRadii, -1.0);
+    dSolid = mergeSurface(dSolid, p, notifRect, notifRadii, -1.0, 1.0);
     float mask = surfaceCoverage(dSolid);
     float baseMask = surfaceCoverage(dBase);
     mask = mix(baseMask, mask, clamp(notifOpacity, 0.0, 1.0));

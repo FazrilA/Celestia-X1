@@ -9,12 +9,16 @@ Item {
     property real radius: 12
     property bool cacheImage: true
     property int fillMode: Image.PreserveAspectCrop
+    property real imageScale: 1.0
     readonly property int status: img.status
 
     Image {
         id: img
+        objectName: "roundedImageSource"
         anchors.fill: parent
-        source: root.source
+        source: root.visible && (!root.Window.window || root.Window.window.visible) ? root.source : ""
+        sourceSize: Qt.size(Math.max(1, Math.ceil(root.width * root.imageScale * Screen.devicePixelRatio)),
+                            Math.max(1, Math.ceil(root.height * root.imageScale * Screen.devicePixelRatio)))
         fillMode: root.fillMode
         smooth: true
         asynchronous: true

@@ -106,6 +106,125 @@ function inside(rect, bounds) {
     assert.ok(rect.y + rect.height <= bounds.y + bounds.height, JSON.stringify(rect));
 }
 
+function clears(rect, obstacles, gap = 24) {
+    for (const o of obstacles) {
+        assert.ok(rect.x + rect.width + gap <= o.x || rect.x >= o.x + o.width + gap ||
+            rect.y + rect.height + gap <= o.y || rect.y >= o.y + o.height + gap,
+        JSON.stringify({ rect, o, gap }));
+    }
+}
+
+test('OSD stays attached at the nearest free gap for every bar edge and frame style', () => {
+    for (const edge of edges) {
+        for (const style of ['full', 'top_left', 'left_only']) {
+            const inset = layout.insets(edge, 52, style, true, 6, 'auto');
+            const bounds = { x: inset.left, y: inset.top,
+                width: 1280 - inset.left - inset.right, height: 720 - inset.top - inset.bottom };
+            const vertical = edge === 'left' || edge === 'right';
+            const coord = vertical ? 360 : 640;
+            const drawer = layout.edgeRect(edge, coord, vertical ? 320 : 280,
+                vertical ? 280 : 320, 1280, 720, inset);
+            const rect = layout.avoidEdge(edge, coord, 186, 52, 1280, 720, inset, [drawer], 24);
+            assert.equal(rect.edge, edge);
+            assert.ok(!rect.blocked);
+            inside(rect, bounds);
+            clears(rect, [drawer]);
+            const along = vertical ? rect.y : rect.x;
+            const before = (vertical ? drawer.y : drawer.x) - 186 - 24;
+            const after = (vertical ? drawer.y + drawer.height : drawer.x + drawer.width) + 24;
+            assert.equal(Math.abs(along - (coord - 93)),
+                Math.min(Math.abs(before - (coord - 93)), Math.abs(after - (coord - 93))));
+        }
+    }
+});
+
+test('OSD tries the opposite edge when a target drawer fills its original edge', () => {
+    const opposite = { left: 'right', right: 'left', top: 'bottom', bottom: 'top' };
+    for (const edge of edges) {
+        const inset = layout.insets(edge, 52, 'full', true, 6, 'auto');
+        const vertical = edge === 'left' || edge === 'right';
+        const target = layout.edgeRect(edge, -1, vertical ? 320 : 1280,
+            vertical ? 720 : 320, 1280, 720, inset);
+        const actual = { ...target, width: vertical ? 12 : target.width, height: vertical ? target.height : 12 };
+        const rect = layout.avoidEdge(edge, 360, 186, 52, 1280, 720, inset, [actual, target], 24);
+        assert.equal(rect.edge, opposite[edge]);
+        assert.ok(!rect.blocked);
+        clears(rect, [actual, target]);
+    }
+});
+
+test('OSD rotates onto a free perpendicular edge when both parallel edges are occupied', () => {
+    for (const edge of edges) {
+        const inset = layout.insets(edge, 52, 'full', true, 6, 'auto');
+        const vertical = edge === 'left' || edge === 'right';
+        const obstacles = (vertical ? ['left', 'right'] : ['top', 'bottom']).map(side =>
+            layout.edgeRect(side, -1, vertical ? 140 : 1280, vertical ? 720 : 140, 1280, 720, inset));
+        const rect = layout.avoidEdge(edge, 360, 186, 52, 1280, 720, inset, obstacles, 24);
+        assert.equal(rect.edge, vertical ? 'top' : 'left');
+        assert.equal(rect.width, vertical ? 186 : 52);
+        assert.equal(rect.height, vertical ? 52 : 186);
+        clears(rect, obstacles);
+    }
+});
+
+test('OSD clears current and target rectangles throughout fractional drawer animation', () => {
+    for (const edge of edges) {
+        const inset = layout.insets(edge, 52, 'full', true, 6, 'auto');
+        const vertical = edge === 'left' || edge === 'right';
+        const target = layout.edgeRect(edge, vertical ? 440 : 720,
+            vertical ? 350 : 400, vertical ? 240 : 300, 1280, 720, inset);
+        for (let frame = 0; frame <= 30; ++frame) {
+            const actual = layout.edgeRect(edge, vertical ? 160 : 320,
+                vertical ? 350 * frame / 30 : 220.4,
+                vertical ? 160.6 : 300 * frame / 30, 1280, 720, inset);
+            const occupied = layout.pixelObstacles([target, actual]);
+            const rect = layout.avoidEdge(edge, vertical ? 440.3 : 720.6, 186, 52,
+                1280, 720, inset, occupied, 24);
+            assert.ok(!rect.blocked);
+            clears(rect, occupied);
+            assert.equal(rect.x, Math.round(rect.x));
+            assert.equal(rect.y, Math.round(rect.y));
+        }
+    }
+});
+
+test('OSD clamps to work insets, shrinks on tiny screens, and stays visible when every edge is full', () => {
+    const inset = { left: 60, top: 40, right: 8, bottom: 48 };
+    const bounds = { x: 60, y: 40, width: 572, height: 272 };
+    for (const edge of edges) {
+        for (const coord of [-1, 0, 10000]) {
+            const rect = layout.avoidEdge(edge, coord, 186, 52, 640, 360, inset, [], 24);
+            assert.equal(rect.edge, edge);
+            inside(rect, bounds);
+        }
+        const tiny = layout.avoidEdge(edge, -1, 186, 52, 170, 160, inset, [], 24);
+        inside(tiny, { x: 60, y: 40, width: 102, height: 72 });
+        const occupied = layout.avoidEdge(edge, -1, 186, 52, 640, 360, inset, [bounds], 24);
+        assert.equal(occupied.blocked, true);
+        assert.ok(occupied.width > 0 && occupied.height > 0);
+        inside(occupied, bounds);
+    }
+});
+
+test('volume, mic and brightness OSD events remain visible while Controls is open', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../ui/qml/modules/OsdWindow.qml'), 'utf8');
+    let positions = 0;
+    let restarts = 0;
+    const osd = vm.createContext({ controlsOpen: true, shown: false,
+        syncPosition() { ++positions; }, autoHideTimer: { restart() { ++restarts; } } });
+    vm.runInContext(source.match(/function showOsd\([^)]*\) {[\s\S]*?\n {4}}/)[0], osd);
+    for (const kind of ['volume', 'mic', 'brightness']) {
+        osd.showOsd(kind, 73, true, 'Muted');
+        assert.equal(osd.shown, true);
+        assert.equal(osd.osdKind, kind);
+        assert.equal(osd.osdValue, 73);
+        assert.equal(osd.osdMuted, true);
+        assert.equal(osd.osdLabel, 'Muted');
+    }
+    assert.equal(positions, 1);
+    assert.equal(restarts, 3);
+    assert.doesNotMatch(source, /onControlsOpenChanged/);
+});
 test('all bar edges and popup positions stay inside the usable screen', () => {
     for (const edge of edges) {
         for (const style of ['full', 'top_left', 'left_only']) {
@@ -177,6 +296,22 @@ test('attached surfaces square only the corners touching an edge', () => {
     for (const [rect, expected] of cases) {
         const radii = layout.cornerRadii(rect, bounds, 20);
         assert.deepEqual([radii.topLeft, radii.topRight, radii.bottomRight, radii.bottomLeft], expected);
+    }
+});
+
+test('lyricsOffset shifts inward along the active edge or corner axes', () => {
+    const cases = [
+        ['top_center', 40, 60, { dx: 0, dy: 60 }],
+        ['bottom_center', 40, 60, { dx: 0, dy: -60 }],
+        ['center_left', 40, 60, { dx: 40, dy: 0 }],
+        ['center_right', 40, 60, { dx: -40, dy: 0 }],
+        ['top_left', 40, 60, { dx: 40, dy: 60 }],
+        ['top_right', 40, 60, { dx: -40, dy: 60 }],
+        ['bottom_left', 40, 60, { dx: 40, dy: -60 }],
+        ['bottom_right', 40, 60, { dx: -40, dy: -60 }],
+    ];
+    for (const [pos, ox, oy, expected] of cases) {
+        assert.deepEqual({ ...layout.lyricsOffset(pos, ox, oy) }, expected, pos);
     }
 });
 

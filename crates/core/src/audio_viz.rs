@@ -34,7 +34,8 @@ use windows::Win32::Media::Audio::{
     WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
@@ -44,14 +45,15 @@ use windows::Win32::System::Threading::{
 const BAR_COUNT: usize = 20;
 
 pub struct AudioVisualizer {
-    active: Arc<AtomicBool>,
+    // Each worker owns its stop flag so disable/re-enable can never leave two loops running.
+    worker_stop: Mutex<Option<Arc<AtomicBool>>>,
     whitelist: Arc<Mutex<Vec<String>>>,
 }
 
 impl AudioVisualizer {
     pub fn new(initial_whitelist: Vec<String>) -> Self {
         Self {
-            active: Arc::new(AtomicBool::new(false)),
+            worker_stop: Mutex::new(None),
             whitelist: Arc::new(Mutex::new(initial_whitelist)),
         }
     }
@@ -61,18 +63,27 @@ impl AudioVisualizer {
     }
 
     pub fn set_enabled(&self, enabled: bool, tx: Sender<Vec<f32>>) {
-        let was_active = self.active.swap(enabled, Ordering::SeqCst);
-        if enabled && !was_active {
-            let flag = Arc::clone(&self.active);
-            let wl = Arc::clone(&self.whitelist);
-            thread::spawn(move || run_whitelisted_visualizer(flag, wl, tx));
+        let mut slot = self.worker_stop.lock().unwrap();
+        if enabled {
+            if slot.is_none() {
+                let stop = Arc::new(AtomicBool::new(false));
+                *slot = Some(Arc::clone(&stop));
+                let wl = Arc::clone(&self.whitelist);
+                thread::spawn(move || run_whitelisted_visualizer(stop, wl, tx));
+            }
+        } else if let Some(stop) = slot.take() {
+            stop.store(true, Ordering::Release);
         }
     }
 }
 
 impl Drop for AudioVisualizer {
     fn drop(&mut self) {
-        self.active.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.worker_stop.lock() {
+            if let Some(stop) = slot.take() {
+                stop.store(true, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -554,12 +565,21 @@ fn process_stem_lower(pid: u32) -> Option<String> {
 }
 
 fn run_whitelisted_visualizer(
-    active: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     whitelist: Arc<Mutex<Vec<String>>>,
     tx: Sender<Vec<f32>>,
 ) {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return;
+        }
+        struct ComGuard;
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize(); }
+            }
+        }
+        let _com = ComGuard;
 
         let Ok(enumerator) =
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -582,7 +602,7 @@ fn run_whitelisted_visualizer(
         let mut last_scan = Instant::now() - Duration::from_secs(2);
         let mut whitelisted_active = false;
 
-        while active.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) {
             if last_scan.elapsed() >= Duration::from_millis(220) {
                 last_scan = Instant::now();
                 let wl_copy = whitelist.lock().unwrap().clone();
