@@ -18,9 +18,13 @@
 namespace {
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\CelestiaX1Core";
 constexpr DWORD kIpcWriteTimeoutMs = 250;
+constexpr size_t kMaxOutboundCommands = 128;
+constexpr qsizetype kMaxOutboundBytes = 1024 * 1024;
 }
 
-IpcClient::IpcClient(QObject *parent) : QObject(parent) {
+IpcClient::IpcClient(QObject *parent) : IpcClient(QString::fromWCharArray(kPipeName), parent) {}
+
+IpcClient::IpcClient(const QString &pipeName, QObject *parent) : QObject(parent), m_pipeName(pipeName) {
     m_palette = {
         {QStringLiteral("background"), QStringLiteral("#111318")},
         {QStringLiteral("surface"), QStringLiteral("#151821")},
@@ -77,36 +81,55 @@ IpcClient::~IpcClient() {
 }
 
 void IpcClient::start() {
-    if (m_running.exchange(true)) {
+    if (m_workerThread) {
         return;
     }
+    m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    m_outboundEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!m_stopEvent || !m_outboundEvent) {
+        if (m_stopEvent) CloseHandle(m_stopEvent);
+        if (m_outboundEvent) CloseHandle(m_outboundEvent);
+        m_stopEvent = m_outboundEvent = nullptr;
+        reportSendError();
+        return;
+    }
+    m_running.store(true);
     m_workerThread = QThread::create([this]() { readerLoop(); });
     m_workerThread->start();
 }
 
 void IpcClient::stop() {
     m_running.store(false);
-    {
-        QMutexLocker lock(&m_pipeMutex);
-        if (m_pipe != INVALID_HANDLE_VALUE) {
-            CancelIoEx(m_pipe, nullptr);
-            CloseHandle(m_pipe);
-            m_pipe = INVALID_HANDLE_VALUE;
-        }
-    }
+    if (m_stopEvent) SetEvent(m_stopEvent);
     if (m_workerThread) {
-        m_workerThread->wait(1500);
+        // Only the worker closes the pipe, after draining canceled OVERLAPPED I/O.
+        m_workerThread->wait();
         delete m_workerThread;
         m_workerThread = nullptr;
+    }
+    if (m_stopEvent) CloseHandle(m_stopEvent);
+    if (m_outboundEvent) CloseHandle(m_outboundEvent);
+    m_stopEvent = m_outboundEvent = nullptr;
+    if (m_connected) {
+        m_connected = false;
+        emit connectedChanged();
     }
 }
 
 void IpcClient::readerLoop() {
     HANDLE readEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE writeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!readEvent || !writeEvent) {
+        if (readEvent) CloseHandle(readEvent);
+        if (writeEvent) CloseHandle(writeEvent);
+        m_running.store(false);
+        reportSendError();
+        return;
+    }
 
     while (m_running.load()) {
         HANDLE hPipe = CreateFileW(
-            kPipeName,
+            reinterpret_cast<LPCWSTR>(m_pipeName.utf16()),
             GENERIC_READ | GENERIC_WRITE,
             0,
             nullptr,
@@ -116,38 +139,92 @@ void IpcClient::readerLoop() {
         );
 
         if (hPipe == INVALID_HANDLE_VALUE) {
-            QThread::msleep(350);
+            WaitForSingleObject(m_stopEvent, 350);
             continue;
         }
-
-        {
-            QMutexLocker lock(&m_pipeMutex);
-            m_pipe = hPipe;
-        }
-
-        QMetaObject::invokeMethod(this, [this]() {
-            m_connected = true;
-            emit connectedChanged();
-        }, Qt::QueuedConnection);
 
         QJsonObject hello;
         hello[QStringLiteral("type")] = QStringLiteral("hello");
         hello[QStringLiteral("ui_pid")] = static_cast<qint64>(QCoreApplication::applicationPid());
-        sendJsonLine(QJsonDocument(hello).toJson(QJsonDocument::Compact));
-
+        QByteArray writePayload = QJsonDocument(hello).toJson(QJsonDocument::Compact) + '\n';
+        bool helloPending = true;
         QByteArray buffer;
         char chunk[4096];
+        OVERLAPPED ov{};
+        ov.hEvent = readEvent;
+        OVERLAPPED writeOv{};
+        writeOv.hEvent = writeEvent;
+        bool readPending = false;
+        bool writePending = false;
+        ULONGLONG writeStarted = 0;
 
         while (m_running.load()) {
-            OVERLAPPED ov{};
-            ov.hEvent = readEvent;
-            ResetEvent(readEvent);
-
-            DWORD bytesRead = 0;
-            BOOL ok = ReadFile(hPipe, chunk, sizeof(chunk), &bytesRead, &ov);
-            if (!ok && GetLastError() == ERROR_IO_PENDING) {
-                ok = GetOverlappedResult(hPipe, &ov, &bytesRead, TRUE);
+            if (!readPending) {
+                ResetEvent(readEvent);
+                DWORD bytesRead = 0;
+                const BOOL ok = ReadFile(hPipe, chunk, sizeof(chunk), &bytesRead, &ov);
+                if (!ok && GetLastError() != ERROR_IO_PENDING) break;
+                readPending = true;
             }
+
+            if (!writePending) {
+                if (writePayload.isEmpty()) {
+                    QMutexLocker lock(&m_pipeMutex);
+                    if (!m_outbound.empty()) {
+                        writePayload = std::move(m_outbound.front());
+                        m_outbound.pop_front();
+                        m_outboundBytes -= writePayload.size();
+                    }
+                }
+                if (!writePayload.isEmpty()) {
+                    ResetEvent(writeEvent);
+                    DWORD written = 0;
+                    const BOOL ok = WriteFile(hPipe, writePayload.constData(),
+                        static_cast<DWORD>(writePayload.size()), &written, &writeOv);
+                    if (!ok && GetLastError() != ERROR_IO_PENDING) break;
+                    writePending = true;
+                    writeStarted = GetTickCount64();
+                }
+            }
+
+            const auto elapsed = GetTickCount64() - writeStarted;
+            const DWORD timeout = !writePending ? INFINITE
+                : elapsed < kIpcWriteTimeoutMs ? kIpcWriteTimeoutMs - static_cast<DWORD>(elapsed) : 0;
+            // Keep draining reads while a write is pending; neither direction may block the other.
+            if (writePending && !timeout && WaitForSingleObject(writeEvent, 0) != WAIT_OBJECT_0) break;
+            const HANDLE events[] = {m_stopEvent, writeEvent, readEvent, m_outboundEvent};
+            const DWORD ready = WaitForMultipleObjects(4, events, FALSE, timeout);
+            if (ready == WAIT_OBJECT_0 + 3) continue;
+            if (ready == WAIT_OBJECT_0 + 1) {
+                DWORD written = 0;
+                const BOOL ok = GetOverlappedResult(hPipe, &writeOv, &written, FALSE);
+                writePending = false;
+                ResetEvent(writeEvent);
+                if (!ok || written != writePayload.size()) break;
+                writePayload.clear();
+                if (helloPending) {
+                    helloPending = false;
+                    // Only admit GUI commands after hello completes on this connection.
+                    {
+                        QMutexLocker lock(&m_pipeMutex);
+                        if (m_running.load()) m_pipe = hPipe;
+                    }
+                    QMetaObject::invokeMethod(this, [this]() {
+                        {
+                            QMutexLocker lock(&m_pipeMutex);
+                            if (!m_running.load() || m_pipe == INVALID_HANDLE_VALUE) return;
+                        }
+                        m_connected = true;
+                        emit connectedChanged();
+                    }, Qt::QueuedConnection);
+                }
+                // A stream of completed writes must not starve a completed read.
+                if (WaitForSingleObject(readEvent, 0) != WAIT_OBJECT_0) continue;
+            }
+            if (ready != WAIT_OBJECT_0 + 2 && ready != WAIT_OBJECT_0 + 1) break;
+            DWORD bytesRead = 0;
+            const BOOL ok = GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE);
+            readPending = false;
             if (!ok || bytesRead == 0) {
                 break;
             }
@@ -234,69 +311,73 @@ void IpcClient::readerLoop() {
             }
         }
 
+        bool droppedCommands = false;
         {
             QMutexLocker lock(&m_pipeMutex);
-            if (m_pipe == hPipe) {
-                CloseHandle(m_pipe);
-                m_pipe = INVALID_HANDLE_VALUE;
-            }
+            m_pipe = INVALID_HANDLE_VALUE;
+            droppedCommands = !m_outbound.empty() || !writePayload.isEmpty();
+            m_outbound.clear();
+            m_outboundBytes = 0;
+            ResetEvent(m_outboundEvent);
         }
+        if (readPending || writePending) CancelIoEx(hPipe, nullptr);
+        if (readPending) {
+            DWORD ignored = 0;
+            GetOverlappedResult(hPipe, &ov, &ignored, TRUE);
+        }
+        if (writePending) {
+            DWORD ignored = 0;
+            GetOverlappedResult(hPipe, &writeOv, &ignored, TRUE);
+        }
+        CloseHandle(hPipe);
+        if (droppedCommands && m_running.load()) reportSendError();
 
         QMetaObject::invokeMethod(this, [this]() {
+            {
+                QMutexLocker lock(&m_pipeMutex);
+                if (m_pipe != INVALID_HANDLE_VALUE) return;
+            }
             m_connected = false;
             emit connectedChanged();
         }, Qt::QueuedConnection);
 
         if (m_running.load()) {
-            QThread::msleep(400);
+            WaitForSingleObject(m_stopEvent, 400);
         }
     }
 
-    if (readEvent) {
-        CloseHandle(readEvent);
-    }
+    CloseHandle(readEvent);
+    CloseHandle(writeEvent);
 }
 
 bool IpcClient::sendJsonLine(const QByteArray &jsonLine) {
-    QByteArray payload = jsonLine;
-    payload.append('\n');
-    QMutexLocker lock(&m_pipeMutex);
-    if (m_pipe == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    HANDLE writeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!writeEvent) return false;
-    OVERLAPPED ov{};
-    ov.hEvent = writeEvent;
-
-    DWORD written = 0;
-    BOOL ok = WriteFile(
-        m_pipe,
-        payload.constData(),
-        static_cast<DWORD>(payload.size()),
-        &written,
-        &ov
-    );
-    if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        const DWORD waitResult = WaitForSingleObject(writeEvent, kIpcWriteTimeoutMs);
-        if (waitResult != WAIT_OBJECT_0) {
-            // Do not let a stalled Core pipe freeze the Qt GUI or shutdown path.
-            CancelIoEx(m_pipe, &ov);
-            ok = GetOverlappedResult(m_pipe, &ov, &written, TRUE);
-        } else {
-            ok = GetOverlappedResult(m_pipe, &ov, &written, FALSE);
+    {
+        QMutexLocker lock(&m_pipeMutex);
+        if (m_running.load() && m_pipe != INVALID_HANDLE_VALUE
+            && m_outbound.size() < kMaxOutboundCommands
+            && jsonLine.size() < kMaxOutboundBytes - m_outboundBytes) {
+            m_outbound.push_back(jsonLine + '\n');
+            m_outboundBytes += m_outbound.back().size();
+            SetEvent(m_outboundEvent);
+            return true;
         }
     }
-    CloseHandle(writeEvent);
-    return ok && written == payload.size();
+    reportSendError();
+    return false;
+}
+
+void IpcClient::reportSendError() {
+    // Coalesce failures so a disconnected slider cannot flood the GUI event queue.
+    if (m_sendErrorPending.exchange(true)) return;
+    QMetaObject::invokeMethod(this, [this]() {
+        m_sendErrorPending.store(false);
+        m_lastToast = QStringLiteral("Could not send the request to Celestia Core (disconnected, busy, or timed out). Please try again.");
+        emit toastReceived(QStringLiteral("error"), m_lastToast);
+    }, Qt::QueuedConnection);
 }
 
 void IpcClient::sendAppCommand(const QJsonObject &command) {
-    if (!sendJsonLine(QJsonDocument(command).toJson(QJsonDocument::Compact))) {
-        m_lastToast = QStringLiteral("Could not send the request to Celestia Core.");
-        emit toastReceived(QStringLiteral("error"), m_lastToast);
-    }
+    sendJsonLine(QJsonDocument(command).toJson(QJsonDocument::Compact));
 }
 
 void IpcClient::applySnapshot(const QVariantMap &s) {
@@ -381,6 +462,7 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     m_clockAutoPlaceSensitivityPx = widgetsCfg.value(QStringLiteral("clock_auto_place_sensitivity_px"), 24).toInt();
     m_pinnedTrayApps = widgetsCfg.value(QStringLiteral("pinned_tray_apps")).toStringList();
     m_lyricsConfig = widgetsCfg.value(QStringLiteral("lyrics")).toMap();
+    m_lyricsWhitelist = m_lyricsConfig.value(QStringLiteral("whitelist")).toStringList();
     m_widgetVisibility = widgetsCfg.value(QStringLiteral("visibility")).toMap();
     const QVariantList newBarLayout = widgetsCfg.value(QStringLiteral("bar_layout")).toList();
     if (!newBarLayout.isEmpty() && newBarLayout != m_barLayout) {
@@ -1108,6 +1190,20 @@ void IpcClient::addVisualizerWhitelist(const QString &app) {
 void IpcClient::removeVisualizerWhitelist(const QString &app) {
     QJsonObject obj;
     obj[QStringLiteral("type")] = QStringLiteral("remove_visualizer_whitelist");
+    obj[QStringLiteral("app")] = app;
+    sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+void IpcClient::addLyricsWhitelist(const QString &app) {
+    QJsonObject obj;
+    obj[QStringLiteral("type")] = QStringLiteral("add_lyrics_whitelist");
+    obj[QStringLiteral("app")] = app;
+    sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+void IpcClient::removeLyricsWhitelist(const QString &app) {
+    QJsonObject obj;
+    obj[QStringLiteral("type")] = QStringLiteral("remove_lyrics_whitelist");
     obj[QStringLiteral("app")] = app;
     sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
 }

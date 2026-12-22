@@ -9,8 +9,8 @@ use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use tracing::info;
-use windows::core::{w, Interface, GUID, PCWSTR};
+use tracing::{info, warn};
+use windows::core::{w, Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::Storage::FileSystem::SearchPathW;
@@ -22,11 +22,13 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
-    DoEnvironmentSubstW, FOLDERID_CommonPrograms, FOLDERID_CommonStartMenu, FOLDERID_Programs,
-    FOLDERID_StartMenu, IShellLinkW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
-    SHParseDisplayName, ShellExecuteExW, ShellLink, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
-    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    BHID_EnumItems, DoEnvironmentSubstW, FOLDERID_AppsFolder, FOLDERID_CommonPrograms,
+    FOLDERID_CommonStartMenu, FOLDERID_Programs, FOLDERID_StartMenu, IEnumShellItems, IShellItem,
+    IShellItem2, IShellLinkW, SHGetKnownFolderItem, SHGetKnownFolderPath,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW, ShellLink, KF_FLAG_DEFAULT,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -73,18 +75,31 @@ impl AppIndexer {
             );
             roots.extend(root);
         }
-        Self::from_roots(roots)
+        let packaged = packaged_apps().unwrap_or_else(|err| {
+            warn!("Cannot enumerate packaged launcher apps: {err:#}");
+            Vec::new()
+        });
+        Self::from_roots(roots, packaged)
     }
 
-    fn from_roots(roots: Vec<PathBuf>) -> Self {
+    fn from_roots(roots: Vec<PathBuf>, packaged: Vec<AppEntry>) -> Self {
         let mut shortcuts = Vec::new();
         let mut visited = HashSet::new();
         for root in roots {
             scan_dir(&root, &root, &mut visited, &mut shortcuts);
         }
+        let mut targets: HashSet<_> = shortcuts
+            .iter()
+            .map(|app| app.path.to_lowercase())
+            .collect();
+        shortcuts.extend(
+            packaged
+                .into_iter()
+                .filter(|app| targets.insert(app.path.to_lowercase())),
+        );
         shortcuts.sort_by_cached_key(|app| (app.name.to_lowercase(), app.path.clone()));
         info!(
-            "App Launcher indexed {} Start Menu shortcuts",
+            "App Launcher indexed {} Start Menu shortcuts and packaged apps",
             shortcuts.len()
         );
 
@@ -502,6 +517,67 @@ pub(crate) fn resolve_target_path(path: &str) -> String {
     path.to_string()
 }
 
+fn packaged_apps() -> Result<Vec<AppEntry>> {
+    unsafe {
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+        // Use the Shell's visible application inventory, not package directories or manifests.
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        let mut family_key = PROPERTYKEY::default();
+        let mut id_key = PROPERTYKEY::default();
+        PSGetPropertyKeyFromName(w!("System.AppUserModel.PackageFamilyName"), &mut family_key)?;
+        PSGetPropertyKeyFromName(w!("System.AppUserModel.ID"), &mut id_key)?;
+        let read_string = |value: windows::core::Result<PWSTR>| {
+            let value = value.ok()?;
+            if value.is_null() {
+                return None;
+            }
+            let result = value.to_string().ok();
+            CoTaskMemFree(Some(value.0.cast()));
+            result
+        };
+        let mut apps = Vec::new();
+        loop {
+            let mut next = [None];
+            items.Next(&mut next, None)?;
+            let Some(item) = next[0].take() else {
+                break;
+            };
+            let Ok(item) = item.cast::<IShellItem2>() else {
+                continue;
+            };
+            let Some(family) = read_string(item.GetString(&family_key)) else {
+                continue;
+            };
+            if let (Some(name), Some(id)) = (
+                read_string(item.GetDisplayName(SIGDN_NORMALDISPLAY)),
+                read_string(item.GetString(&id_key)),
+            ) {
+                apps.extend(packaged_app(&name, &id, &family));
+            }
+        }
+        Ok(apps)
+    }
+}
+
+fn packaged_app(name: &str, id: &str, family: &str) -> Option<AppEntry> {
+    let (package, app) = id.split_once('!')?;
+    if name.trim().is_empty()
+        || family.is_empty()
+        || !package.eq_ignore_ascii_case(family)
+        || app.is_empty()
+        || id.contains(['\\', '/', ':', '"', '\0', '\r', '\n'])
+    {
+        return None;
+    }
+    Some(AppEntry {
+        name: name.trim().into(),
+        path: format!(r"shell:AppsFolder\{id}"),
+        category: "Application".into(),
+        is_calc: false,
+        is_file: false,
+    })
+}
+
 fn scan_dir(root: &Path, dir: &Path, visited: &mut HashSet<String>, out: &mut Vec<AppEntry>) {
     if !visited.insert(dir.to_string_lossy().to_lowercase()) {
         return;
@@ -744,7 +820,7 @@ mod tests {
 
     #[test]
     fn invalid_and_calculator_targets_do_not_count() {
-        let mut index = AppIndexer::from_roots(vec![]);
+        let mut index = AppIndexer::from_roots(vec![], vec![]);
         for input in [" ", "a\0b", "\"missing", "\"\"", "\"app.exe\"oops"] {
             assert!(index.launch(input).is_err());
             assert!(index.launch_as_admin(input).is_err());
@@ -783,12 +859,10 @@ mod tests {
             fs::write(path, []).unwrap();
         }
         fs::write(nested.join("desktop.ini"), []).unwrap();
-        let mut index = AppIndexer::from_roots(vec![
-            user.join("Programs"),
-            user,
-            shared.join("Programs"),
-            shared,
-        ]);
+        let mut index = AppIndexer::from_roots(
+            vec![user.join("Programs"), user, shared.join("Programs"), shared],
+            vec![],
+        );
         fs::remove_dir_all(base).unwrap();
         let editor = paths[1].to_string_lossy().into_owned();
         index.launch_counts.insert(editor.clone(), 1);
@@ -810,8 +884,130 @@ mod tests {
     }
 
     #[test]
+    fn packaged_inventory_merges_by_identity_without_hiding_desktop_apps() {
+        let base =
+            std::env::temp_dir().join(format!("celestia-launcher-packaged-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let desktop = base.join("Microsoft Store.lnk");
+        fs::write(&desktop, []).unwrap();
+        let store = packaged_app(
+            "Microsoft Store",
+            "Microsoft.WindowsStore_8wekyb3d8bbwe!App",
+            "Microsoft.WindowsStore_8wekyb3d8bbwe",
+        )
+        .unwrap();
+        let mut duplicate = store.clone();
+        duplicate.path.make_ascii_uppercase();
+        let other = packaged_app(
+            "Microsoft Store",
+            "Vendor.Store_123!App",
+            "Vendor.Store_123",
+        )
+        .unwrap();
+        let calculator = packaged_app(
+            "Calculator",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe",
+        )
+        .unwrap();
+        let index = AppIndexer::from_roots(
+            vec![base.clone()],
+            vec![store.clone(), duplicate, other.clone(), calculator],
+        );
+        fs::remove_dir_all(base).unwrap();
+
+        let all = index.search("", 1);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].name, "Calculator");
+        let stores = index.search("Microsoft Store", 8);
+        assert_eq!(stores.len(), 3);
+        for path in [desktop.to_string_lossy().as_ref(), &store.path, &other.path] {
+            assert!(stores.iter().any(|app| app.path == path));
+        }
+        assert_eq!(index.search("calculator", 8).len(), 1);
+        assert!(!index.builtins.iter().any(|app| app.name == "Calculator"));
+        assert!(!store.is_calc && !store.is_file);
+        assert_eq!(
+            launch_target(&store.path).unwrap(),
+            (
+                r"shell:AppsFolder\Microsoft.WindowsStore_8wekyb3d8bbwe!App".into(),
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn packaged_inventory_requires_launch_identity_not_a_package_name_denylist() {
+        for (name, id, family) in [
+            ("", "Vendor_123!App", "Vendor_123"),
+            ("Framework", "", "Vendor.Framework_123"),
+            ("Resource package", "Vendor_123!", "Vendor_123"),
+            ("Desktop app", "Desktop.App", ""),
+            ("Helper", "Vendor_123!App", ""),
+            ("Stale registration", "Other_123!App", "Vendor_123"),
+            ("Malformed target", "Vendor_123!App\\helper", "Vendor_123"),
+            ("Malformed target", "Vendor_123!App\0", "Vendor_123"),
+        ] {
+            assert!(packaged_app(name, id, family).is_none(), "{name}");
+        }
+        // Visible system packages and packaged desktop apps are legitimate launch targets too.
+        for id in [
+            "Microsoft.WindowsStore_8wekyb3d8bbwe!App",
+            "MicrosoftWindows.Client.CBS_cw5n1h2txyewy!WindowsBackup",
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            "Vendor.Desktop_123!Main",
+            "Vendor.Desktop_123!Secondary",
+        ] {
+            let family = id.split_once('!').unwrap().0;
+            let app = packaged_app("Launchable app", id, family).unwrap();
+            assert_eq!(app.path, format!(r"shell:AppsFolder\{id}"));
+            assert_eq!(launch_target(&app.path).unwrap(), (app.path.clone(), None));
+        }
+    }
+
+    #[test]
+    #[ignore = "reads this user's registered AppsFolder inventory; never launches apps"]
+    fn packaged_inventory_read_only_smoke() {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let result = packaged_apps();
+        unsafe { CoUninitialize() };
+        let apps = result.unwrap();
+        assert!(
+            !apps.is_empty(),
+            "No registered packaged applications found"
+        );
+        let store = apps.iter().find(|app| {
+            app.path
+                .eq_ignore_ascii_case(r"shell:AppsFolder\Microsoft.WindowsStore_8wekyb3d8bbwe!App")
+        });
+        eprintln!(
+            "Read-only AppsFolder inventory: {} packaged apps; Microsoft Store present: {}",
+            apps.len(),
+            store.is_some()
+        );
+        for app in &apps {
+            assert_eq!(launch_target(&app.path).unwrap(), (app.path.clone(), None));
+        }
+        let index = AppIndexer::from_roots(vec![], apps.clone());
+        for app in apps {
+            assert!(index
+                .search("", 8)
+                .iter()
+                .any(|entry| entry.path == app.path));
+            assert!(index
+                .search(&app.name, usize::MAX)
+                .iter()
+                .any(|entry| entry.path == app.path));
+        }
+    }
+
+    #[test]
     fn fallback_commands_and_calculator_remain_searchable() {
-        let index = AppIndexer::from_roots(vec![]);
+        let index = AppIndexer::from_roots(vec![], vec![]);
         assert!(index.search("", 8).is_empty());
         assert_eq!(index.search("notepad", 8)[0].path, "notepad.exe");
         let result = index.search("= 2 + 3", 8);

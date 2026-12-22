@@ -50,7 +50,7 @@ use lyrics::LyricsManager;
 use media::MediaController;
 use notifications::WindowsNotificationManager;
 use perf_monitor::PerfMonitor;
-use running_apps::{activate_or_toggle_window, close_window, list_running_windows};
+use running_apps::{activate_or_toggle_window, close_window};
 use state::CoreState;
 use std::env;
 use std::ffi::OsStr;
@@ -106,6 +106,12 @@ fn acquire_single_instance() -> Result<SingleInstanceGuard> {
 #[no_mangle]
 pub extern "C" fn celestia_run_watchdog() -> i32 {
     watchdog_mode::run_watchdog_from_args();
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn celestia_run_keyhook() -> i32 {
+    hotkey::run_elevated_keyhook();
     0
 }
 
@@ -181,6 +187,7 @@ fn run_core_main() -> Result<()> {
     );
     let mut lyrics_mgr = LyricsManager::start(
         initial_cfg.widgets.lyrics.cache_enabled,
+        initial_cfg.widgets.lyrics.whitelist.clone(),
         initial_cfg.widgets.lyrics.language_mode.clone(),
         initial_cfg.widgets.lyrics.karaoke_offset_ms,
         initial_cfg.widgets.lyrics.karaoke_max_line_ms,
@@ -188,6 +195,11 @@ fn run_core_main() -> Result<()> {
     );
     let systray_mgr = SysTrayMonitor::start(async_dirty_tx.clone());
     running_apps::start_window_event_watcher();
+    let (window_scan_tx, window_scan_rx) =
+        running_apps::start_window_scan_worker(running_apps::list_running_windows)?;
+    let _ = window_scan_tx.try_send(());
+    let (disk_scan_tx, disk_scan_rx) = disks::start_disk_scan_worker(disks::list_disk_drives)?;
+    let _ = disk_scan_tx.try_send(());
     let notif_mgr = WindowsNotificationManager::start(async_dirty_tx.clone());
     let mut launchpad_mgr = LaunchpadManager::load_or_import_yasb();
     let mut wallpaper_mgr = WallpaperManager::new(&initial_cfg.wallpaper);
@@ -212,11 +224,9 @@ fn run_core_main() -> Result<()> {
         st.perf = perf_mon.latest();
         st.controls = controls.sample_state(false, &conn_mgr.latest());
         st.calendar_events = cal_store.list();
-        st.running_windows = list_running_windows();
         st.tray_apps = systray_mgr.list_icons(&st.config.widgets.pinned_tray_apps);
         st.weather = weather_mgr.latest();
         st.crypto = crypto_mgr.latest();
-        st.disks = disks::list_disk_drives();
         st.traffic = perf_mon.latest_traffic();
         let (n_allowed, n_items) = notif_mgr.snapshot();
         st.notifications_access_allowed = n_allowed;
@@ -348,6 +358,19 @@ fn run_core_main() -> Result<()> {
         let mut force_snapshot = false;
         let controls_visible = popout_open && popout_section == "controls";
 
+        while let Ok(windows) = window_scan_rx.try_recv() {
+            let mut st = state.lock().unwrap();
+            if st.running_windows != windows {
+                st.running_windows = windows;
+                dirty = true;
+            }
+        }
+
+        while let Ok(drives) = disk_scan_rx.try_recv() {
+            state.lock().unwrap().disks = drives;
+            dirty = true;
+        }
+
         while let Ok((query, items)) = launcher_results_rx.try_recv() {
             ipc.broadcast(&CoreToUi::LauncherResults { query, items });
         }
@@ -454,8 +477,16 @@ fn run_core_main() -> Result<()> {
                 trigger_palette_async(&mut wp_theme, &new_cfg.theme, true, &pal_tx);
             }
             audio_viz.update_whitelist(new_cfg.drawers.visualizer_whitelist.clone());
+            lyrics_mgr.update_settings(
+                new_cfg.widgets.lyrics.cache_enabled,
+                new_cfg.widgets.lyrics.whitelist.clone(),
+                new_cfg.widgets.lyrics.language_mode.clone(),
+                new_cfg.widgets.lyrics.karaoke_offset_ms,
+                new_cfg.widgets.lyrics.karaoke_max_line_ms,
+            );
             let mut st = state.lock().unwrap();
             st.update_config(new_cfg, warn_msg);
+            st.lyrics = lyrics_mgr.resolve(&st.media);
             st.watchdog_active = taskbar_guard.watchdog_running();
             st.taskbar_hidden = taskbar_guard.is_hidden();
             dirty = true;
@@ -592,6 +623,7 @@ fn run_core_main() -> Result<()> {
                 UiToCore::SetFrameStyle { style } => {
                     let norm = match style.as_str() {
                         "top_left" => "top_left",
+                        "bar_drawer_no_frame" => "bar_drawer_no_frame",
                         "left_only" => "left_only",
                         _ => "full",
                     };
@@ -919,7 +951,13 @@ fn run_core_main() -> Result<()> {
                     }
                 }
                 UiToCore::TestReminderSound => {
-                    let sound = state.lock().unwrap().config.presentation.reminder_sound.clone();
+                    let sound = state
+                        .lock()
+                        .unwrap()
+                        .config
+                        .presentation
+                        .reminder_sound
+                        .clone();
                     calendar_store::play_reminder_sound(&sound);
                 }
                 UiToCore::AddVisualizerWhitelist { app } => {
@@ -960,6 +998,59 @@ fn run_core_main() -> Result<()> {
                         st.config.clone()
                     };
                     let _ = cfg_to_save.save_atomic(&cfg_path);
+                    dirty = true;
+                }
+                UiToCore::AddLyricsWhitelist { app } => {
+                    let cleaned = app.trim().to_ascii_lowercase();
+                    if !cleaned.is_empty() {
+                        let cfg_to_save = {
+                            let mut st = state.lock().unwrap();
+                            if !st
+                                .config
+                                .widgets
+                                .lyrics
+                                .whitelist
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&cleaned))
+                            {
+                                st.config.widgets.lyrics.whitelist.push(cleaned);
+                            }
+                            st.config.clone()
+                        };
+                        lyrics_mgr.update_settings(
+                            cfg_to_save.widgets.lyrics.cache_enabled,
+                            cfg_to_save.widgets.lyrics.whitelist.clone(),
+                            cfg_to_save.widgets.lyrics.language_mode.clone(),
+                            cfg_to_save.widgets.lyrics.karaoke_offset_ms,
+                            cfg_to_save.widgets.lyrics.karaoke_max_line_ms,
+                        );
+                        let _ = cfg_to_save.save_atomic(&cfg_path);
+                        let media_now = { state.lock().unwrap().media.clone() };
+                        state.lock().unwrap().lyrics = lyrics_mgr.resolve(&media_now);
+                        dirty = true;
+                    }
+                }
+                UiToCore::RemoveLyricsWhitelist { app } => {
+                    let target = app.trim().to_ascii_lowercase();
+                    let cfg_to_save = {
+                        let mut st = state.lock().unwrap();
+                        st.config
+                            .widgets
+                            .lyrics
+                            .whitelist
+                            .retain(|x| !x.eq_ignore_ascii_case(&target));
+                        st.config.clone()
+                    };
+                    lyrics_mgr.update_settings(
+                        cfg_to_save.widgets.lyrics.cache_enabled,
+                        cfg_to_save.widgets.lyrics.whitelist.clone(),
+                        cfg_to_save.widgets.lyrics.language_mode.clone(),
+                        cfg_to_save.widgets.lyrics.karaoke_offset_ms,
+                        cfg_to_save.widgets.lyrics.karaoke_max_line_ms,
+                    );
+                    let _ = cfg_to_save.save_atomic(&cfg_path);
+                    let media_now = { state.lock().unwrap().media.clone() };
+                    state.lock().unwrap().lyrics = lyrics_mgr.resolve(&media_now);
                     dirty = true;
                 }
                 UiToCore::SetWidgetsEditMode { enabled } => {
@@ -1111,8 +1202,6 @@ fn run_core_main() -> Result<()> {
                 UiToCore::ActivateWindow { hwnd } => {
                     activate_or_toggle_window(hwnd);
                     running_apps::mark_windows_dirty();
-                    state.lock().unwrap().running_windows = list_running_windows();
-                    dirty = true;
                 }
                 UiToCore::CloseWindow { hwnd } => {
                     // Legacy clients only identify a window from the last published list.
@@ -1141,8 +1230,7 @@ fn run_core_main() -> Result<()> {
                 }
                 UiToCore::ActivateTrayApp { hwnd, pid: _ } => {
                     activate_or_toggle_window(hwnd);
-                    state.lock().unwrap().running_windows = list_running_windows();
-                    dirty = true;
+                    running_apps::mark_windows_dirty();
                 }
                 UiToCore::TrayIconAction { id, button } => {
                     systray_mgr.trigger_action(&id, &button);
@@ -1449,6 +1537,7 @@ fn run_core_main() -> Result<()> {
                     };
                     lyrics_mgr.update_settings(
                         lyrics.cache_enabled,
+                        lyrics.whitelist,
                         lyrics.language_mode,
                         lyrics.karaoke_offset_ms,
                         lyrics.karaoke_max_line_ms,
@@ -1794,8 +1883,7 @@ fn run_core_main() -> Result<()> {
                             crypto_mgr.request_chart(coin.id.clone(), cur_crypto.chart_days);
                         }
                     } else if popout_open && popout_section == "disk" {
-                        state.lock().unwrap().disks = disks::list_disk_drives();
-                        dirty = true;
+                        let _ = disk_scan_tx.try_send(());
                     } else if popout_open && popout_section == "traffic" {
                         state.lock().unwrap().traffic = perf_mon.sample_traffic();
                         dirty = true;
@@ -1819,8 +1907,16 @@ fn run_core_main() -> Result<()> {
                 UiToCore::ReloadConfig => {
                     if let Ok((new_cfg, warn_msg)) = ShellConfig::load_or_create(&cfg_path) {
                         trigger_palette_async(&mut wp_theme, &new_cfg.theme, true, &pal_tx);
+                        lyrics_mgr.update_settings(
+                            new_cfg.widgets.lyrics.cache_enabled,
+                            new_cfg.widgets.lyrics.whitelist.clone(),
+                            new_cfg.widgets.lyrics.language_mode.clone(),
+                            new_cfg.widgets.lyrics.karaoke_offset_ms,
+                            new_cfg.widgets.lyrics.karaoke_max_line_ms,
+                        );
                         let mut st = state.lock().unwrap();
                         st.update_config(new_cfg, warn_msg);
+                        st.lyrics = lyrics_mgr.resolve(&st.media);
                         st.push_notification(
                             "Config",
                             "Configuration Reloaded",
@@ -1955,7 +2051,11 @@ fn run_core_main() -> Result<()> {
             st.media.has_media && st.media.is_playing
         };
         let media_lyrics_interval_ms = if gaming_mode_active {
-            if media_active_now { 200 } else { 800 }
+            if media_active_now {
+                200
+            } else {
+                800
+            }
         } else if media_active_now {
             100
         } else {
@@ -2056,16 +2156,12 @@ fn run_core_main() -> Result<()> {
             last_window_tick = std::time::Instant::now();
             last_fallback_win_sync = std::time::Instant::now();
             let desktops = vd_ctrl.list_desktops();
-            let running_wins = list_running_windows();
+            let _ = window_scan_tx.try_send(());
             let tray_due = last_tray_sync.elapsed() >= Duration::from_secs(4);
             let mut st = state.lock().unwrap();
             let mut changed = false;
             if st.desktops != desktops {
                 st.desktops = desktops;
-                changed = true;
-            }
-            if st.running_windows != running_wins {
-                st.running_windows = running_wins;
                 changed = true;
             }
             if tray_due {
@@ -2186,7 +2282,7 @@ fn run_core_main() -> Result<()> {
             }
             widgets_mgr.poll_providers(&widgets_cfg);
             if widgets_cfg.visibility.show_disk {
-                state.lock().unwrap().disks = disks::list_disk_drives();
+                let _ = disk_scan_tx.try_send(());
             }
         }
 

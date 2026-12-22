@@ -169,7 +169,10 @@ Window {
         updateHoverAutoClose()
     }
 
-    onClosing: closeLauncher()
+    onClosing: event => {
+        event.accepted = false
+        closeLauncher()
+    }
 
     function closeLauncher() {
         if (open) {

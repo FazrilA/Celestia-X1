@@ -22,6 +22,9 @@ QtObject {
     readonly property var notificationRect: (topRightNotif && topRightNotif.visible && topRightNotif.visualWidth > 0)
         ? [{ x: topRightNotif.visualX, y: topRightNotif.visualY,
              width: topRightNotif.visualWidth, height: topRightNotif.visualHeight }] : []
+    readonly property var previewRect: taskbarPeek && taskbarPeek.visible
+        ? [{ x: taskbarPeek.visualX, y: taskbarPeek.visualY,
+             width: taskbarPeek.width, height: taskbarPeek.height }] : []
     // Monitor-local base rect of the active bar tooltip (used only for dodge calculations).
     readonly property var tooltipObstacle: {
         const t = leftBar ? leftBar.tooltipBaseRect : null
@@ -31,9 +34,9 @@ QtObject {
     }
 
     // Skip per-frame obstacle array churn during drawer animations unless a floating popup is visible.
-    readonly property var popupObstacles: (topRightNotif && topRightNotif.visible)
+    readonly property var popupObstacles: (topRightNotif && (topRightNotif.wantsVisible || topRightNotif.revealProgress > 0))
         || (rightOsd && rightOsd.visible) || (topLyrics && topLyrics.visible)
-        ? drawerRects(false) : []
+        ? drawerRects(false).concat(previewRect) : []
 
     function drawerRects(target) {
         let out = []
@@ -60,6 +63,9 @@ QtObject {
         drawerWidth: topDrawer.visible ? topDrawer.visualWidth : 0
         drawerHeight: topDrawer.visible ? topDrawer.visualHeight : 0
         drawerCornerRadius: topDrawer.expanded ? 22 : 8
+        drawerHandleVisible: topDrawer.hoverAllowed
+        drawerHandleInset: topDrawer.edgeInset
+        drawerHandleCovered: topDrawer.surfaceOpen
         launcherWidth: bottomLauncher.visible ? bottomLauncher.visualWidth : 0
         launcherHeight: bottomLauncher.visible ? bottomLauncher.visualHeight : 0
         launcherCornerRadius: 22
@@ -232,7 +238,7 @@ QtObject {
         surfaceRadii: screenFrame.notificationRadii
         targetScreen: root.primaryScreen
         avoidRects: root.popupObstacles
-        targetRects: root.drawerRects(true).concat(root.tooltipObstacle)
+        targetRects: root.drawerRects(true).concat(root.tooltipObstacle).concat(root.previewRect)
     }
 
     property var shortcutWatcher: Connections {
@@ -307,7 +313,7 @@ QtObject {
     // Top-Left Synced Lyrics Pill right beside X1 (auto-dodges rightward when a top-left drawer opens!)
     property var topLyrics: TopLyricsWindow {
         targetScreen: root.primaryScreen
-        avoidRects: root.popupObstacles
+        avoidRects: root.popupObstacles.concat(root.notificationRect)
         dashboardCenterX: topDrawer.drawerEdge === "top" || topDrawer.drawerEdge === "bottom"
                           ? topDrawer.shaderCenter : (topDrawer.targetScreen ? topDrawer.targetScreen.width * 0.5 : Screen.width * 0.5)
         dashboardCenterY: topDrawer.drawerEdge === "left" || topDrawer.drawerEdge === "right"

@@ -28,6 +28,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let is_ui = args.iter().any(|a| a == "--ui");
     let is_watchdog = args.iter().any(|a| a == "--watchdog");
+    let is_keyhook = args.iter().any(|a| a == "--keyhook");
 
     let Some(exe_dir) = env::current_exe()
         .ok()
@@ -66,6 +67,8 @@ fn main() {
     let dll_w = to_wide(dll_path.as_os_str());
     let sym: &[u8] = if is_watchdog {
         b"celestia_run_watchdog\0"
+    } else if is_keyhook {
+        b"celestia_run_keyhook\0"
     } else {
         b"celestia_run_core\0"
     };

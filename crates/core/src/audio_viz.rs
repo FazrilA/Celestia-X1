@@ -204,6 +204,19 @@ fn matches_whitelist_entry(entry: &str, exe_lower: &str, pid: u32) -> bool {
     exe_lower.contains(clean) || clean.contains(exe_lower)
 }
 
+#[cfg(test)]
+mod whitelist_tests {
+    use super::matches_whitelist_entry;
+
+    #[test]
+    fn matches_process_name_or_pid_scoped_name() {
+        assert!(matches_whitelist_entry("spotify", "spotify", 12));
+        assert!(matches_whitelist_entry("spotify.exe", "spotify", 12));
+        assert!(matches_whitelist_entry("spotify:12", "spotify", 12));
+        assert!(!matches_whitelist_entry("spotify:13", "spotify", 12));
+    }
+}
+
 // =============================================================================
 // Minimal COM Completion Handler for Win11 Process Loopback (`ActivateAudioInterfaceAsync`)
 // =============================================================================

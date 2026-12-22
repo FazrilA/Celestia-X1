@@ -12,8 +12,8 @@ Window {
     required property var targetScreen
     property bool expanded: false
     readonly property bool surfaceOpen: expanded
-                                        || visualWidth > collapsedWidth + 0.5
-                                        || visualHeight > collapsedHeight + 0.5
+                                        || visualWidth !== collapsedWidth
+                                        || visualHeight !== collapsedHeight
     property int currentTab: 0
     property bool homeDetailsExpanded: false
     property bool showAudioAppsPicker: false
@@ -26,12 +26,15 @@ Window {
         if ((req === "top" || req === "bottom" || req === "left" || req === "right") && req !== barEdge) {
             return req
         }
-        return (barEdge === "top") ? "bottom" : "top"
+        if (barEdge === "left") return "right"
+        if (barEdge === "right") return "left"
+        if (barEdge === "top") return "bottom"
+        return "top"
     }
     readonly property bool isSideDrawer: drawerEdge === "left" || drawerEdge === "right"
     readonly property bool isBarOnly: (Core.frameStyle || "full") === "left_only"
     readonly property bool hasDrawerFrameEdge: {
-        if (!Core.borderEnabled || isBarOnly) return false
+        if (!Core.borderEnabled || isBarOnly || (Core.frameStyle || "full") === "bar_drawer_no_frame") return false
         if ((Core.frameStyle || "full") === "full") return true
         const opp = (barEdge === "left" && drawerEdge === "right")
                     || (barEdge === "right" && drawerEdge === "left")
@@ -62,13 +65,13 @@ Window {
         if (currentTab === 1) return 396
         if (currentTab === 2) return 268
         const baseMediaH = 148 + mediaCardHeight
-        const wlExtra = homeDetailsExpanded ? (showAudioAppsPicker ? 190 : 78) : 0
+        const wlExtra = homeDetailsExpanded ? (showAudioAppsPicker ? 190 : 78) + 96 : 0
         return baseMediaH + wlExtra
     }
-    readonly property int topOffset: drawerEdge === "top" ? edgeInset : 0
     readonly property string screenName: targetScreen ? targetScreen.name : ""
     property real shaderCenter: isSideDrawer ? ((targetScreen ? targetScreen.height : Screen.height) * 0.5)
                                              : ((targetScreen ? targetScreen.width : Screen.width) * 0.5)
+    property real surfaceCenter: 48
 
     function formatMediaTime(ms) {
         const totalSec = Math.max(0, Math.floor((ms || 0) / 1000))
@@ -203,6 +206,14 @@ Window {
         }
     }
 
+    function submitLyricsWhitelistApp() {
+        const val = lyricWlInput.text.trim()
+        if (val.length > 0) {
+            Core.addLyricsWhitelist(val)
+            lyricWlInput.text = ""
+        }
+    }
+
     function formatSpeed(kbps) {
         if (kbps >= 1024) return (kbps / 1024.0).toFixed(1) + " MB/s"
         return kbps.toFixed(0) + " KB/s"
@@ -245,6 +256,7 @@ Window {
             shaderCenter = m.height * 0.5
         }
 
+        surfaceCenter = shaderCenter - (isSideDrawer ? localY : localX)
         drawerWin.x = m.x + localX
         drawerWin.y = m.y + localY
         drawerWin.width = targetW
@@ -259,7 +271,10 @@ Window {
         if (expanded) WinSurface.enforceZOrder()
     }
 
-    onClosing: expanded = false
+    onClosing: event => {
+        event.accepted = false
+        expanded = false
+    }
 
     onSurfaceOpenChanged: syncPosition()
     onVisualHeightChanged: if (expanded && visualHeight === expandedHeight) syncPosition()
@@ -293,7 +308,7 @@ Window {
         id: collapseTimer
         interval: 380
         onTriggered: {
-            if (!drawerHover.hovered && !wlInput.activeFocus && !styleSwitchGuard.running) {
+            if (!drawerHover.hovered && !wlInput.activeFocus && !lyricWlInput.activeFocus && !styleSwitchGuard.running) {
                 drawerWin.expanded = false
             }
         }
@@ -338,39 +353,19 @@ Window {
         }
     }
 
-    // Subtle slim edge pill handle when collapsed (adapts orientation to Top/Bottom/Left/Right!)
-    Rectangle {
-        x: drawerWin.drawerEdge === "left"
-           ? (drawerWin.edgeInset + 1)
-           : (drawerWin.drawerEdge === "right"
-              ? (drawerWin.width - drawerWin.edgeInset - 4)
-              : Math.round((drawerWin.width - 40) * 0.5))
-        y: drawerWin.drawerEdge === "top"
-           ? (drawerWin.edgeInset + 1)
-           : (drawerWin.drawerEdge === "bottom"
-              ? (drawerWin.height - drawerWin.edgeInset - 4)
-              : Math.round((drawerWin.height - 40) * 0.5))
-        width: drawerWin.isSideDrawer ? 3 : 40
-        height: drawerWin.isSideDrawer ? 40 : 3
-        radius: 1.5
-        color: Theme.accent
-        opacity: (!drawerWin.expanded && drawerWin.hoverAllowed) ? 0.9 : 0.0
-        Behavior on opacity { Anim { duration: 120 } }
-    }
-
     // Main Dashboard Hub Container (anchors flush to whichever edge drawerEdge is!)
-        Item {
-            id: contentClip
-            x: drawerWin.drawerEdge === "left"
+    Item {
+        id: contentClip
+        x: drawerWin.drawerEdge === "left"
            ? drawerWin.edgeInset
            : (drawerWin.drawerEdge === "right"
               ? Math.max(0, drawerWin.width - drawerWin.edgeInset - drawerWin.visualWidth)
-              : Math.round((drawerWin.width - drawerWin.visualWidth) * 0.5))
+               : drawerWin.surfaceCenter - drawerWin.visualWidth * 0.5)
         y: drawerWin.drawerEdge === "top"
            ? drawerWin.edgeInset
            : (drawerWin.drawerEdge === "bottom"
               ? Math.max(0, drawerWin.height - drawerWin.edgeInset - drawerWin.visualHeight)
-              : Math.round((drawerWin.height - drawerWin.visualHeight) * 0.5))
+               : drawerWin.surfaceCenter - drawerWin.visualHeight * 0.5)
         width: Math.max(0, drawerWin.visualWidth)
         height: Math.max(0, drawerWin.visualHeight)
         clip: true
@@ -1535,6 +1530,129 @@ Window {
                                                 Text { anchors.centerIn: parent; text: "+ PID"; font.pixelSize: 9; font.bold: true; color: Theme.textPrimary }
                                                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Core.addVisualizerWhitelist(modelData.exe_name + ":" + modelData.pid) }
                                             }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Lyrics App Whitelist Editor (only matching apps fetch lyrics)
+                        StyledRect {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 88
+                            radius: Theme.radiusSmall
+                            color: Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.80)
+                            border.width: 1
+                            border.color: Qt.rgba(Theme.outline.r, Theme.outline.g, Theme.outline.b, 0.35)
+
+                            ColumnLayout {
+                                anchors.fill: parent
+                                anchors.margins: 8
+                                spacing: 5
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+                                    FluentIcon { Layout.alignment: Qt.AlignVCenter; glyph: "\uE8D6"; size: 12; color: Theme.accent }
+                                    Text {
+                                        Layout.alignment: Qt.AlignVCenter
+                                        text: "LYRICS WHITELIST"
+                                        font.pixelSize: 10
+                                        font.bold: true
+                                        color: Theme.textSecondary
+                                        Layout.fillWidth: true
+                                    }
+
+                                    StyledRect {
+                                        Layout.preferredWidth: 126
+                                        Layout.preferredHeight: 22
+                                        radius: 6
+                                        color: Theme.surfaceContainerHigh
+                                        border.width: lyricWlInput.activeFocus ? 1 : 0
+                                        border.color: Theme.accent
+
+                                        TextInput {
+                                            id: lyricWlInput
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 6
+                                            anchors.rightMargin: 6
+                                            verticalAlignment: TextInput.AlignVCenter
+                                            color: Theme.textPrimary
+                                            selectionColor: Theme.accent
+                                            selectedTextColor: Theme.textOnAccent
+                                            font.pixelSize: 10
+                                            clip: true
+                                            onActiveFocusChanged: {
+                                                if (activeFocus) {
+                                                    collapseTimer.stop()
+                                                    WinSurface.focusShellWindow(drawerWin)
+                                                }
+                                            }
+                                            Keys.onReturnPressed: drawerWin.submitLyricsWhitelistApp()
+                                            Keys.onEnterPressed: drawerWin.submitLyricsWhitelistApp()
+
+                                            Text {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: "app or app id"
+                                                font.pixelSize: 10
+                                                color: Theme.textSecondary
+                                                opacity: 0.65
+                                                visible: lyricWlInput.text.length === 0
+                                            }
+                                        }
+                                    }
+
+                                    StyledRect {
+                                        Layout.preferredWidth: 22
+                                        Layout.preferredHeight: 22
+                                        radius: 6
+                                        color: Theme.accent
+                                        FluentIcon { anchors.centerIn: parent; glyph: "\uE710"; size: 10; color: Theme.textOnAccent }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: drawerWin.submitLyricsWhitelistApp() }
+                                    }
+                                }
+
+                                ListView {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 40
+                                    orientation: ListView.Horizontal
+                                    clip: true
+                                    spacing: 5
+                                    model: Core.lyricsWhitelist
+
+                                    Text {
+                                        y: 4
+                                        text: "Empty list disables lyrics"
+                                        font.pixelSize: 10
+                                        color: Theme.textSecondary
+                                        visible: Core.lyricsWhitelist.length === 0
+                                    }
+
+                                    delegate: StyledRect {
+                                        required property string modelData
+                                        height: 22
+                                        width: lyricChipRow.implicitWidth + 14
+                                        radius: 7
+                                        color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22)
+                                        border.width: 1
+                                        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+
+                                        Row {
+                                            id: lyricChipRow
+                                            anchors.centerIn: parent
+                                            spacing: 5
+                                            Text { text: modelData; font.pixelSize: 10; font.bold: true; color: Theme.textPrimary }
+                                            FluentIcon {
+                                                glyph: "\uE711"
+                                                size: 8
+                                                color: Theme.textSecondary
+                                                anchors.verticalCenter: parent.verticalCenter
+                                            }
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: Core.removeLyricsWhitelist(modelData)
                                         }
                                     }
                                 }

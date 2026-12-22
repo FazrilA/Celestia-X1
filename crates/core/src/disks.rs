@@ -1,9 +1,9 @@
 //! Native Windows Logical Disk & Volume Space Provider (`GetLogicalDrives`, `GetDiskFreeSpaceExW`, `GetVolumeInformationW`).
-//! Zero subprocesses, < 0.5ms per scan.
 
 use celestia_protocol::ipc::DiskDriveItem;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
@@ -11,6 +11,25 @@ use windows::Win32::Storage::FileSystem::{
 
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
+
+pub fn start_disk_scan_worker(
+    scan: impl Fn() -> Vec<DiskDriveItem> + Send + 'static,
+) -> std::io::Result<(SyncSender<()>, Receiver<Vec<DiskDriveItem>>)> {
+    let (request_tx, request_rx) = mpsc::sync_channel(1);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("celestia-disk-scan".into())
+        .spawn(move || {
+            // Storage drivers can stall; keep disk I/O off the core loop and outside CoreState.
+            while request_rx.recv().is_ok() {
+                while request_rx.try_recv().is_ok() {}
+                if result_tx.send(scan()).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok((request_tx, result_rx))
+}
 
 pub fn list_disk_drives() -> Vec<DiskDriveItem> {
     let mask = unsafe { GetLogicalDrives() };
@@ -102,4 +121,98 @@ pub fn open_drive_in_explorer(letter: &str) {
         .unwrap_or('C');
     let path = format!("{ch}:\\");
     let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stalled_disk_scan_keeps_requests_nonblocking_and_coalesces_refreshes() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (requests, results) = start_disk_scan_worker(move || {
+            entered_tx.send(std::thread::current().id()).unwrap();
+            release_rx.recv().unwrap()
+        })
+        .unwrap();
+        requests.try_send(()).unwrap();
+        let worker = entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(worker, std::thread::current().id());
+        requests.try_send(()).unwrap();
+        for _ in 0..100 {
+            assert!(matches!(
+                requests.try_send(()),
+                Err(mpsc::TrySendError::Full(()))
+            ));
+        }
+        assert!(results.try_recv().is_err());
+        release_tx
+            .send(vec![DiskDriveItem {
+                letter: "X".into(),
+                label: "Fake snapshot".into(),
+                total_gb: 100.0,
+                used_gb: 25.0,
+                free_gb: 75.0,
+                used_percent: 25,
+                removable: false,
+            }])
+            .unwrap();
+        let snapshot = results.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].label, "Fake snapshot");
+        assert_eq!(snapshot[0].used_percent, 25);
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            worker
+        );
+        drop(requests);
+        release_tx.send(Vec::new()).unwrap();
+        assert!(results
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            results.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn unread_disk_snapshots_apply_backpressure_only_to_the_worker() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (requests, results) = start_disk_scan_worker(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Vec::new()
+        })
+        .unwrap();
+        for _ in 0..2 {
+            requests.try_send(()).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            release_tx.send(()).unwrap();
+        }
+        requests.try_send(()).unwrap();
+        assert!(matches!(
+            requests.try_send(()),
+            Err(mpsc::TrySendError::Full(()))
+        ));
+        assert!(matches!(
+            entered_rx.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        results.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(requests);
+        release_tx.send(()).unwrap();
+        for _ in 0..2 {
+            results.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        assert!(matches!(
+            results.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
 }

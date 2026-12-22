@@ -9,6 +9,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
+#include <QRegion>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QtTest>
@@ -121,6 +122,20 @@ public:
         for (auto it = patch.cbegin(); it != patch.cend(); ++it) config.insert(it.key(), it.value());
         emit presentationConfigChanged();
     }
+};
+
+class LyricsCore : public ControlsCore {
+    Q_OBJECT
+    Q_PROPERTY(bool lyricsHasLyrics READ supported CONSTANT)
+    Q_PROPERTY(bool mediaPlaying MEMBER playing NOTIFY mediaChanged)
+    Q_PROPERTY(QString lyricsCurrentLine MEMBER line NOTIFY lyricsContentChanged)
+    Q_PROPERTY(QVariantList lyricsLines MEMBER lines NOTIFY lyricsContentChanged)
+    Q_PROPERTY(int lyricsActiveIndex MEMBER activeIndex NOTIFY lyricsProgressChanged)
+public:
+    bool playing = true;
+    QString line = QStringLiteral("A long lyric line that fills the compact pill before it shrinks");
+    QVariantList lines;
+    int activeIndex = -1;
 };
 
 class SurfaceTest : public QObject {
@@ -663,6 +678,40 @@ private slots:
         QCOMPARE(mode.toString(), "za");
     }
 
+    void drawersReopenAfterNativeCloseWithoutStartingShell() {
+        IpcClient core;
+        WinSurfaceHelper surface;
+        QQmlEngine engine;
+        engine.addImportPath(QStringLiteral("qrc:/qt/qml"));
+        engine.rootContext()->setContextProperty(QStringLiteral("Core"), &core);
+        engine.rootContext()->setContextProperty(QStringLiteral("WinSurface"), &surface);
+        engine.addImageProvider(QStringLiteral("appicon"), new AppIconProvider);
+        const QVariantMap screen = {{"name", ""}, {"width", 1920}, {"height", 1080},
+            {"virtualX", 0}, {"virtualY", 0}};
+        for (const auto &file : {"TopDrawerWindow", "LeftPopoutWindow", "BottomLauncherWindow", "LaunchpadWindow"}) {
+            QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/qt/qml/CelestiaUI/qml/modules/%1.qml").arg(file)));
+            QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+            std::unique_ptr<QObject> object(component.createWithInitialProperties({{"targetScreen", screen}}));
+            QVERIFY2(object, qPrintable(component.errorString()));
+            auto *window = qobject_cast<QWindow *>(object.get());
+            QVERIFY(window);
+            // Keep all native surfaces offscreen; no shell, pipe client, focus or appbar is started.
+            window->setProperty("componentReady", false);
+            const bool dashboard = QByteArray(file) == "TopDrawerWindow";
+            const bool popout = QByteArray(file) == "LeftPopoutWindow";
+            if (popout) QVERIFY(window->setProperty("section", "controls"));
+            const char *state = dashboard || popout ? "expanded" : "open";
+            for (int cycle = 0; cycle < 3; ++cycle) {
+                QVERIFY2(window->setProperty(state, true), file);
+                QTRY_VERIFY(window->isVisible());
+                QTest::qWait(350);
+                QVERIFY(!window->close());
+                QVERIFY2(!window->property(state).toBool(), file);
+                QTest::qWait(350);
+            }
+        }
+    }
+
     void settingsTabsLoadOnVisitAndRetainDraftPages() {
         ControlsCore core;
         WinSurfaceHelper surface;
@@ -950,6 +999,314 @@ private slots:
         QTRY_COMPARE(GetWindowLongPtrW(hwnd(frame), GWL_EXSTYLE) & expected, expected);
     }
 
+    void previewDodgesNotificationAndDrawerStillOpens() {
+        DrawerCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.addImageProvider("appicon", new AppIconProvider());
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.loadFromModule("CelestiaUI", "Main");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto *root = engine.rootObjects().first();
+        engine.globalObject().setProperty("r", engine.newQObject(root));
+        QVERIFY(!engine.evaluate("r.topRightNotif.enqueueTestNotification()").isError());
+        auto *notif = qobject_cast<QQuickWindow *>(root->property("topRightNotif").value<QObject *>());
+        QVERIFY(notif);
+        QTRY_VERIFY(notif->isVisible() && notif->property("revealProgress").toReal() == 1);
+        // No foreign HWND: the preview obstacle alone exercises the real Main bindings.
+        QVERIFY(!engine.evaluate(R"(
+            r.taskbarPeek.x = r.topRightNotif.x;
+            r.taskbarPeek.y = r.topRightNotif.y;
+            r.taskbarPeek.shown = true;
+        )").isError());
+        QTRY_VERIFY(engine.evaluate(R"((function() {
+            const a = r.previewRect[0], n = r.notificationRect[0];
+            return a && n && (a.x + a.width <= n.x || n.x + n.width <= a.x ||
+                a.y + a.height <= n.y || n.y + n.height <= a.y);
+        })())").toBool());
+        QVERIFY(!engine.evaluate("r.topDrawer.openOrToggleTab(1)").isError());
+        QTRY_VERIFY(engine.evaluate("r.topDrawer.expanded && r.topDrawer.visible && r.topDrawer.visualHeight > r.topDrawer.collapsedHeight").toBool());
+        QTest::qWait(250);
+        QVERIFY(engine.evaluate("r.topDrawer.visible && r.topRightNotif.wantsVisible").toBool());
+        QVERIFY(!engine.evaluate("r.topDrawer.expanded = false; r.taskbarPeek.hideNow(); r.topRightNotif.closeCurrentPopup()").isError());
+    }
+
+    void drawerHandleStaysFixedBehindTheExpandingFrame() {
+        DrawerCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.setInitialProperties({{"targetScreen", engine.evaluate("Qt.application.screens[0]").toVariant()},
+            {"drawerHandleVisible", true}, {"drawerHandleInset", 8}, {"drawerCenter", 200}});
+        engine.loadFromModule("CelestiaUI", "ScreenFrameWindow");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto *frame = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(frame);
+        auto *handle = frame->findChild<QQuickItem *>(QStringLiteral("drawerHandle"));
+        QVERIFY(handle);
+        for (const auto &edge : {"left", "right", "top", "bottom"}) {
+            core.edge = edge;
+            emit core.layoutConfigChanged();
+            frame->setProperty("drawerHandleCovered", false);
+            const auto position = handle->position();
+            QVERIFY(handle->isVisible());
+            QCOMPARE(handle->z(), 1);
+            for (int depth : {6, 20, 120, 400, 120, 20, 6}) {
+                frame->setProperty("drawerWidth", depth);
+                frame->setProperty("drawerHeight", depth);
+                frame->setProperty("drawerHandleCovered", true);
+                QCOMPARE(handle->position(), position);
+                QVERIFY(handle->isVisible());
+                QCOMPARE(handle->z(), -1);
+            }
+            frame->setProperty("drawerHandleCovered", false);
+            QCOMPARE(handle->position(), position);
+            QCOMPARE(handle->z(), 1);
+        }
+    }
+
+    void lyricsMaskWaitsForPresentationBeforeTightening() {
+        WinSurfaceHelper surface;
+        QQuickWindow window;
+        const QRectF large(0, 0, 542, 480), small(180, 420, 138, 32);
+        surface.setLyricsMask(&window, large, {});
+        const auto covering = window.mask();
+        surface.setLyricsMask(&window, small, {});
+        QCOMPARE(window.mask(), covering);
+        window.frameSwapped();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        QCOMPARE(window.mask(), covering); // The first swap could have already been in flight.
+        window.frameSwapped();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        QCOMPARE(window.mask(), QRegion(small.adjusted(-1, -1, 1, 1).toAlignedRect()));
+        surface.setLyricsMask(&window, large, {});
+        surface.setLyricsMask(&window, small, {});
+        window.frameSwapped();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        surface.setLyricsMask(&window, large, {}); // A stale collapse must not clip a reversal.
+        window.frameSwapped();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        QCOMPARE(window.mask(), covering);
+        surface.setLyricsMask(&window, small, {});
+        window.frameSwapped();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        surface.setLyricsMask(&window, large, {});
+        surface.setLyricsMask(&window, small, {}); // An equal target is still a different presentation request.
+        window.frameSwapped();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        QCOMPARE(window.mask(), covering);
+        window.frameSwapped();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        QCOMPARE(window.mask(), QRegion(small.adjusted(-1, -1, 1, 1).toAlignedRect()));
+    }
+
+    void lyricsKeepsBackingSurfaceDuringShrinkAndTabClose() {
+        LyricsCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.setInitialProperties({{"targetScreen", engine.evaluate("Qt.application.screens[0]").toVariant()}});
+        engine.loadFromModule("CelestiaUI", "TopLyricsWindow");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QTRY_VERIFY(window->isVisible());
+        engine.globalObject().setProperty("lyrics", engine.newQObject(window));
+        QTest::qWait(350);
+        const auto initialSize = window->size();
+        const auto initialVisualWidth = window->property("winW").toInt();
+        const auto handle = window->winId();
+        QSignalSpy visibility(window, &QWindow::visibleChanged);
+        core.line = QStringLiteral("Short");
+        emit core.lyricsContentChanged();
+        QTRY_VERIFY(window->property("winW").toInt() < initialVisualWidth);
+        QCOMPARE(window->size(), initialSize);
+        QCOMPARE(window->winId(), handle);
+        QVERIFY(window->setProperty("expanded", true));
+        QTRY_COMPARE(window->property("panelReveal").toReal(), 1.0);
+        const auto expandedSize = window->size();
+        const auto expandedVisualHeight = window->property("winH").toInt();
+        QVERIFY(window->setProperty("expanded", false));
+        QTRY_VERIFY(!window->property("geometryExpanded").toBool());
+        QTest::qWait(350); // Include the old delayed HWND shrink, not just the panel fade.
+        QVERIFY(window->property("winH").toInt() < expandedVisualHeight);
+        QCOMPARE(window->size(), expandedSize);
+        QCOMPARE(window->winId(), handle);
+        QVERIFY(window->isVisible());
+        QCOMPARE(visibility.count(), 0);
+        for (const auto &position : {"top_left", "top_center", "top_right", "center_left",
+                                     "center_right", "bottom_left", "bottom_center", "bottom_right"}) {
+            core.config = {{"lyrics_position", position}};
+            emit core.presentationConfigChanged();
+            QTest::qWait(280);
+            const auto contained = engine.evaluate(R"((function() {
+                const b = lyrics.layoutBounds;
+                return lyrics.surfaceX >= b.x && lyrics.surfaceY >= b.y &&
+                    lyrics.surfaceX + lyrics.width <= b.x + b.width + 0.01 &&
+                    lyrics.surfaceY + lyrics.height <= b.y + b.height + 0.01;
+            })())");
+            QVERIFY2(!contained.isError() && contained.toBool(), position);
+            QTRY_VERIFY2(window->mask().boundingRect().width() < window->width(), position);
+            QVERIFY(window->setProperty("expanded", true));
+            QTest::qWait(70);
+            QVERIFY(window->setProperty("expanded", false));
+            QTest::qWait(40);
+            QVERIFY(window->setProperty("expanded", true));
+            QTRY_COMPARE(window->property("panelReveal").toReal(), 1.0);
+            QCOMPARE(window->size(), expandedSize);
+            QVERIFY(window->setProperty("expanded", false));
+            QTRY_VERIFY(!window->property("geometryExpanded").toBool());
+            QCOMPARE(window->size(), expandedSize);
+        }
+        core.playing = false;
+        emit core.mediaChanged();
+        QTRY_VERIFY(!window->isVisible());
+        QCOMPARE(window->width(), window->property("winW").toInt());
+        QCOMPARE(window->height(), window->property("winH").toInt());
+    }
+
+    void lyricsOpeningDoesNotResizeOrRemaskEveryAnimationFrame() {
+        LyricsCore core;
+        core.line = QStringLiteral("Short");
+        for (int i = 0; i < 200; ++i)
+            core.lines.append(QVariantMap{{"text", QStringLiteral("A complete lyric line %1").arg(i)},
+                                         {"time_ms", i * 2000}, {"end_ms", (i + 1) * 2000}});
+        core.activeIndex = 100;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.setInitialProperties({{"targetScreen", engine.evaluate("Qt.application.screens[0]").toVariant()}});
+        engine.loadFromModule("CelestiaUI", "TopLyricsWindow");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window && QTest::qWaitForWindowExposed(window));
+        QTest::qWait(350);
+        QSignalSpy widths(window, &QWindow::widthChanged), heights(window, &QWindow::heightChanged);
+        QSignalSpy reveal(window, SIGNAL(panelRevealChanged()));
+        const auto size = window->size();
+        auto generation = window->property("_celestiaLyricsMaskGeneration").toULongLong();
+        QVERIFY(window->setProperty("expanded", true));
+        QTRY_COMPARE(window->property("panelReveal").toReal(), 1.0);
+        QVERIFY(reveal.count() > 2);
+        QCOMPARE(window->size(), size);
+        QCOMPARE(widths.count(), 0);
+        QCOMPARE(heights.count(), 0);
+        QVERIFY(window->property("_celestiaLyricsMaskGeneration").toULongLong() > generation);
+        QVERIFY(window->property("_celestiaLyricsMaskGeneration").toULongLong() - generation <= 3);
+        const QPoint panelPoint(qRound(window->property("visualX").toReal() - window->property("surfaceX").toReal()
+                                       + window->property("panelWidth").toInt() / 2.0),
+            qRound(window->property("visualY").toReal() - window->property("surfaceY").toReal()
+                   + window->property("pillHeight").toInt() + window->property("panelGap").toInt()
+                   + window->property("panelHeight").toInt() / 2.0));
+        QVERIFY(window->mask().contains(panelPoint));
+        // A stationary panel needs one envelope, not a SetWindowRgn for each scale frame.
+        generation = window->property("_celestiaLyricsMaskGeneration").toULongLong();
+        reveal.clear();
+        QVERIFY(window->setProperty("expanded", false));
+        QTRY_VERIFY(!window->property("geometryExpanded").toBool());
+        QTest::qWait(350);
+        QVERIFY(reveal.count() > 2);
+        QVERIFY(window->property("_celestiaLyricsMaskGeneration").toULongLong() > generation);
+        QVERIFY(window->property("_celestiaLyricsMaskGeneration").toULongLong() - generation <= 3);
+        const QPoint pillPoint(qRound(window->property("visualX").toReal() - window->property("surfaceX").toReal()
+                                      + window->property("winW").toInt() / 2.0),
+            qRound(window->property("visualY").toReal() - window->property("surfaceY").toReal()
+                   + window->property("pillHeight").toInt() / 2.0));
+        QVERIFY(window->mask().contains(pillPoint));
+        QTRY_VERIFY(!window->mask().contains(panelPoint));
+        generation = window->property("_celestiaLyricsMaskGeneration").toULongLong();
+        QVERIFY(window->setProperty("expanded", true));
+        QTRY_COMPARE(window->property("panelReveal").toReal(), 1.0);
+        QTest::qWait(100);
+        QVERIFY(window->property("_celestiaLyricsMaskGeneration").toULongLong() - generation <= 3);
+        QCOMPARE(widths.count(), 0);
+        QCOMPARE(heights.count(), 0);
+    }
+
+    void unicodeKaraokeShapesWholePlainLines() {
+        IpcClient core;
+        WinSurfaceHelper surface;
+        QQmlEngine engine;
+        engine.addImportPath(QStringLiteral("qrc:/qt/qml"));
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            import CelestiaUI
+            TopLyricsWindow.KaraokeText {
+                width: 120
+                font.pixelSize: 18
+                karaoke: true
+            }
+        )", QUrl());
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        const auto first = QString::fromUtf8("e\xcc\x81 <b> A & B");
+        const auto word = QString::fromUtf8("\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x9a\x80 \xe3\x81\x8b\xe3\x82\x99 \xe2\x99\xaa");
+        const auto text = first + QStringLiteral("  ") + word;
+        const QVariantMap timing = {{"completed", first.size()}, {"leadStart", first.size() + 2},
+            {"leadEnd", text.size()}, {"glow", 1.0}, {"timed", true}};
+        std::unique_ptr<QObject> object(component.createWithInitialProperties({{"text", text}, {"timing", timing}}));
+        QVERIFY2(object, qPrintable(component.errorString()));
+        QList<QObject *> layers;
+        for (auto *child : object->findChildren<QObject *>()) {
+            if (child->metaObject()->indexOfProperty("selectedText") >= 0) layers.append(child);
+        }
+        QCOMPARE(layers.size(), 2);
+        for (auto *layer : layers) {
+            QCOMPARE(layer->property("text").toString(), text);
+            QCOMPARE(layer->property("textFormat").toInt(), int(Qt::PlainText));
+            QVERIFY(layer->property("readOnly").toBool());
+            QVERIFY(!layer->property("activeFocusOnPress").toBool());
+        }
+        QTRY_COMPARE(layers[0]->property("selectedText").toString(), first);
+        QTRY_COMPARE(layers[1]->property("selectedText").toString(), word);
+        QVERIFY(object->property("implicitHeight").toReal() > 20);
+        QCOMPARE(layers[0]->property("contentHeight"), layers[1]->property("contentHeight"));
+    }
+
+    void lyricsDodgeNotificationWithoutStartingShell() {
+        ControlsCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.setInitialProperties({{"targetScreen", engine.evaluate("Qt.application.screens[0]").toVariant()}});
+        engine.loadFromModule("CelestiaUI", "TopLyricsWindow");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window && !window->isVisible());
+        QVERIFY(window->setProperty("geometryReady", false));
+        QVERIFY(window->setProperty("screenMetrics", QVariantMap{{"width", 1920}, {"height", 1080}}));
+        engine.globalObject().setProperty("lyrics", engine.newQObject(window));
+        for (const auto position : {"top_left", "top_center", "top_right", "center_left",
+                                    "center_right", "bottom_left", "bottom_center", "bottom_right"}) {
+            core.config = {{"lyrics_position", position}, {"lyrics_avoid_drawers", true}};
+            emit core.presentationConfigChanged();
+            for (bool expanded : {false, true}) {
+                QVERIFY(window->setProperty("geometryExpanded", expanded));
+                QVERIFY(!engine.evaluate(R"(lyrics.avoidRects = [{
+                    x: lyrics.clampedRect.x, y: lyrics.clampedRect.y,
+                    width: 356, height: 120
+                }])").isError());
+                const auto clear = engine.evaluate(R"((function() {
+                    const p = lyrics.avoidedPosition, o = lyrics.avoidRects[0];
+                    return !p.blocked && (p.x + lyrics.winW + 12 <= o.x || p.x >= o.x + o.width + 12 ||
+                        p.y + lyrics.winH + 12 <= o.y || p.y >= o.y + o.height + 12);
+                })())");
+                QVERIFY2(!clear.isError() && clear.toBool(), position);
+                QVERIFY(!engine.evaluate("lyrics.avoidRects = []").isError());
+                QCOMPARE(window->property("dodgeX").toReal(),
+                         engine.evaluate("lyrics.clampedRect.x - lyrics.targetRect.x").toNumber());
+                QVERIFY(!window->isVisible());
+            }
+        }
+    }
+
     void drawerLifecycle() {
         DrawerCore core;
         WinSurfaceHelper surface;
@@ -1000,10 +1357,10 @@ private slots:
             QVERIFY(core.setProperty("fullscreenActive", false));
             QTRY_VERIFY(w->isExposed() && frame->isExposed() && obstacles() == 1);
             QTRY_VERIFY(alpha() > 100);
-            QVERIFY(w->close());
+            QVERIFY(!w->close());
             QVERIFY(!engine.evaluate(panel.open).isError());
             QTRY_VERIFY2_WITH_TIMEOUT(w->isExposed() && width() > 100, panel.name, 2000);
-            QVERIFY(w->close());
+            QVERIFY(!w->close());
             QTRY_VERIFY(!w->property("surfaceOpen").toBool());
             QVERIFY(!w->isVisible());
             QCOMPARE(width(), 0);
@@ -1063,7 +1420,7 @@ private slots:
             QVERIFY(!engine.evaluate("r.topRightNotif.enqueueTestNotification()").isError());
             QTRY_VERIFY(notif->isExposed() && notif->property("expanded").toBool()
                         && frame->property("notifOpacity").toReal() == 1.0);
-            QVERIFY(notif->close());
+            QVERIFY(!notif->close());
             QTRY_VERIFY(!notif->isVisible());
             QCOMPARE(frame->property("notifWidth").toReal(), 0);
             QCOMPARE(frame->property("notifHeight").toReal(), 0);
@@ -1124,7 +1481,7 @@ private slots:
                 tipBase.value("width").toReal(),
                 tipBase.value("height").toReal())),
             "notification must dodge the active tooltip");
-        QVERIFY(notif->close());
+        QVERIFY(!notif->close());
         QTRY_VERIFY(!notif->isVisible());
         QVERIFY(bar->setProperty("tooltipShown", false));
         QTRY_VERIFY(!tooltip->isVisible());

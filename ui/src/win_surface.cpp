@@ -5,6 +5,7 @@
 #include <QImageReader>
 #include <QDir>
 #include <QQuickWindow>
+#include <QRegion>
 #include <QScreen>
 #include <QTimer>
 #include <QScopedValueRollback>
@@ -82,7 +83,6 @@ bool resolveMonitor(const QString &screenName, HMONITOR &outMon, MONITORINFOEXW 
 }
 
 struct TraySearchCtx {
-    HMONITOR targetMon;
     RECT monRect;
     int foundHeight{0};
 };
@@ -305,8 +305,8 @@ BOOL CALLBACK enumTrayProc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-int queryVisibleTaskbarPhysicalHeight(HMONITOR mon, const RECT &monRect) {
-    TraySearchCtx ctx{mon, monRect, 0};
+int queryVisibleTaskbarPhysicalHeight(const RECT &monRect) {
+    TraySearchCtx ctx{monRect, 0};
     EnumWindows(enumTrayProc, reinterpret_cast<LPARAM>(&ctx));
     return ctx.foundHeight;
 }
@@ -378,13 +378,15 @@ void WinSurfaceHelper::configureShellWindow(QWindow *window, bool noActivate, bo
     if (!window) {
         return;
     }
+    // Qt's show/activation policy must agree with the native style, including hover/reply changes.
+    window->setProperty("_celestiaNoActivate", noActivate);
+    window->setProperty("_celestiaClickThrough", clickThrough);
+    window->setFlag(Qt::WindowDoesNotAcceptFocus, noActivate);
     HWND hwnd = reinterpret_cast<HWND>(window->winId());
     if (!hwnd) {
         return;
     }
 
-    window->setProperty("_celestiaNoActivate", noActivate);
-    window->setProperty("_celestiaClickThrough", clickThrough);
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     style &= ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER);
     style |= WS_POPUP;
@@ -482,27 +484,22 @@ void WinSurfaceHelper::focusShellWindow(QWindow *window) {
         return;
     }
 
-    // Temporarily attach thread input to current foreground window so Windows always
-    // honors SetForegroundWindow even right after a cross-process Alt+Space hotkey!
-    HWND fg = GetForegroundWindow();
-    const DWORD curTid = GetCurrentThreadId();
-    const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-    const bool attached = (fgTid != 0 && fgTid != curTid)
-                          ? (AttachThreadInput(curTid, fgTid, TRUE) != FALSE)
-                          : false;
+    window->setProperty("_celestiaNoActivate", false);
+    window->setFlag(Qt::WindowDoesNotAcceptFocus, false);
+    hwnd = layerHandle(window);
+    if (!hwnd) return;
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & ~WS_EX_NOACTIVATE);
 
     // Settings also uses this path to restore focus after a native picker.
     const bool appWindow = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_APPWINDOW) != 0;
-    SetWindowPos(hwnd, appWindow ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-    BringWindowToTop(hwnd);
+    // Never share a busy foreground application's input queue with the shell GUI.
+    SetWindowPos(hwnd, appWindow ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetForegroundWindow(hwnd);
     SetActiveWindow(hwnd);
     SetFocus(hwnd);
     window->requestActivate();
 
-    if (attached) {
-        AttachThreadInput(curTid, fgTid, FALSE);
-    }
     // Activating a transparent popup raises only its HWND, leaving its backdrop behind.
     enforceZOrder();
     Q_ASSERT(!appWindow || !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST));
@@ -555,10 +552,9 @@ void WinSurfaceHelper::registerShellLayer(QWindow *window, const QString &screen
 bool WinSurfaceHelper::eventFilter(QObject *object, QEvent *event) {
     QPointer<QWindow> window = qobject_cast<QWindow *>(object);
     if (event->type() == QEvent::Hide && window) {
-        if (m_lowMemoryRenderLoop || window->property("_celestiaDisposeOnHide").toBool()) {
+        if (m_lowMemoryRenderLoop) {
             QTimer::singleShot(2500, this, [this, window] {
-                if (window && !window->isVisible()
-                    && (m_lowMemoryRenderLoop || window->property("_celestiaDisposeOnHide").toBool())) {
+                if (window && !window->isVisible() && m_lowMemoryRenderLoop) {
                     releaseWindowResources(window);
                 }
             });
@@ -627,8 +623,8 @@ void WinSurfaceHelper::arrangeLayers(bool repairOnly) {
             }
         }
         HWND ordered[11] = {
-            layerHandle(l.notifPopup), layerHandle(l.launchpad), layerHandle(l.launcher),
-            layerHandle(l.drawer), layerHandle(l.popout), layerHandle(l.peek), layerHandle(l.osd),
+            layerHandle(l.peek), layerHandle(l.notifPopup), layerHandle(l.launchpad), layerHandle(l.launcher),
+            layerHandle(l.drawer), layerHandle(l.popout), layerHandle(l.osd),
             lyricsOnTop ? layerHandle(l.lyrics) : nullptr, layerHandle(l.tooltip), layerHandle(l.bar),
             layerHandle(l.frame),
         };
@@ -703,7 +699,7 @@ QVariantMap WinSurfaceHelper::monitorMetrics(QWindow *window, const QString &scr
 
     const int physW = mi.rcMonitor.right - mi.rcMonitor.left;
     const int physH = mi.rcMonitor.bottom - mi.rcMonitor.top;
-    const int physTaskbarH = taskbarHidden ? 0 : queryVisibleTaskbarPhysicalHeight(mon, mi.rcMonitor);
+    const int physTaskbarH = taskbarHidden ? 0 : queryVisibleTaskbarPhysicalHeight(mi.rcMonitor);
     const int usablePhysH = physH - physTaskbarH;
 
     const RECT work = taskbarHidden ? mi.rcMonitor : mi.rcWork;
@@ -768,10 +764,6 @@ void WinSurfaceHelper::placeFlushOnScreen(
     SetWindowPos(hwnd, HWND_TOPMOST, physX, physY, physW, physH, SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
-void WinSurfaceHelper::registerLeftAppBar(QWindow *window, const QString &screenName, int logicalWidth, bool taskbarHidden) {
-    registerAppBar(window, screenName, QStringLiteral("left"), logicalWidth, taskbarHidden);
-}
-
 void WinSurfaceHelper::registerAppBar(QWindow *window, const QString &screenName, const QString &edge, int logicalSize, bool taskbarHidden) {
     if (!window || logicalSize <= 0) {
         return;
@@ -807,7 +799,7 @@ void WinSurfaceHelper::registerAppBar(QWindow *window, const QString &screenName
     }
 
     const int physSize = static_cast<int>(std::round(logicalSize * dpr));
-    const int physTaskbarH = taskbarHidden ? 0 : queryVisibleTaskbarPhysicalHeight(mon, mi.rcMonitor);
+    const int physTaskbarH = taskbarHidden ? 0 : queryVisibleTaskbarPhysicalHeight(mi.rcMonitor);
     const int monL = mi.rcMonitor.left;
     const int monT = mi.rcMonitor.top;
     const int monR = mi.rcMonitor.right;
@@ -1023,28 +1015,46 @@ void WinSurfaceHelper::setLyricsLayerMode(QWindow *window, const QString &mode, 
     }
     const quintptr key = reinterpret_cast<quintptr>(hwnd);
 
-    if (m_lyricsLayerMode == QStringLiteral("desktop")) {
-        // Stay on Desktop: pin strictly at HWND_BOTTOM (below normal apps, above Wallpaper Engine!)
-        m_desktopWidgets.insert(key);
-        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        ex &= ~WS_EX_TOPMOST;
-        ex |= WS_EX_NOACTIVATE;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    } else if (m_lyricsLayerMode == QStringLiteral("normal") && !expanded) {
-        // Normal (collapsed): sits in normal z-order so apps can cover it until clicked!
-        m_desktopWidgets.remove(key);
-        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        ex &= ~(WS_EX_TOPMOST | WS_EX_NOACTIVATE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    } else {
-        // Lock on Top OR Normal (expanded full karaoke tab): cleanly elevated above software!
-        m_desktopWidgets.remove(key);
-        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        ex &= ~WS_EX_NOACTIVATE;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    const bool desktop = m_lyricsLayerMode == QStringLiteral("desktop");
+    const bool topmost = !desktop && (m_lyricsLayerMode != QStringLiteral("normal") || expanded);
+    if (desktop) m_desktopWidgets.insert(key);
+    else m_desktopWidgets.remove(key);
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    const LONG_PTR desired = desktop ? ex | WS_EX_NOACTIVATE : ex & ~WS_EX_NOACTIVATE;
+    if (desired != ex) SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+    // Topmost is a z-order operation, not a frame change; an unchanged mode needs no redraw.
+    if (desktop || topmost != bool(ex & WS_EX_TOPMOST)) {
+        SetWindowPos(hwnd, desktop ? HWND_BOTTOM : topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+void WinSurfaceHelper::setLyricsMask(QWindow *window, const QRectF &pill, const QRectF &panel) {
+    if (!window || !pill.isValid()) return;
+    // Windows also clips drawing to this region; retain fractional antialiased edge pixels.
+    QRegion mask(pill.adjusted(-1, -1, 1, 1).toAlignedRect());
+    if (panel.isValid()) mask += panel.adjusted(-1, -1, 1, 1).toAlignedRect();
+    if (auto *quick = qobject_cast<QQuickWindow *>(window)) {
+        if (quick->property("_celestiaLyricsMask").value<QRegion>() == mask) return;
+        quick->setProperty("_celestiaLyricsMask", QVariant::fromValue(mask));
+        const auto generation = quick->property("_celestiaLyricsMaskGeneration").toULongLong() + 1;
+        quick->setProperty("_celestiaLyricsMaskGeneration", generation);
+        const auto covering = quick->mask() | mask;
+        if (quick->mask() != covering) quick->setMask(covering);
+        if (covering == mask) return;
+        // A swap may already be in flight. Keep both extents until a subsequent frame is presented.
+        const auto once = Qt::ConnectionType(Qt::QueuedConnection | Qt::SingleShotConnection);
+        connect(quick, &QQuickWindow::frameSwapped, quick, [quick, mask, generation, once] {
+            if (quick->property("_celestiaLyricsMaskGeneration").toULongLong() != generation) return;
+            connect(quick, &QQuickWindow::frameSwapped, quick, [quick, mask, generation] {
+                if (quick->property("_celestiaLyricsMaskGeneration").toULongLong() == generation && quick->mask() != mask)
+                    quick->setMask(mask);
+            }, once);
+            quick->update();
+        }, once);
+        quick->update();
+    } else if (window->mask() != mask) {
+        window->setMask(mask);
     }
 }
 

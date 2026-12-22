@@ -10,6 +10,7 @@ pub const INSTANCE_MUTEX_NAME: &str = r"Local\CelestiaX1SingleInstance";
 pub const SHUTDOWN_EVENT_NAME: &str = r"Local\CelestiaX1Shutdown";
 pub const WATCHDOG_READY_EVENT_PREFIX: &str = r"Local\CelestiaX1WatchdogReady_";
 pub const WATCHDOG_RELEASE_EVENT_PREFIX: &str = r"Local\CelestiaX1WatchdogRelease_";
+pub const KEYHOOK_TASK_NAME: &str = r"\CelestiaX1KeyHook";
 
 /// User configuration directory (`%USERPROFILE%\.config\Celestia-X1`, matching YASB).
 pub fn config_dir() -> PathBuf {
@@ -196,6 +197,54 @@ mod tests {
     }
 
     #[test]
+    fn lyric_word_timing_roundtrips_and_legacy_cache_remains_readable() {
+        let legacy = serde_json::json!({"time_ms": 1000, "text": "A < B & C"});
+        let line: super::ipc::LyricLineItem = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(line.words.is_empty());
+        assert_eq!(line.end_ms, None);
+        assert_eq!(serde_json::to_value(line).unwrap(), legacy);
+        let timed = serde_json::json!({"time_ms": 1000, "end_ms": 2500, "text": "A < B & C",
+            "words": [{"start_ms": 1200, "end_ms": 1800, "text": "A < B & C"}]});
+        let line: super::ipc::LyricLineItem = serde_json::from_value(timed.clone()).unwrap();
+        assert_eq!(line.words[0].start_ms, 1200);
+        assert_eq!(line.words[0].end_ms, 1800);
+        assert_eq!(line.words[0].start_utf16, None);
+        assert_eq!(line.words[0].end_utf16, None);
+        assert_eq!(serde_json::to_value(line).unwrap(), timed);
+        let ranged = serde_json::json!({"time_ms": 1000, "text": "la la",
+            "words": [{"start_ms": 5000, "end_ms": 6000, "text": "la", "start_utf16": 3, "end_utf16": 5}]});
+        let line: super::ipc::LyricLineItem = serde_json::from_value(ranged.clone()).unwrap();
+        assert_eq!(line.words[0].start_utf16, Some(3));
+        assert_eq!(line.words[0].end_utf16, Some(5));
+        assert_eq!(serde_json::to_value(line).unwrap(), ranged);
+    }
+
+    #[test]
+    fn lyrics_whitelist_defaults_and_empty_list_survive_serialization() {
+        let old: ShellConfig = toml::from_str("[widgets.lyrics]\ncache_enabled = false").unwrap();
+        assert!(!old.widgets.lyrics.cache_enabled);
+        assert!(old
+            .widgets
+            .lyrics
+            .whitelist
+            .iter()
+            .any(|app| app == "spotify"));
+        let cfg: ShellConfig = toml::from_str("[widgets.lyrics]\nwhitelist = []").unwrap();
+        assert!(cfg.widgets.lyrics.whitelist.is_empty());
+        let roundtrip: ShellConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(roundtrip.widgets.lyrics.whitelist.is_empty());
+        for name in ["add_lyrics_whitelist", "remove_lyrics_whitelist"] {
+            let wire = serde_json::json!({"type": name, "app": "spotify.exe"});
+            let decoded: UiToCore = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+        let mut legacy_media = serde_json::to_value(super::ipc::MediaInfo::default()).unwrap();
+        legacy_media.as_object_mut().unwrap().remove("app_id");
+        let media: super::ipc::MediaInfo = serde_json::from_value(legacy_media).unwrap();
+        assert!(media.app_id.is_empty());
+    }
+
+    #[test]
     fn existing_config_accepts_new_presentation_defaults() {
         let cfg: ShellConfig =
             toml::from_str("mode = 'safe_companion'\n[bar]\nposition = 'bottom'\nwidth = 60\n")
@@ -343,8 +392,12 @@ mod tests {
         cfg.widgets.lyrics.line_spacing = 4;
         cfg.widgets.lyrics.click_through = true;
         cfg.widgets.lyrics.hide_in_fullscreen = true;
-        cfg.presentation.lyrics_offsets.insert("top_center".into(), [0, 26]);
-        cfg.presentation.lyrics_offsets.insert("bottom_left".into(), [120, 85]);
+        cfg.presentation
+            .lyrics_offsets
+            .insert("top_center".into(), [0, 26]);
+        cfg.presentation
+            .lyrics_offsets
+            .insert("bottom_left".into(), [120, 85]);
         cfg.presentation.reminder_sound = "SystemAsterisk".into();
         cfg.visualizer.bar_width = 12;
         cfg.visualizer.bg_opacity = 1.0;
@@ -358,8 +411,14 @@ mod tests {
         assert_eq!(loaded.widgets.lyrics.line_spacing, 4);
         assert!(loaded.widgets.lyrics.click_through);
         assert!(loaded.widgets.lyrics.hide_in_fullscreen);
-        assert_eq!(loaded.presentation.lyrics_offsets.get("top_center"), Some(&[0, 26]));
-        assert_eq!(loaded.presentation.lyrics_offsets.get("bottom_left"), Some(&[120, 85]));
+        assert_eq!(
+            loaded.presentation.lyrics_offsets.get("top_center"),
+            Some(&[0, 26])
+        );
+        assert_eq!(
+            loaded.presentation.lyrics_offsets.get("bottom_left"),
+            Some(&[120, 85])
+        );
         assert_eq!(loaded.presentation.reminder_sound, "SystemAsterisk");
         assert_eq!(loaded.visualizer.bar_width, 12);
         assert_eq!(loaded.visualizer.bg_opacity, 1.0);

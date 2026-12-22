@@ -242,7 +242,10 @@ Window {
         WinSurface.focusShellWindow(popoutWin)
     }
 
-    onClosing: popoutWin.close()
+    onClosing: event => {
+        event.accepted = false
+        popoutWin.close()
+    }
 
     function close() {
         if (!expanded) return

@@ -80,6 +80,8 @@ pub struct MediaInfo {
     pub title: String,
     pub artist: String,
     pub app_name: String,
+    #[serde(default)]
+    pub app_id: String,
     pub is_playing: bool,
     pub thumbnail_path: String,
     pub position_ms: u64,
@@ -87,9 +89,24 @@ pub struct MediaInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LyricWordItem {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_utf16: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_utf16: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LyricLineItem {
     pub time_ms: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<LyricWordItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -733,6 +750,12 @@ pub enum UiToCore {
         app: String,
     },
     RemoveVisualizerWhitelist {
+        app: String,
+    },
+    AddLyricsWhitelist {
+        app: String,
+    },
+    RemoveLyricsWhitelist {
         app: String,
     },
     SetWidgetsEditMode {

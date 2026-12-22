@@ -766,15 +766,16 @@ Window {
             implicitWidth: barWin.pillSize
             implicitHeight: barWin.pillSize
             radius: barWin.pillRadius(width, height)
-            color: barWin.pillBg(searchArea.containsMouse, searchArea.containsMouse, false)
-            border.width: barWin.pillBorderW(searchArea.containsMouse)
+            readonly property bool isAct: barWin.activePopoutSection === "search"
+            color: barWin.pillBg(isAct, searchArea.containsMouse, false)
+            border.width: barWin.pillBorderW(isAct)
             border.color: barWin.pillBorderCol()
 
             FluentIcon {
                 anchors.centerIn: parent
                 glyph: "\uE721"
                 size: barWin.isz(14)
-                color: searchArea.containsMouse ? Theme.textOnAccent : Theme.textSecondary
+                color: searchPill.isAct ? Theme.textOnAccent : Theme.textSecondary
             }
 
             MouseArea {
@@ -801,8 +802,9 @@ Window {
             implicitWidth: barWin.pillSize
             implicitHeight: barWin.pillSize
             radius: barWin.pillRadius(width, height)
-            color: barWin.pillBg(lpBtnMa.containsMouse, lpBtnMa.containsMouse, false)
-            border.width: barWin.pillBorderW(lpBtnMa.containsMouse)
+            readonly property bool isAct: barWin.activePopoutSection === "launchpad"
+            color: barWin.pillBg(isAct, lpBtnMa.containsMouse, false)
+            border.width: barWin.pillBorderW(isAct)
             border.color: barWin.pillBorderCol()
 
             Grid {
@@ -815,7 +817,7 @@ Window {
                         width: Math.max(2.5, Math.round(3 * barWin.iScale))
                         height: width
                         radius: width * 0.5
-                        color: lpBtnMa.containsMouse ? Theme.textOnAccent : Theme.textSecondary
+                        color: launchpadPill.isAct ? Theme.textOnAccent : Theme.textSecondary
                     }
                 }
             }

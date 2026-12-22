@@ -115,8 +115,9 @@ Item {
 
     function resolvePreviewDrawer(bEdge, dEdge) {
         if (dEdge && dEdge !== "auto" && dEdge !== bEdge) return dEdge
+        if (bEdge === "left") return "right"
+        if (bEdge === "right") return "left"
         if (bEdge === "top") return "bottom"
-        if (bEdge === "bottom") return "top"
         return "top"
     }
 
@@ -875,7 +876,7 @@ Item {
                     function edgeLineThickness(edgeName) {
                         if (effBar === edgeName) return barPx
                         if (effFrame === "full") return 5
-                        if (effFrame === "left_only") return 0
+                        if (effFrame === "left_only" || effFrame === "bar_drawer_no_frame") return 0
                         // Bar + Drawer smart auto-frame rule!
                         if (effDrawer === edgeName && !drawerOpposite) return 5
                         return 0
@@ -1041,6 +1042,7 @@ Item {
                                 text: {
                                     if (previewCard.effFrame === "full") return "Full 4-sided screen frame active."
                                     if (previewCard.effFrame === "left_only") return "Bar Only — screen frame borders hidden, drawer hover disabled."
+                                    if (previewCard.effFrame === "bar_drawer_no_frame") return "Bar + Drawer (no frame) — screen frame borders hidden, drawer hover stays active."
                                     if (previewCard.drawerOpposite) return "Opposite drawer edge — connecting frame line automatically hidden."
                                     return "Bar + Drawer — frame border connects Bar & " + previewCard.effDrawer + " Drawer seamlessly."
                                 }
@@ -1153,6 +1155,7 @@ Item {
                                 model: [
                                     { id: "full", label: "Full Frame" },
                                     { id: "top_left", label: "Bar + Drawer" },
+                                    { id: "bar_drawer_no_frame", label: "Bar + Drawer (no frame)" },
                                     { id: "left_only", label: "Bar Only" }
                                 ]
                                 delegate: StyledRect {
@@ -1270,9 +1273,9 @@ Item {
                         }
                         SettingsText {
                             Layout.fillWidth: true
-                            text: root.fullFrame
-                                  ? "Outer edge rounding is unavailable in Full Frame. Select Bar + Drawer or Bar Only to adjust it."
-                                  : "Outer edge rounding applies in Bar + Drawer and Bar Only. Group settings apply to Adaptive groups."
+                                    text: root.fullFrame
+                                      ? "Outer edge rounding is unavailable in Full Frame. Select Bar + Drawer, Bar + Drawer (no frame) or Bar Only to adjust it."
+                                      : "Outer edge rounding applies in Bar + Drawer, Bar + Drawer (no frame) and Bar Only. Group settings apply to Adaptive groups."
                             color: Theme.textSecondary
                             wrapMode: Text.WordWrap
                         }

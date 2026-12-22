@@ -127,7 +127,10 @@ Window {
 
     screen: targetScreen
     visible: (wantsVisible || revealProgress > 0) && !Core.fullscreenActive && !obstructed
-    onClosing: closeCurrentPopup()
+    onClosing: event => {
+        event.accepted = false
+        closeCurrentPopup()
+    }
 
     // A small work area may not fit both surfaces. Retain the notification and
     // give it a full reading interval when the obstruction clears.

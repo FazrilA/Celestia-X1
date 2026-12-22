@@ -378,7 +378,7 @@ impl MediaSession {
                 .Artist()
                 .map(|s| s.to_string_lossy())
                 .unwrap_or_default();
-            self.cached_app_raw = app_raw;
+            self.cached_app_raw = app_raw.clone();
             self.cached_duration_ms = duration_ms;
             self.cached_props_at = Instant::now();
             self.force_props_refresh = false;
@@ -477,6 +477,7 @@ impl MediaSession {
             title,
             artist,
             app_name,
+            app_id: app_raw.clone(),
             is_playing,
             thumbnail_path,
             position_ms,

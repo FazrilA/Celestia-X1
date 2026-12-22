@@ -4,6 +4,7 @@ use celestia_protocol::ipc::RunningWindowItem;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{GUID, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HWND, LPARAM, LRESULT, WPARAM};
@@ -26,11 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
     TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED,
-    HSHELL_WINDOWDESTROYED, MSG, SC_MINIMIZE, SC_RESTORE, SMTO_ABORTIFHUNG, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND,
-    WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
-    WS_POPUP,
+    GW_OWNER, HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
+    MSG, SC_MINIMIZE, SC_RESTORE, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND, WNDCLASSW, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_POPUP,
 };
 
 static WINDOWS_DIRTY: AtomicBool = AtomicBool::new(true);
@@ -326,6 +326,32 @@ unsafe fn is_settings_window(hwnd: HWND) -> bool {
     GetPropW(hwnd, SETTINGS_PROPERTY).0 == hwnd.0
 }
 
+pub fn start_window_scan_worker(
+    scan: impl Fn() -> Vec<RunningWindowItem> + Send + 'static,
+) -> std::io::Result<(SyncSender<()>, Receiver<Vec<RunningWindowItem>>)> {
+    let (request_tx, request_rx) = mpsc::sync_channel(1);
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("celestia-window-scan".into())
+        .spawn(move || {
+            use windows::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+            };
+            let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+            // Shell property stores can stall; never run them on the command loop or hold CoreState.
+            while request_rx.recv().is_ok() {
+                while request_rx.try_recv().is_ok() {}
+                if result_tx.send(scan()).is_err() {
+                    break;
+                }
+            }
+            if initialized {
+                unsafe { CoUninitialize() };
+            }
+        })?;
+    Ok((request_tx, result_rx))
+}
+
 pub fn list_running_windows() -> Vec<RunningWindowItem> {
     struct Ctx {
         fg: HWND,
@@ -580,15 +606,15 @@ fn minimize_task_manager(raw: u64, identity: (u32, u64)) {
 
 /// Toggle the selected window, directing activation to its visible owned dialog.
 pub fn activate_or_toggle_window(raw_hwnd: u64) {
-    activate_window_impl(raw_hwnd, true);
+    activate_window_impl(raw_hwnd, true, unsafe { GetForegroundWindow() });
 }
 
 /// Activate the selected window without minimizing it when it is already foreground.
 pub fn activate_window(raw_hwnd: u64) {
-    activate_window_impl(raw_hwnd, false);
+    activate_window_impl(raw_hwnd, false, unsafe { GetForegroundWindow() });
 }
 
-fn activate_window_impl(raw_hwnd: u64, toggle: bool) {
+fn activate_window_impl(raw_hwnd: u64, toggle: bool, fg: HWND) {
     if raw_hwnd == 0 {
         return;
     }
@@ -601,7 +627,6 @@ fn activate_window_impl(raw_hwnd: u64, toggle: bool) {
         }
         // An owned WS_EX_APPWINDOW may have its own taskbar entry. Don't pick a sibling.
         let popup = GetLastActivePopup(root_hwnd);
-        let fg = GetForegroundWindow();
         let root_minimized = IsIconic(root_hwnd).as_bool();
         let has_popup = popup != root_hwnd && IsWindow(popup).as_bool();
         // Minimizing hides owned dialogs. Restore once before checking which reappeared.
@@ -635,7 +660,20 @@ fn activate_window_impl(raw_hwnd: u64, toggle: bool) {
                     let _ = ShowWindowAsync(root_hwnd, SW_RESTORE);
                 }
             } else {
-                let _ = ShowWindowAsync(root_hwnd, SW_RESTORE);
+                // UIPI blocks ShowWindow/ShowWindowAsync into higher-integrity windows (e.g. an
+                // elevated game launcher), while WM_SYSCOMMAND/SC_RESTORE crosses the boundary.
+                let _ = SendMessageTimeoutW(
+                    root_hwnd,
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_RESTORE as usize),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    120,
+                    None,
+                );
+                if IsIconic(root_hwnd).as_bool() {
+                    let _ = ShowWindowAsync(root_hwnd, SW_RESTORE);
+                }
             }
         }
         let target = if has_popup
@@ -648,14 +686,17 @@ fn activate_window_impl(raw_hwnd: u64, toggle: bool) {
         };
 
         let popup_minimized = target != root_hwnd && IsIconic(target).as_bool();
-
         // Only minimize if the window is genuinely foreground & NOT minimized
         if toggle && !root_minimized && !popup_minimized && (fg == target || fg == root_hwnd) {
-            // Try PostMessage(WM_SYSCOMMAND, SC_MINIMIZE) first (matches YASB & native taskbar animation),
-            // then ShowWindowAsync(SW_MINIMIZE), and only fall back to UIA for elevated Task Manager.
-            if PostMessageW(root_hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0))
+            // Use native minimization for frameless Qt windows, with a message fallback for elevation.
+            if !ShowWindowAsync(root_hwnd, SW_MINIMIZE).as_bool()
+                && PostMessageW(
+                    root_hwnd,
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_MINIMIZE as usize),
+                    LPARAM(0),
+                )
                 .is_err()
-                && !ShowWindowAsync(root_hwnd, SW_MINIMIZE).as_bool()
             {
                 if let Some(identity) = task_manager_identity(root_hwnd) {
                     minimize_task_manager(raw_hwnd, identity);
@@ -666,7 +707,18 @@ fn activate_window_impl(raw_hwnd: u64, toggle: bool) {
 
         // Restoring an already maximized popup would return it to normal size.
         if popup_minimized {
-            let _ = ShowWindowAsync(target, SW_RESTORE);
+            let _ = SendMessageTimeoutW(
+                target,
+                WM_SYSCOMMAND,
+                WPARAM(SC_RESTORE as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                120,
+                None,
+            );
+            if IsIconic(target).as_bool() {
+                let _ = ShowWindowAsync(target, SW_RESTORE);
+            }
         } else if !root_minimized && !IsWindowVisible(target).as_bool() {
             let _ = ShowWindowAsync(target, SW_SHOW);
         }
@@ -783,6 +835,9 @@ mod tests {
 
     // The workspace omits Win32_System_StationsAndDesktops. Never switch the input desktop.
     fn on_private_desktop(test: fn()) {
+        // Native activation can attach input queues; keep private-desktop lifetimes disjoint.
+        static DESKTOP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = DESKTOP_TEST.lock().unwrap();
         #[link(name = "user32")]
         extern "system" {
             fn CreateDesktopW(
@@ -797,24 +852,47 @@ mod tests {
             fn SetThreadDesktop(desktop: isize) -> i32;
             fn CloseDesktop(desktop: isize) -> i32;
         }
+        #[link(name = "imm32")]
+        extern "system" {
+            fn ImmDisableIME(thread: u32) -> i32;
+        }
         unsafe {
-            let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-            let previous = GetThreadDesktop(tid);
+            let previous =
+                GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId());
             assert_ne!(previous, 0);
-            let name = format!("CelestiaTest-{}-{tid}\0", std::process::id());
-            let name: Vec<_> = name.encode_utf16().collect();
-            // DESKTOP_READOBJECTS | CREATEWINDOW | ENUMERATE | WRITEOBJECTS
-            let desktop = CreateDesktopW(name.as_ptr(), 0, 0, 0, 0xc3, 0);
-            assert_ne!(desktop, 0, "{}", std::io::Error::last_os_error());
-            assert_ne!(SetThreadDesktop(desktop), 0);
-            let result = std::panic::catch_unwind(test);
-            let detached = SetThreadDesktop(previous);
-            let closed = CloseDesktop(desktop);
+            assert_ne!(SetThreadDesktop(previous), 0);
+            static NEXT_DESKTOP: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let id = NEXT_DESKTOP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // CreateDesktop also associates its caller; end that GUI thread before closing its handle.
+            let (desktop, result) = std::thread::spawn(move || {
+                let name = format!("CelestiaTest-{}-{id}\0", std::process::id());
+                let name: Vec<_> = name.encode_utf16().collect();
+                // DESKTOP_READOBJECTS | CREATEWINDOW | ENUMERATE | WRITEOBJECTS
+                let desktop = CreateDesktopW(name.as_ptr(), 0, 0, 0, 0xc3, 0);
+                assert_ne!(desktop, 0, "{}", std::io::Error::last_os_error());
+                assert_ne!(SetThreadDesktop(desktop), 0);
+                assert_ne!(ImmDisableIME(0), 0);
+                let result = std::panic::catch_unwind(test);
+                assert_ne!(
+                    SetThreadDesktop(previous),
+                    0,
+                    "{}",
+                    std::io::Error::last_os_error()
+                );
+                (desktop, result)
+            })
+            .join()
+            .unwrap();
+            assert_ne!(
+                CloseDesktop(desktop),
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
             if let Err(error) = result {
                 std::panic::resume_unwind(error);
             }
-            assert_ne!(detached, 0);
-            assert_ne!(closed, 0, "{}", std::io::Error::last_os_error());
         }
     }
 
@@ -844,6 +922,59 @@ mod tests {
     }
 
     #[test]
+    fn stalled_window_scan_does_not_block_requests_or_accumulate_work() {
+        use std::time::Duration;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (requests, results) = super::start_window_scan_worker(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Vec::new()
+        })
+        .unwrap();
+        requests.try_send(()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        requests.try_send(()).unwrap();
+        for _ in 0..100 {
+            assert!(matches!(
+                requests.try_send(()),
+                Err(std::sync::mpsc::TrySendError::Full(()))
+            ));
+        }
+        assert!(results.try_recv().is_err());
+        release_tx.send(()).unwrap();
+        results.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(requests);
+        release_tx.send(()).unwrap();
+        results.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(results.recv_timeout(Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn restoring_an_unpumped_window_returns_before_its_owner_resumes() {
+        on_private_desktop(|| unsafe {
+            use std::time::Duration;
+            let window = fixture(WS_OVERLAPPEDWINDOW, HWND::default());
+            let _ = ShowWindow(window, SW_SHOW);
+            let _ = ShowWindow(window, SW_MINIMIZE);
+            assert!(IsIconic(window).as_bool());
+            let raw = window.0 as u64;
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                super::activate_window_impl(raw, true, HWND::default());
+                done_tx.send(()).unwrap();
+            });
+            // The owner deliberately does not pump messages until the core-side request returns.
+            let bounded = done_rx.recv_timeout(Duration::from_secs(2));
+            pump_messages();
+            DestroyWindow(window).unwrap();
+            worker.join().unwrap();
+            bounded.unwrap();
+        });
+    }
+
+    #[test]
     fn settings_marker_is_window_specific_and_stale_clicks_keep_it_hidden() {
         unsafe {
             let settings = fixture(WS_OVERLAPPEDWINDOW, HWND::default());
@@ -863,6 +994,74 @@ mod tests {
             DestroyWindow(settings).unwrap();
             DestroyWindow(other).unwrap();
         }
+    }
+
+    #[test]
+    fn visible_settings_toggle_minimizes_restores_and_activates_when_background() {
+        on_private_desktop(|| unsafe {
+            let settings = fixture(
+                WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+                HWND::default(),
+            );
+            let other = fixture(WS_OVERLAPPEDWINDOW | WS_VISIBLE, HWND::default());
+            SetPropW(
+                settings,
+                super::SETTINGS_PROPERTY,
+                windows::Win32::Foundation::HANDLE(settings.0),
+            )
+            .unwrap();
+            let _ = ShowWindow(settings, SW_SHOW);
+            for maximize in [false, true] {
+                if maximize {
+                    let _ = ShowWindow(settings, SW_MAXIMIZE);
+                }
+                let _ = SetActiveWindow(settings);
+                assert_eq!(GetActiveWindow(), settings);
+                let mut placement = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                GetWindowPlacement(settings, &mut placement).unwrap();
+                let bounds = placement.rcNormalPosition;
+                // A private desktop cannot become foreground. Supply its own active HWND instead.
+                let raw = settings.0 as u64;
+                let foreground = GetActiveWindow().0 as u64;
+                // Core and Qt own different UI threads; the minimize must survive queued dispatch.
+                std::thread::spawn(move || {
+                    super::activate_window_impl(
+                        raw,
+                        true,
+                        HWND(foreground as usize as *mut std::ffi::c_void),
+                    );
+                })
+                .join()
+                .unwrap();
+                pump_messages();
+                assert!(IsIconic(settings).as_bool());
+                assert!(!IsIconic(other).as_bool());
+                super::activate_window_impl(settings.0 as u64, true, GetActiveWindow());
+                pump_messages();
+                assert!(!IsIconic(settings).as_bool());
+                assert!(IsWindowVisible(settings).as_bool());
+                assert_eq!(GetActiveWindow(), settings);
+                assert_eq!(IsZoomed(settings).as_bool(), maximize);
+                GetWindowPlacement(settings, &mut placement).unwrap();
+                assert_eq!(placement.rcNormalPosition, bounds);
+                super::activate_window_impl(settings.0 as u64, false, GetActiveWindow());
+                pump_messages();
+                assert!(!IsIconic(settings).as_bool());
+                let _ = SetActiveWindow(other);
+                super::activate_window_impl(settings.0 as u64, true, GetActiveWindow());
+                pump_messages();
+                assert!(!IsIconic(settings).as_bool());
+                assert_eq!(GetActiveWindow(), settings);
+                assert!(!IsIconic(other).as_bool());
+                assert_eq!(IsZoomed(settings).as_bool(), maximize);
+            }
+            RemovePropW(settings, super::SETTINGS_PROPERTY).unwrap();
+            DestroyWindow(settings).unwrap();
+            DestroyWindow(other).unwrap();
+        });
     }
 
     #[test]
@@ -938,19 +1137,45 @@ mod tests {
             super::take_windows_dirty();
             super::take_fs_dirty();
             // Non-window object IDs (child controls / items) must be ignored.
-            window_event_proc(Default::default(), EVENT_SYSTEM_FOREGROUND, root, -4, 0, 0, 0);
+            window_event_proc(
+                Default::default(),
+                EVENT_SYSTEM_FOREGROUND,
+                root,
+                -4,
+                0,
+                0,
+                0,
+            );
             assert!(!super::take_windows_dirty());
             assert!(!super::take_fs_dirty());
             // Top-level object (OBJID_WINDOW == 0, child == 0) marks dirty.
-            window_event_proc(Default::default(), EVENT_SYSTEM_FOREGROUND, root, 0, 0, 0, 0);
+            window_event_proc(
+                Default::default(),
+                EVENT_SYSTEM_FOREGROUND,
+                root,
+                0,
+                0,
+                0,
+                0,
+            );
             assert!(super::take_windows_dirty());
             assert!(super::take_fs_dirty());
             // SHELLHOOK high-bit variants (HSHELL_FLASH / HSHELL_RUDEAPPACTIVATED) must also mark dirty.
             super::SHELLHOOK_MSG.store(WM_APP + 77, std::sync::atomic::Ordering::Relaxed);
-            shell_hook_wnd_proc(root, WM_APP + 77, WPARAM((HSHELL_REDRAW | 0x8000) as usize), LPARAM(root.0 as isize));
+            shell_hook_wnd_proc(
+                root,
+                WM_APP + 77,
+                WPARAM((HSHELL_REDRAW | 0x8000) as usize),
+                LPARAM(root.0 as isize),
+            );
             assert!(super::take_windows_dirty());
             assert!(!super::take_fs_dirty());
-            shell_hook_wnd_proc(root, WM_APP + 77, WPARAM((HSHELL_WINDOWACTIVATED | 0x8000) as usize), LPARAM(root.0 as isize));
+            shell_hook_wnd_proc(
+                root,
+                WM_APP + 77,
+                WPARAM((HSHELL_WINDOWACTIVATED | 0x8000) as usize),
+                LPARAM(root.0 as isize),
+            );
             assert!(super::take_windows_dirty());
             assert!(super::take_fs_dirty());
             DestroyWindow(root).unwrap();

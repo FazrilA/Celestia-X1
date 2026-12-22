@@ -112,6 +112,55 @@ test('settings moved out of Popups and Drawers', () => {
     assert.doesNotMatch(presentation, /MEDIA TITLE MOTION|X1 DASHBOARD WIDGET|LYRICS PILL/);
 });
 
+test('compact and expanded lyrics dodge the live notification footprint at every anchor', () => {
+    const main = read('ui/qml/Main.qml');
+    const lyrics = read('ui/qml/modules/TopLyricsWindow.qml');
+    assert.match(main, /property var topLyrics: TopLyricsWindow \{[\s\S]*?avoidRects: root\.popupObstacles\.concat\(root\.notificationRect\)/);
+    const context = vm.createContext({});
+    vm.runInContext(read('ui/qml/components/SurfaceLayout.js').replace(/^\.pragma library\s*/, ''), context);
+    const bounds = { x: 60, y: 14, width: 1846, height: 1052 };
+    const insets = { left: 52, top: 6, right: 6, bottom: 6 };
+    for (const position of ['top_left', 'top_center', 'top_right', 'center_left',
+        'center_right', 'bottom_left', 'bottom_center', 'bottom_right']) {
+        for (const [width, height] of [[138, 32], [542, 48], [444, 478]]) {
+            const origin = context.anchor(position, width, height, 1920, 1080, insets, 8);
+            const notification = { ...origin, width: 356, height: 120 };
+            const scene = vm.createContext({ SurfaceLayout: context, avoidDrawers: true,
+                clampedRect: { ...origin, width, height }, avoidRects: [notification], layoutBounds: bounds });
+            const expression = lyrics.match(/readonly property var avoidedPosition: ([\s\S]*?)\n    property real anchorX:/)[1];
+            const actual = vm.runInContext(expression, scene);
+            assert.ok(!actual.blocked);
+            assert.ok(actual.x >= bounds.x && actual.y >= bounds.y);
+            assert.ok(actual.x + width <= bounds.x + bounds.width);
+            assert.ok(actual.y + height <= bounds.y + bounds.height);
+            assert.ok(actual.x + width + 12 <= notification.x || actual.x >= notification.x + notification.width + 12 ||
+                actual.y + height + 12 <= notification.y || actual.y >= notification.y + notification.height + 12);
+            scene.avoidRects = [];
+            const restored = vm.runInContext(expression, scene);
+            assert.equal(restored.x, origin.x);
+            assert.equal(restored.y, origin.y);
+        }
+    }
+});
+
+test('preview is an independent obstacle and popup avoidance cannot feed back through its own visibility', () => {
+    const main = read('ui/qml/Main.qml');
+    const preview = read('ui/qml/modules/TaskbarPeekWindow.qml');
+    assert.match(main, /previewRect: taskbarPeek && taskbarPeek\.visible/);
+    assert.match(main, /drawerRects\(false\)\.concat\(previewRect\)/);
+    assert.match(main, /targetRects: root\.drawerRects\(true\).*\.concat\(root\.previewRect\)/);
+    const obstacles = main.match(/readonly property var popupObstacles: ([\s\S]*?)\n\n/)[1];
+    assert.match(obstacles, /topRightNotif\.wantsVisible \|\| topRightNotif\.revealProgress > 0/);
+    assert.doesNotMatch(obstacles, /topRightNotif\.visible/);
+    assert.match(preview, /color: Theme\.surface\s/);
+});
+
+test('drawer native closes only change their logical state and let the visibility binding finish the animation', () => {
+    for (const file of ['TopDrawerWindow', 'LeftPopoutWindow', 'BottomLauncherWindow', 'LaunchpadWindow', 'TopRightNotifWindow']) {
+        assert.match(read(`ui/qml/modules/${file}.qml`), /onClosing: event => \{\s+event\.accepted = false/);
+    }
+});
+
 test('settings creates tabs on first visit and keeps them loaded', () => {
     const settings = read('ui/qml/components/SettingsView.qml');
     for (let tab = 0; tab <= 8; tab++) {
@@ -180,8 +229,12 @@ test('IPC writes cancel stalled pipe operations and shutdown still cleans up', (
     const client = read('ui/src/ipc_client.cpp');
     assert.match(client, /constexpr DWORD kIpcWriteTimeoutMs = 250/);
     assert.match(client, /m_running\.store\(false\);/);
-    assert.match(client, /WaitForSingleObject\(writeEvent, kIpcWriteTimeoutMs\)/);
-    assert.match(client, /CancelIoEx\(m_pipe, &ov\)/);
+    assert.match(client, /WaitForMultipleObjects\(4, events, FALSE, timeout\)/);
+    assert.match(client, /CancelIoEx\(hPipe, nullptr\)/);
+    const enqueue = client.slice(client.indexOf('bool IpcClient::sendJsonLine'), client.indexOf('void IpcClient::reportSendError'));
+    assert.match(enqueue, /m_outbound\.size\(\) < kMaxOutboundCommands/);
+    assert.doesNotMatch(enqueue, /WriteFile|WaitFor|GetOverlappedResult/);
+    assert.match(client, /m_workerThread->wait\(\);\s+delete m_workerThread/);
     assert.doesNotMatch(client, /if \(!m_running\.exchange\(false\)\) \{\s*return;/);
 });
 

@@ -3,7 +3,10 @@
 function drawerEdge(bar, requested) {
     if (["left", "right", "top", "bottom"].indexOf(requested) >= 0 && requested !== bar)
         return requested
-    return bar === "top" ? "bottom" : "top"
+    if (bar === "left") return "right"
+    if (bar === "right") return "left"
+    if (bar === "top") return "bottom"
+    return "top"
 }
 
 function insets(bar, size, style, enabled, thickness, requested) {
@@ -14,7 +17,7 @@ function insets(bar, size, style, enabled, thickness, requested) {
     const sides = ["left", "top", "right", "bottom"]
     for (let i = 0; i < sides.length; i++) {
         const s = sides[i]
-        out[s] = s === bar ? size : (!enabled || style === "left_only" ? 0
+        out[s] = s === bar ? size : (!enabled || style === "left_only" || style === "bar_drawer_no_frame" ? 0
                  : (style === "full" || (!opposite && s === d) ? Math.max(4, thickness) : 0))
     }
     return out

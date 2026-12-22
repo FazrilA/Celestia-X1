@@ -140,7 +140,7 @@ QImage extractLiveWindowIcon(HWND hwnd) {
 } // namespace
 
 AppIconProvider::AppIconProvider()
-    : QQuickImageProvider(QQuickImageProvider::Image) {}
+    : QQuickImageProvider(QQuickImageProvider::Image, QQuickImageProvider::ForceAsynchronousImageLoading) {}
 
 QImage AppIconProvider::requestImage(const QString &id, QSize *size, const QSize &requestedSize) {
     const QString decoded = QUrl::fromPercentEncoding(id.toUtf8()).trimmed();

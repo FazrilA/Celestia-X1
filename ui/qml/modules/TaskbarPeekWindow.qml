@@ -49,12 +49,17 @@ Window {
     readonly property int groupListH: isGrouped ? Math.min(114, groupWindows.length * 28 + 8) : 0
     readonly property int mediaBarH: isMediaApp ? 52 : 0
     readonly property int cardH: 192 + groupListH + mediaBarH
+    readonly property real visualX: x - (targetScreen ? targetScreen.virtualX : 0)
+    readonly property real visualY: y - (targetScreen ? targetScreen.virtualY : 0)
 
     screen: targetScreen
     readonly property bool fullscreen: Core.fullscreenActive
     visible: shown && !fullscreen
     onFullscreenChanged: if (fullscreen && shown) hideNow()
-    onClosing: hideNow()
+    onClosing: event => {
+        event.accepted = false
+        hideNow()
+    }
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
 
@@ -134,6 +139,16 @@ Window {
         }
     }
 
+    onCardHChanged: if (shown) {
+        syncPosition()
+        thumbRefreshTimer.restart()
+    }
+
+    Connections {
+        target: Core
+        function onLayoutConfigChanged() { if (peekWin.shown) peekWin.syncPosition() }
+    }
+
     onSelectedIndexChanged: {
         if (shown) thumbRefreshTimer.restart()
     }
@@ -167,7 +182,7 @@ Window {
     StyledRect {
         anchors.fill: parent
         radius: 16
-        color: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.darkMode ? 0.94 : 0.96)
+        color: Theme.surface
         border.width: 1
         border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
 
@@ -208,6 +223,7 @@ Window {
             Text {
                 Layout.fillWidth: true
                 text: peekWin.targetTitle || peekWin.targetExeName
+                textFormat: Text.PlainText
                 font.pixelSize: 11
                 font.bold: true
                 color: Theme.textPrimary
@@ -341,6 +357,7 @@ Window {
                     Text {
                         Layout.fillWidth: true
                         text: modelData.title || modelData.exe_name
+                        textFormat: Text.PlainText
                         font.pixelSize: 10
                         font.bold: isSel
                         color: Theme.textPrimary

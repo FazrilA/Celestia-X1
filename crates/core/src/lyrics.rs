@@ -17,7 +17,9 @@
 
 use crate::http_client::{http_get_detailed, url_encode, HttpFetchResult};
 use celestia_protocol::config_dir;
-use celestia_protocol::ipc::{LyricLineItem, LyricSourceItem, LyricsInfo, MediaInfo};
+use celestia_protocol::ipc::{
+    LyricLineItem, LyricSourceItem, LyricWordItem, LyricsInfo, MediaInfo,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,7 +82,10 @@ pub struct LyricsManager {
     last_artist: String,
     last_title: String,
     last_dur_sec: u64,
+    last_app_id: String,
+    last_app_name: String,
     cache_enabled: bool,
+    whitelist: Vec<String>,
     language_mode: String,
     karaoke_offset_ms: i32,
     karaoke_max_line_ms: u32,
@@ -91,6 +96,7 @@ pub struct LyricsManager {
 impl LyricsManager {
     pub fn start(
         cache_enabled: bool,
+        whitelist: Vec<String>,
         language_mode: String,
         karaoke_offset_ms: i32,
         karaoke_max_line_ms: u32,
@@ -154,7 +160,10 @@ impl LyricsManager {
             last_artist: String::new(),
             last_title: String::new(),
             last_dur_sec: 0,
+            last_app_id: String::new(),
+            last_app_name: String::new(),
             cache_enabled,
+            whitelist,
             language_mode,
             karaoke_offset_ms,
             karaoke_max_line_ms: karaoke_max_line_ms.clamp(1500, 12_000),
@@ -166,17 +175,24 @@ impl LyricsManager {
     pub fn update_settings(
         &mut self,
         cache_enabled: bool,
+        whitelist: Vec<String>,
         language_mode: String,
         karaoke_offset_ms: i32,
         karaoke_max_line_ms: u32,
     ) {
         let lang_changed = self.language_mode != language_mode;
+        let whitelist_changed = self.whitelist != whitelist;
         self.cache_enabled = cache_enabled;
+        self.whitelist = whitelist;
         self.language_mode = language_mode;
         self.karaoke_offset_ms = karaoke_offset_ms.clamp(-3000, 3000);
         self.karaoke_max_line_ms = karaoke_max_line_ms.clamp(1500, 12_000);
-        if lang_changed && !self.last_requested_key.is_empty() {
-            self.force_refresh_current();
+        if !self.last_requested_key.is_empty() {
+            if !self.is_allowed_app(&self.last_app_id, &self.last_app_name) {
+                self.clear_current();
+            } else if lang_changed || whitelist_changed {
+                self.force_refresh_current();
+            }
         }
     }
 
@@ -194,7 +210,9 @@ impl LyricsManager {
     }
 
     pub fn force_refresh_current(&mut self) {
-        if self.last_requested_key.is_empty() {
+        if self.last_requested_key.is_empty()
+            || !self.is_allowed_app(&self.last_app_id, &self.last_app_name)
+        {
             return;
         }
         self.enqueue_fetch(FetchReq {
@@ -207,6 +225,17 @@ impl LyricsManager {
             language_mode: self.language_mode.clone(),
             force_refresh: true,
         });
+    }
+
+    fn clear_current(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.last_requested_key.clear();
+        self.last_artist.clear();
+        self.last_title.clear();
+        self.last_dur_sec = 0;
+        self.last_app_id.clear();
+        self.last_app_name.clear();
+        *self.cache.lock().unwrap() = CachedTrackLyrics::default();
     }
 
     pub fn clear_cache(&mut self) {
@@ -280,7 +309,13 @@ impl LyricsManager {
         let cache_count = self.cache_entries_count;
         let manual_dir_str = self.manual_dir.to_string_lossy().to_string();
 
-        if !media.has_media || media.title.trim().is_empty() {
+        if !media.has_media
+            || media.title.trim().is_empty()
+            || !self.is_allowed_app(&media.app_id, &media.app_name)
+        {
+            if !self.last_requested_key.is_empty() {
+                self.clear_current();
+            }
             return LyricsInfo {
                 manual_dir: manual_dir_str,
                 cache_entries_count: cache_count,
@@ -301,6 +336,8 @@ impl LyricsManager {
             && dur_sec_now > 5
             && self.cache.lock().unwrap().sources.is_empty();
 
+        self.last_app_id.clone_from(&media.app_id);
+        self.last_app_name.clone_from(&media.app_name);
         if track_key != self.last_requested_key || dur_arrived_late {
             self.last_requested_key = track_key.clone();
             self.last_artist = clean_artist.clone();
@@ -363,28 +400,21 @@ impl LyricsManager {
                 break;
             }
         }
-
-        let idx = active_idx.unwrap_or(0);
-        let current_line = active_src.lines[idx].text.clone();
+        active_idx = active_idx.filter(|&i| active_src.lines[i].end_ms.is_none_or(|end| pos < end));
+        let current_line = active_idx
+            .map(|i| active_src.lines[i].text.clone())
+            .unwrap_or_default();
         let next_line = active_src
             .lines
-            .get(idx + 1)
+            .iter()
+            .find(|line| line.time_ms > pos)
             .map(|l| l.text.clone())
             .unwrap_or_default();
 
-        // Smooth karaoke timing bounded by karaoke_max_line_ms (4000ms default, matching YASB!)
-        let max_line_ms = (self.karaoke_max_line_ms as u64).clamp(1500, 12_000);
+        // The duration cap is a fallback only; never compress provider word timestamps.
         let (line_start_ms, line_end_ms, line_progress) = if let Some(i) = active_idx {
-            let start = active_src.lines[i].time_ms;
-            let raw_end = active_src
-                .lines
-                .get(i + 1)
-                .map(|l| l.time_ms)
-                .unwrap_or_else(|| start.saturating_add(max_line_ms));
-            let end = raw_end
-                .min(start.saturating_add(max_line_ms))
-                .max(start.saturating_add(600));
-            let span = end.saturating_sub(start).max(600) as f32;
+            let (start, end) = line_bounds(&active_src.lines, i, self.karaoke_max_line_ms as u64);
+            let span = end.saturating_sub(start).max(1) as f32;
             let prog = ((pos.saturating_sub(start)) as f32 / span).clamp(0.0, 1.0);
             (start, end, prog)
         } else {
@@ -419,6 +449,22 @@ impl LyricsManager {
             lines: active_src.lines.clone(),
         }
     }
+
+    fn is_allowed_app(&self, app_id: &str, app_name: &str) -> bool {
+        self.whitelist
+            .iter()
+            .any(|entry| matches_lyrics_whitelist(entry, app_id, app_name))
+    }
+}
+
+fn line_bounds(lines: &[LyricLineItem], index: usize, fallback_ms: u64) -> (u64, u64) {
+    let line = &lines[index];
+    let end = line
+        .end_ms
+        .or_else(|| line.words.iter().map(|word| word.end_ms).max())
+        .or_else(|| lines.get(index + 1).map(|next| next.time_ms))
+        .unwrap_or_else(|| line.time_ms.saturating_add(fallback_ms));
+    (line.time_ms, end.max(line.time_ms.saturating_add(1)))
 }
 
 fn count_cache_files(cache_dir: &Path) -> u32 {
@@ -451,6 +497,18 @@ fn normalize_key(s: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn matches_lyrics_whitelist(entry: &str, app_id: &str, app_name: &str) -> bool {
+    let entry = entry.trim().to_ascii_lowercase();
+    let clean = entry.strip_suffix(".exe").unwrap_or(&entry);
+    if clean.is_empty() {
+        return false;
+    }
+    let app_id = app_id.to_ascii_lowercase();
+    let app_name = app_name.trim().to_ascii_lowercase();
+    let app_name = app_name.strip_suffix(".exe").unwrap_or(&app_name);
+    app_id.contains(clean) || app_name.contains(clean)
 }
 
 fn strip_title_tags(title: &str) -> String {
@@ -528,13 +586,13 @@ fn find_manual_lrc_file(manual_dir: &Path, artist: &str, title: &str) -> Option<
             for line in raw.trim_start_matches('\u{feff}').lines().take(30) {
                 let l = line.trim();
                 if l.len() > 5
-                    && l[..4].eq_ignore_ascii_case("[ti:")
+                    && l.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("[ti:"))
                     && l.ends_with(']')
                     && ti.is_empty()
                 {
                     ti = l[4..l.len() - 1].trim().to_string();
                 } else if l.len() > 5
-                    && l[..4].eq_ignore_ascii_case("[ar:")
+                    && l.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("[ar:"))
                     && l.ends_with(']')
                     && ar.is_empty()
                 {
@@ -694,8 +752,7 @@ fn fetch_all_sources(
     if let Some(manual_path) = find_manual_lrc_file(manual_dir, &req.artist, &req.title) {
         has_manual_file = true;
         if let Ok(raw) = fs::read_to_string(&manual_path) {
-            let decoded = html_unescape(raw.trim_start_matches('\u{feff}'));
-            let lines = parse_lrc(&decoded);
+            let lines = parse_lrc(raw.trim_start_matches('\u{feff}'));
             if !lines.is_empty() {
                 info!("Loaded manual lyrics from {}", manual_path.display());
                 sources.insert(
@@ -786,6 +843,16 @@ fn fetch_all_sources(
                 } else {
                     format!("{rstem_c} [{pid_s}_{lang_mode}].lrc")
                 };
+                let legacy_cache_file = cdir.join(&cache_name);
+                // Keep old line-only caches usable while refreshing rich providers' word timing.
+                let cache_name = if matches!(
+                    pid_s.as_str(),
+                    "portato" | "unison" | "binilyrics" | "better_lyrics"
+                ) {
+                    cache_name.replace("].lrc", "_timed_v1].lrc")
+                } else {
+                    cache_name
+                };
                 let cache_file = cdir.join(cache_name);
 
                 if force {
@@ -806,6 +873,26 @@ fn fetch_all_sources(
                             });
                         } else {
                             let _ = fs::remove_file(&cache_file);
+                        }
+                    }
+                    if legacy_cache_file != cache_file {
+                        if let Ok(raw) = fs::read_to_string(&legacy_cache_file) {
+                            let lines = parse_lrc(&raw);
+                            if validate_lyrics_lines(&lines) {
+                                publish_source(
+                                    &cache_c,
+                                    &generation_c,
+                                    req_generation,
+                                    &track_key,
+                                    SourceLyrics {
+                                        id: pid_s.clone(),
+                                        label: lbl_s.clone(),
+                                        origin: "cache".into(),
+                                        lines,
+                                    },
+                                    &notify_c,
+                                );
+                            }
                         }
                     }
                     if is_recent_miss(&cdir, &pid_s, &art, &tit) {
@@ -847,14 +934,13 @@ fn fetch_all_sources(
                 match res {
                     ProviderFetch::Found(raw_lrc) => {
                         backoff_c.lock().unwrap().remove(&pid_s);
-                        let decoded = html_unescape(&raw_lrc);
-                        let lines = parse_lrc(&decoded);
+                        let lines = parse_lrc(&raw_lrc);
                         if validate_lyrics_lines(&lines) {
                             if cache_on {
-                                let with_meta = if decoded.contains("[ti:") {
-                                    decoded.clone()
+                                let with_meta = if raw_lrc.contains("[ti:") {
+                                    raw_lrc.clone()
                                 } else {
-                                    format!("[ti:{tit}]\n[ar:{art}]\n{decoded}")
+                                    format!("[ti:{tit}]\n[ar:{art}]\n{raw_lrc}")
                                 };
                                 let _ = fs::write(&cache_file, &with_meta);
                                 clear_miss(&cdir, &pid_s, &art, &tit);
@@ -1381,7 +1467,7 @@ fn qrc_to_lrc(payload: &str, title: &str, artist: &str) -> Option<String> {
     let artist_key = normalize_key(artist);
 
     let mut out = String::new();
-    for (line_idx, raw_line) in decoded.lines().enumerate() {
+    for raw_line in decoded.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || is_lrc_id_tag(trimmed) {
             continue;
@@ -1394,33 +1480,38 @@ fn qrc_to_lrc(payload: &str, title: &str, artist: &str) -> Option<String> {
             continue;
         };
         let header = &trimmed[1..end_b];
-        let Some((start_s, _dur_s)) = header.split_once(',') else {
+        let Some((start_s, dur_s)) = header.split_once(',') else {
             continue;
         };
         let Ok(start_ms) = start_s.trim().parse::<u64>() else {
             continue;
         };
         let body = &trimmed[end_b + 1..];
-        let clean_text = strip_qrc_word_timings(body);
+        let enhanced = qrc_inline_words(body);
+        let (clean_text, _, _) = parse_inline_words(&enhanced, true);
         if clean_text.is_empty() {
             continue;
         }
         // Skip first-line "Title - Artist" QRC metadata header
-        if line_idx == 0 {
-            let norm = normalize_key(&clean_text);
-            if (!title_key.is_empty() && norm.contains(&title_key))
-                || (!artist_key.is_empty() && norm.contains(&artist_key))
-            {
-                continue;
-            }
+        if start_ms == 0
+            && !title_key.is_empty()
+            && !artist_key.is_empty()
+            && normalize_key(&clean_text) == format!("{title_key} - {artist_key}")
+        {
+            continue;
         }
-        let mins = start_ms / 60_000;
-        let secs = (start_ms % 60_000) / 1000;
-        let cs = (start_ms % 1000) / 10;
-        out.push_str(&format!(
-            "[{:02}:{:02}.{:02}]{}\n",
-            mins, secs, cs, clean_text
-        ));
+        out.push_str(&format!("[{}][words:paired]", format_lrc_stamp(start_ms)));
+        if let Some(end) = dur_s
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|dur| start_ms.checked_add(dur))
+            .filter(|end| *end > start_ms)
+        {
+            out.push_str(&format!("[end:{end}]"));
+        }
+        out.push_str(&enhanced);
+        out.push('\n');
     }
 
     if out.is_empty() {
@@ -1436,56 +1527,61 @@ fn extract_qrc_original_content(payload: &str) -> Option<String> {
     let mut fallback: Option<String> = None;
     while let Some(pos) = rest.find("<Lyric_") {
         rest = &rest[pos + 7..];
-        let Some(tag_end) = rest.find("/>").or_else(|| rest.find('>')) else {
+        let Some(tag_end) = xml_tag_end(rest) else {
             break;
         };
         let tag_body = &rest[..tag_end];
         rest = &rest[tag_end + 1..];
 
-        let is_orig = tag_body.contains("LyricType=\"1\"") || tag_body.starts_with("1 ");
-        if let Some(c_pos) = tag_body.find("LyricContent=\"") {
-            let c_rest = &tag_body[c_pos + 14..];
-            if let Some(c_end) = c_rest.find('"') {
-                let content = c_rest[..c_end].to_string();
-                if is_orig {
-                    return Some(content);
-                }
-                if fallback.is_none() {
-                    fallback = Some(content);
-                }
+        let is_orig = xml_attr(tag_body, "LyricType") == Some("1") || tag_body.starts_with("1 ");
+        if let Some(content) = xml_attr(tag_body, "LyricContent") {
+            if is_orig {
+                return Some(content.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(content.to_string());
             }
         }
     }
     fallback
 }
 
-fn strip_qrc_word_timings(s: &str) -> String {
-    // Strip `(1234,567)` word timing tokens while preserving all original text & spaces
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'(' {
-            if let Some(close_rel) = s[i + 1..].find(')') {
-                let inside = &s[i + 1..i + 1 + close_rel];
-                if inside.contains(',')
-                    && inside
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || b == b',' || b == b'-')
-                {
-                    i += close_rel + 2;
-                    continue;
-                }
-            }
-        }
-        if let Some(ch) = s[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
+fn format_lrc_stamp(ms: u64) -> String {
+    format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+}
+
+fn lrc_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn qrc_inline_words(body: &str) -> String {
+    let mut out = String::new();
+    let mut cursor = 0;
+    let mut scan = 0;
+    while let Some(open) = body[scan..].find('(').map(|i| scan + i) {
+        let timing = body[open + 1..].find(')').and_then(|close| {
+            let (start, duration) = body[open + 1..open + close + 1].split_once(',')?;
+            let start = start.parse::<u64>().ok()?;
+            let end = start.checked_add(duration.parse::<u64>().ok()?)?;
+            Some((start, end, open + close + 2))
+        });
+        if let Some((start, end, after)) = timing {
+            out.push_str(&format!(
+                "<{}>{}<{}>",
+                format_lrc_stamp(start),
+                lrc_escape(&body[cursor..open]),
+                format_lrc_stamp(end)
+            ));
+            cursor = after;
+            scan = after;
         } else {
-            break;
+            scan = open + 1;
         }
     }
-    out.trim().to_string()
+    out.push_str(&lrc_escape(&body[cursor..]));
+    out
 }
 
 /// Role-aware TTML `<p begin="...">...</p>` -> LRC parser!
@@ -1497,117 +1593,194 @@ fn strip_qrc_word_timings(s: &str) -> String {
 fn ttml_to_lrc(ttml: &str, language_mode: &str) -> Option<String> {
     let mut out = String::new();
     let mut rest = ttml;
-
-    while let Some(p_idx) = rest.find("<p ") {
-        rest = &rest[p_idx + 3..];
-        let Some(tag_end) = rest.find('>') else {
-            break;
-        };
-        let attrs = &rest[..tag_end];
-        rest = &rest[tag_end + 1..];
-        let Some(close_idx) = rest.find("</p>") else {
-            break;
-        };
-        let inner = &rest[..close_idx];
-        rest = &rest[close_idx + 4..];
-
-        let Some(b_pos) = attrs.find("begin=\"") else {
-            continue;
-        };
-        let b_rest = &attrs[b_pos + 7..];
-        let Some(b_end) = b_rest.find('"') else {
-            continue;
-        };
-        let Some(ms) = parse_ttml_clock_ms(&b_rest[..b_end]) else {
-            continue;
-        };
-
-        let mut orig_parts = Vec::new();
-        let mut roma_parts = Vec::new();
-        let mut trans_parts = Vec::new();
-
-        let mut scan = inner;
-        let mut found_spans = false;
-        while let Some(s_pos) = scan.find("<span") {
-            let before = strip_xml_tags(&scan[..s_pos]);
-            if !before.is_empty()
-                && !orig_parts.is_empty()
-                && before.chars().all(|c| c.is_whitespace())
-            {
-                orig_parts.push(before);
-            }
-            scan = &scan[s_pos + 5..];
-            let Some(s_end) = scan.find('>') else {
-                break;
-            };
-            let s_attrs = &scan[..s_end];
-            scan = &scan[s_end + 1..];
-            let Some(sc_end) = scan.find("</span>") else {
-                break;
-            };
-            let s_body = html_unescape(&strip_xml_tags(&scan[..sc_end]));
-            scan = &scan[sc_end + 7..];
-            found_spans = true;
-
-            if s_body.is_empty() {
-                continue;
-            }
-            if s_attrs.contains("x-transliteration") {
-                roma_parts.push(s_body);
-            } else if s_attrs.contains("x-translation") {
-                trans_parts.push(s_body);
-            } else if s_attrs.contains("x-bg") {
-                continue;
-            } else {
-                orig_parts.push(s_body);
+    let mut line_start = None;
+    let mut line_end = None;
+    let mut streams: [Vec<(String, Option<(u64, u64)>)>; 3] = Default::default();
+    let mut spans: Vec<(usize, Option<(u64, u64)>)> = Vec::new();
+    while let Some(open) = rest.find('<') {
+        if line_start.is_some() {
+            let (role, timing) = spans.last().copied().unwrap_or((0, None));
+            if role < 3 {
+                let stream = &mut streams[role];
+                let mut text = String::new();
+                let mut space = stream.last().is_some_and(|(text, _)| text.ends_with(' '));
+                for ch in html_unescape(&rest[..open]).chars() {
+                    let is_space = matches!(ch, ' ' | '\r' | '\n' | '\t');
+                    if !is_space || !space {
+                        text.push(if is_space { ' ' } else { ch });
+                    }
+                    space = is_space;
+                }
+                if !text.is_empty() {
+                    if let Some((previous, _)) = stream.last_mut().filter(|(_, t)| *t == timing) {
+                        previous.push_str(&text);
+                    } else {
+                        stream.push((text, timing));
+                    }
+                }
             }
         }
-
-        let orig_text = if found_spans && !orig_parts.is_empty() {
-            orig_parts.join("").trim().to_string()
-        } else {
-            html_unescape(&strip_xml_tags(inner))
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
+        rest = &rest[open + 1..];
+        let Some(close) = xml_tag_end(rest) else {
+            break;
         };
-        let roma_text = roma_parts.join(" ").trim().to_string();
-        let trans_text = trans_parts.join(" ").trim().to_string();
-
-        let final_line = match language_mode {
-            "romanized" if !roma_text.is_empty() => roma_text,
-            "translation" if !trans_text.is_empty() => trans_text,
-            "original_translation" if !trans_text.is_empty() && !orig_text.is_empty() => {
-                format!("{orig_text}  ({trans_text})")
+        let tag = &rest[..close];
+        rest = &rest[close + 1..];
+        let closing = tag.starts_with('/');
+        let name = tag
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .rsplit(':')
+            .next()
+            .unwrap_or("");
+        match (name, closing) {
+            ("p", false) => {
+                line_start = xml_attr(tag, "begin").and_then(parse_ttml_clock_ms);
+                line_end = xml_attr(tag, "end")
+                    .and_then(parse_ttml_clock_ms)
+                    .or_else(|| {
+                        line_start?.checked_add(xml_attr(tag, "dur").and_then(parse_ttml_clock_ms)?)
+                    });
+                streams = Default::default();
+                spans.clear();
             }
-            _ => orig_text,
-        };
-
-        if final_line.trim().is_empty() {
-            continue;
+            ("span", false) if line_start.is_some() && !tag.ends_with('/') => {
+                let (parent_role, inherited) = spans.last().copied().unwrap_or((0, None));
+                let role = if parent_role == 3 {
+                    3
+                } else {
+                    match xml_attr(tag, "role") {
+                        Some("x-transliteration") => 1,
+                        Some("x-translation") => 2,
+                        Some("x-bg") => 3,
+                        _ => parent_role,
+                    }
+                };
+                let start = xml_attr(tag, "begin").and_then(parse_ttml_clock_ms);
+                let timing = if let Some(start) = start {
+                    let end = xml_attr(tag, "end")
+                        .and_then(parse_ttml_clock_ms)
+                        .or_else(|| {
+                            start.checked_add(xml_attr(tag, "dur").and_then(parse_ttml_clock_ms)?)
+                        })
+                        .or_else(|| inherited.map(|(_, end)| end))
+                        .or(line_end)
+                        .filter(|end| *end >= start)
+                        .unwrap_or(start);
+                    Some((start, end))
+                } else {
+                    inherited
+                };
+                spans.push((role, timing));
+            }
+            ("span", true) => {
+                spans.pop();
+            }
+            ("br", false) if line_start.is_some() => {
+                let role = spans.last().map_or(0, |span| span.0);
+                if role < 3 {
+                    streams[role].push((" ".into(), None));
+                }
+            }
+            ("p", true) => {
+                let Some(start) = line_start.take() else {
+                    continue;
+                };
+                let enhanced: Vec<String> = streams
+                    .iter()
+                    .map(|runs| {
+                        runs.iter()
+                            .map(|(text, timing)| match timing {
+                                Some((start, end)) => format!(
+                                    "<{}>{}<{}>",
+                                    format_lrc_stamp(*start),
+                                    lrc_escape(text),
+                                    format_lrc_stamp(*end)
+                                ),
+                                None => lrc_escape(text),
+                            })
+                            .collect::<String>()
+                    })
+                    .collect();
+                let plain: Vec<String> = enhanced
+                    .iter()
+                    .map(|line| parse_inline_words(line, true).0)
+                    .collect();
+                let line = match language_mode {
+                    "romanized" if !plain[1].is_empty() => enhanced[1].clone(),
+                    "translation" if !plain[2].is_empty() => enhanced[2].clone(),
+                    "original_translation" if !plain[0].is_empty() && !plain[2].is_empty() => {
+                        // Independent language tracks fall back to line sync, never guessed word times.
+                        lrc_escape(&format!("{}  ({})", plain[0], plain[2]))
+                    }
+                    _ => enhanced[0].clone(),
+                };
+                if parse_inline_words(&line, true).0.is_empty() {
+                    continue;
+                }
+                out.push_str(&format!("[{}][words:paired]", format_lrc_stamp(start)));
+                if let Some(end) = line_end.filter(|end| *end > start) {
+                    out.push_str(&format!("[end:{end}]"));
+                }
+                out.push_str(&line);
+                out.push('\n');
+            }
+            _ => {}
         }
-        let mins = ms / 60_000;
-        let secs = (ms % 60_000) / 1000;
-        let cs = (ms % 1000) / 10;
-        out.push_str(&format!(
-            "[{:02}:{:02}.{:02}]{}\n",
-            mins,
-            secs,
-            cs,
-            final_line.trim()
-        ));
     }
+    (!out.is_empty()).then_some(out)
+}
 
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
+fn xml_tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, ch) in tag.char_indices() {
+        match (quote, ch) {
+            (None, '\'' | '"') => quote = Some(ch),
+            (Some(q), c) if q == c => quote = None,
+            (None, '>') => return Some(index),
+            _ => {}
+        }
     }
+    None
+}
+
+fn xml_attr<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
+    let mut rest = tag;
+    while let Some(equal) = rest.find('=') {
+        let name = rest[..equal]
+            .split_whitespace()
+            .last()?
+            .rsplit(':')
+            .next()?;
+        rest = rest[equal + 1..].trim_start();
+        let quote = rest.chars().next().filter(|ch| matches!(ch, '\'' | '"'))?;
+        rest = &rest[1..];
+        let end = rest.find(quote)?;
+        if name == attribute {
+            return Some(&rest[..end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    None
 }
 
 fn parse_ttml_clock_ms(s: &str) -> Option<u64> {
-    let t = s.trim().trim_end_matches('s');
+    let s = s.trim();
+    if let Some(ms) = s.strip_suffix("ms") {
+        let ms = ms.parse::<f64>().ok()?;
+        return (ms.is_finite() && ms >= 0.0 && ms < u64::MAX as f64).then_some(ms.round() as u64);
+    }
+    let t = s.trim_end_matches('s');
     let parts: Vec<&str> = t.split(':').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+    {
+        return None;
+    }
     let secs_f: f64 = match parts.len() {
         1 => parts[0].parse().ok()?,
         2 => parts[0].parse::<f64>().ok()? * 60.0 + parts[1].parse::<f64>().ok()?,
@@ -1618,24 +1791,11 @@ fn parse_ttml_clock_ms(s: &str) -> Option<u64> {
         }
         _ => return None,
     };
-    Some((secs_f.max(0.0) * 1000.0).round() as u64)
+    (secs_f.is_finite() && secs_f >= 0.0 && secs_f * 1000.0 < u64::MAX as f64)
+        .then_some((secs_f * 1000.0).round() as u64)
 }
 
-fn strip_xml_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Complete HTML/XML entity decoder (named + decimal `&#NNN;` + hex `&#xHHH;`).
+/// XML named entities, NBSP, and decimal/hex numeric character references.
 fn html_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -1650,7 +1810,7 @@ fn html_unescape(s: &str) -> String {
                 "gt" => Some('>'),
                 "quot" => Some('"'),
                 "apos" => Some('\''),
-                "nbsp" => Some(' '),
+                "nbsp" => Some('\u{00a0}'),
                 _ if ent.starts_with("#x") || ent.starts_with("#X") => {
                     u32::from_str_radix(&ent[2..], 16)
                         .ok()
@@ -1684,18 +1844,103 @@ fn is_lrc_id_tag(line: &str) -> bool {
     )
 }
 
-fn strip_inline_stamps(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_angle = false;
-    for ch in text.chars() {
-        match ch {
-            '<' => in_angle = true,
-            '>' => in_angle = false,
-            _ if !in_angle => out.push(ch),
-            _ => {}
+fn parse_lrc_stamp(stamp: &str) -> Option<u64> {
+    let (minutes, seconds) = stamp.split_once(':')?;
+    if minutes.is_empty() || !minutes.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
+    if seconds.is_empty()
+        || !seconds.bytes().all(|b| b.is_ascii_digit())
+        || fraction.len() > 3
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let seconds = seconds.parse::<u64>().ok()?;
+    if seconds >= 60 {
+        return None;
+    }
+    let millis = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u64>().ok()? * 10u64.pow(3 - fraction.len() as u32)
+    };
+    minutes
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(60_000)?
+        .checked_add(seconds * 1000)?
+        .checked_add(millis)
+}
+
+fn parse_inline_words(raw: &str, paired: bool) -> (String, Vec<LyricWordItem>, Option<u64>) {
+    let mut text = String::new();
+    let mut markers = Vec::new();
+    let mut rest = raw;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&html_unescape(&rest[..open]));
+        rest = &rest[open..];
+        if let Some(close) = rest.find('>') {
+            if let Some(ms) = parse_lrc_stamp(&rest[1..close]) {
+                markers.push((ms, text.len()));
+                rest = &rest[close + 1..];
+                continue;
+            }
+        }
+        // Only a numeric enhanced-LRC timestamp is markup, never a lyric's literal <...>.
+        text.push('<');
+        rest = &rest[1..];
+    }
+    text.push_str(&html_unescape(rest));
+    let leading_bytes = text.len() - text.trim_start().len();
+    let make_word = |start_ms, end_ms, from: usize, to: usize| {
+        let raw_word = &text[from..to];
+        let word = raw_word.trim();
+        if word.is_empty() || end_ms < start_ms {
+            return None;
+        }
+        let start_byte = from + raw_word.len() - raw_word.trim_start().len();
+        let start_utf16 =
+            u32::try_from(text[leading_bytes..start_byte].encode_utf16().count()).ok()?;
+        let end_utf16 =
+            start_utf16.checked_add(u32::try_from(word.encode_utf16().count()).ok()?)?;
+        Some(LyricWordItem {
+            start_ms,
+            end_ms,
+            text: word.to_string(),
+            start_utf16: Some(start_utf16),
+            end_utf16: Some(end_utf16),
+        })
+    };
+    let mut words: Vec<LyricWordItem> = markers
+        .windows(2)
+        .enumerate()
+        .filter_map(|(index, pair)| {
+            // QRC/TTML cache pairs distinguish untimed text from an actual timed word in a gap.
+            if paired && index % 2 != 0 {
+                return None;
+            }
+            make_word(pair[0].0, pair[1].0, pair[0].1, pair[1].1)
+        })
+        .collect();
+    let end_ms = markers
+        .last()
+        .filter(|(_, offset)| text[*offset..].trim().is_empty())
+        .map(|(ms, _)| *ms)
+        // A start-only cue cannot end its line just before that cue can be displayed.
+        .filter(|end| {
+            !words
+                .last()
+                .is_some_and(|word| word.start_ms == *end && word.end_ms == *end)
+        });
+    if let Some((start, offset)) = markers.last().filter(|_| !paired) {
+        if let Some(word) = make_word(*start, *start, *offset, text.len()) {
+            // A final start-only enhanced-LRC word is an instant cue, not a guessed duration.
+            words.push(word);
         }
     }
-    out.trim().to_string()
+    (text.trim().to_string(), words, end_ms)
 }
 
 fn parse_lrc(raw: &str) -> Vec<LyricLineItem> {
@@ -1706,29 +1951,57 @@ fn parse_lrc(raw: &str) -> Vec<LyricLineItem> {
             continue;
         }
         let mut stamps = Vec::new();
+        let mut explicit_end = None;
+        let mut paired_words = false;
         while trimmed.starts_with('[') {
             let Some(close_idx) = trimmed.find(']') else {
                 break;
             };
             let stamp = &trimmed[1..close_idx];
-            trimmed = &trimmed[close_idx + 1..];
-            if let Some((min_s, sec_s)) = stamp.split_once(':') {
-                if let (Ok(mins), Ok(secs)) = (min_s.parse::<u64>(), sec_s.parse::<f64>()) {
-                    stamps.push(mins * 60_000 + (secs * 1000.0).round() as u64);
+            if let Some(ms) = parse_lrc_stamp(stamp) {
+                stamps.push(ms);
+            } else if !stamps.is_empty() && stamp == "words:paired" {
+                paired_words = true;
+            } else if !stamps.is_empty() && stamp.starts_with("end:") {
+                explicit_end = stamp[4..].parse::<u64>().ok();
+                if explicit_end.is_none() {
+                    break;
                 }
+            } else {
+                break;
             }
+            trimmed = &trimmed[close_idx + 1..];
         }
         if stamps.is_empty() {
             continue;
         }
-        let text = strip_inline_stamps(trimmed);
-        if text.is_empty() {
-            continue;
-        }
+        let (text, words, terminal_end) = parse_inline_words(trimmed, paired_words);
+        let original_start = stamps[0];
         for time_ms in stamps {
+            let shift = |ms: u64| {
+                if time_ms >= original_start {
+                    ms.saturating_add(time_ms - original_start)
+                } else {
+                    ms.saturating_sub(original_start - time_ms)
+                }
+            };
             lines.push(LyricLineItem {
                 time_ms,
                 text: text.clone(),
+                words: words
+                    .iter()
+                    .map(|word| LyricWordItem {
+                        start_ms: shift(word.start_ms),
+                        end_ms: shift(word.end_ms),
+                        text: word.text.clone(),
+                        start_utf16: word.start_utf16,
+                        end_utf16: word.end_utf16,
+                    })
+                    .collect(),
+                end_ms: explicit_end
+                    .or(terminal_end)
+                    .map(shift)
+                    .filter(|end| *end > time_ms),
             });
         }
     }
@@ -1758,6 +2031,449 @@ fn validate_lyrics_lines(lines: &[LyricLineItem]) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn lrc_preserves_unicode_and_literal_symbols_and_only_consumes_real_timestamps() {
+        let text =
+            "[Chorus] <b> <3 & e\u{301} \u{1f469}\u{200d}\u{1f680} \u{266a} \u{304b}\u{3099}";
+        let lines = parse_lrc(&format!(
+            "[00:01.007]{text}\n[00:02.000]A &amp; B &lt;3 &nbsp; &#x1F3B5;\n[00:03.000]"
+        ));
+        assert_eq!(lines[0].text, text);
+        assert_eq!(lines[0].time_ms, 1007);
+        assert!(lines[0].words.is_empty());
+        assert_eq!(lines[1].text, "A & B <3 \u{a0} \u{1f3b5}");
+        assert!(lines[2].text.is_empty());
+        assert!(
+            parse_lrc("[00:NaN]bad\n[00:-1]bad\n[00:60]bad\n[99999999999999999999:01]bad")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn enhanced_lrc_keeps_word_gaps_precision_and_repeated_line_offsets() {
+        let lines = parse_lrc("[00:01.000][00:10.000]<00:01.123>e\u{301} &lt;3 <00:01.456><00:02.100>\u{1f469}\u{200d}\u{1f680}<00:03.789>");
+        assert_eq!(lines[0].text, "e\u{301} <3 \u{1f469}\u{200d}\u{1f680}");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(
+            (lines[0].words[0].start_ms, lines[0].words[0].end_ms),
+            (1123, 1456)
+        );
+        assert_eq!(
+            (lines[0].words[1].start_ms, lines[0].words[1].end_ms),
+            (2100, 3789)
+        );
+        assert_eq!(lines[0].end_ms, Some(3789));
+        assert_eq!(lines[1].end_ms, Some(12789));
+        assert_eq!(lines[1].words[0].start_ms, 10123);
+        let start_only = parse_lrc("[00:01]<00:01>first <00:02>last\n[00:05]next");
+        assert_eq!(start_only[0].words[1].text, "last");
+        assert_eq!(
+            (
+                start_only[0].words[1].start_ms,
+                start_only[0].words[1].end_ms
+            ),
+            (2000, 2000)
+        );
+    }
+
+    #[test]
+    fn qrc_retains_absolute_word_durations_and_literal_parentheses() {
+        let raw = "<Lyric_2 LyricType='2' LyricContent='[1000,2000]roman(1000,200)'/><Lyric_1 LyricType='1' LyricContent='[1000,9000]e\u{301} &amp; (hey)(1123,333) \u{1f469}\u{200d}\u{1f680} &lt;3(6000,2500)'/>";
+        let converted = qrc_to_lrc(raw, "song", "artist").unwrap();
+        let lines = parse_lrc(&converted);
+        assert_eq!(
+            lines[0].text,
+            "e\u{301} & (hey) \u{1f469}\u{200d}\u{1f680} <3"
+        );
+        assert_eq!(lines[0].end_ms, Some(10000));
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(
+            (lines[0].words[0].start_ms, lines[0].words[0].end_ms),
+            (1123, 1456)
+        );
+        assert_eq!(
+            (lines[0].words[1].start_ms, lines[0].words[1].end_ms),
+            (6000, 8500)
+        );
+        assert_eq!(line_bounds(&lines, 0, 4000), (1000, 10000));
+        assert_eq!(parse_lrc(&converted), lines); // The on-disk enhanced-LRC form loses no timing.
+    }
+
+    #[test]
+    fn ttml_preserves_nested_timing_roles_spaces_and_entities() {
+        let raw = r#"<tt:tt xmlns:tt='http://www.w3.org/ns/ttml'><tt:body><tt:p begin='1s' end='12s'>
+            &lt;3 <tt:span begin='1.123s' end='1.456s'>e&#x301;</tt:span> middle <tt:span begin='6s' dur='2500ms'><tt:span>&#x1F469;&#x200D;&#x1F680;</tt:span> &amp; you</tt:span>
+            <tt:span ttm:role='x-bg'><tt:span begin='2s' end='3s'>background</tt:span></tt:span><tt:span ttm:role='x-transliteration'>roma</tt:span><tt:span ttm:role='x-translation'>translated</tt:span>
+            </tt:p></tt:body></tt:tt>"#;
+        let lines = parse_lrc(&ttml_to_lrc(raw, "original").unwrap());
+        assert_eq!(
+            lines[0].text,
+            "<3 e\u{301} middle \u{1f469}\u{200d}\u{1f680} & you"
+        );
+        assert_eq!(lines[0].end_ms, Some(12000));
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].text, "e\u{301}");
+        assert_eq!(
+            (lines[0].words[1].start_ms, lines[0].words[1].end_ms),
+            (6000, 8500)
+        );
+        let romanized = parse_lrc(&ttml_to_lrc(raw, "romanized").unwrap());
+        assert_eq!(romanized[0].text, "roma");
+        assert!(romanized[0].words.is_empty());
+        assert_eq!(
+            parse_lrc(&ttml_to_lrc(raw, "translation").unwrap())[0].text,
+            "translated"
+        );
+        let combined = parse_lrc(&ttml_to_lrc(raw, "original_translation").unwrap());
+        assert!(combined[0].text.ends_with("(translated)"));
+        assert!(combined[0].words.is_empty());
+        assert_eq!(parse_ttml_clock_ms("NaN"), None);
+        assert_eq!(parse_ttml_clock_ms("-1:61"), None);
+    }
+
+    #[test]
+    fn ttml_word_ranges_survive_cache_and_protocol_with_repeated_unicode_prefixes() {
+        for (prefix, word, start, end) in [
+            ("la ", "la", 3, 5),
+            (
+                "\u{1f469}\u{200d}\u{1f680} & e\u{301} la ",
+                "e\u{301} la",
+                14,
+                19,
+            ),
+        ] {
+            let raw = format!(
+                "<p begin='1s' end='9s'>  {}<span begin='5s' end='6s'>{word}</span>  </p>",
+                lrc_escape(prefix)
+            );
+            let cached_raw = ttml_to_lrc(&raw, "original").unwrap();
+            let lines = parse_lrc(&cached_raw);
+            assert_eq!(lines[0].text, format!("{prefix}{word}"));
+            assert_eq!(lines[0].words.len(), 1);
+            let timed = &lines[0].words[0];
+            assert_eq!(
+                (timed.start_utf16, timed.end_utf16),
+                (Some(start), Some(end))
+            );
+            assert_eq!((timed.start_ms, timed.end_ms), (5000, 6000));
+            let utf16: Vec<u16> = lines[0].text.encode_utf16().collect();
+            assert_eq!(
+                String::from_utf16(&utf16[start as usize..end as usize]).unwrap(),
+                word
+            );
+            let restored: Vec<LyricLineItem> =
+                serde_json::from_str(&serde_json::to_string(&lines).unwrap()).unwrap();
+            assert_eq!(restored, lines);
+        }
+    }
+
+    #[test]
+    fn ttml_begin_only_words_keep_real_start_and_inherited_end_or_instant_cue() {
+        for (raw, expected_end, line_end) in [
+            ("<p begin='1s' end='9s'><span begin='5s'>late</span></p>", 9000, Some(9000)),
+            ("<p begin='1s'><span begin='5s'>late</span></p>", 5000, None),
+            ("<p begin='1s' end='9s'><span begin='2s' end='7s'><span begin='5s'>late</span></span></p>", 7000, Some(9000)),
+        ] {
+            let cached_raw = ttml_to_lrc(raw, "original").unwrap();
+            let lines = parse_lrc(&cached_raw);
+            assert_eq!(lines[0].text, "late");
+            assert_eq!(lines[0].words.len(), 1);
+            assert_eq!(lines[0].end_ms, line_end);
+            let word = &lines[0].words[0];
+            assert_eq!((word.start_ms, word.end_ms), (5000, expected_end));
+            assert_eq!((word.start_utf16, word.end_utf16), (Some(0), Some(4)));
+            let restored: Vec<LyricLineItem> = serde_json::from_str(&serde_json::to_string(&lines).unwrap()).unwrap();
+            assert_eq!(restored, lines);
+        }
+    }
+
+    #[test]
+    fn legacy_rich_caches_remain_available_without_network_and_timed_cache_supersedes_them() {
+        let directory = std::env::temp_dir().join(format!(
+            "celestia-lyrics-legacy-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let legacy = "[00:01]legacy first\n[00:05]legacy second";
+        for provider in ["portato", "unison", "binilyrics", "better_lyrics"] {
+            fs::write(
+                directory.join(format!("artist - song [{provider}].lrc")),
+                legacy,
+            )
+            .unwrap();
+        }
+        // Every provider is paused before calling the real cache-loading path: no network is used.
+        let backoff = Arc::new(Mutex::new(
+            [
+                "portato",
+                "unison",
+                "lrclib",
+                "qqmusic",
+                "binilyrics",
+                "better_lyrics",
+                "legato",
+            ]
+            .into_iter()
+            .map(|id| {
+                (
+                    id.to_string(),
+                    BackoffState {
+                        until: Some(Instant::now() + Duration::from_secs(3600)),
+                        fails: 0,
+                    },
+                )
+            })
+            .collect(),
+        ));
+        let req = FetchReq {
+            generation: 1,
+            track_key: "artist|song".into(),
+            artist: "artist".into(),
+            title: "song".into(),
+            dur_sec: 120,
+            cache_enabled: true,
+            language_mode: "original".into(),
+            force_refresh: false,
+        };
+        let cache = Arc::new(Mutex::new(CachedTrackLyrics::default()));
+        let generation = Arc::new(AtomicU64::new(1));
+        let (notify, _updates) = mpsc::channel();
+        fetch_all_sources(
+            &directory,
+            &directory.join("manual"),
+            &backoff,
+            &req,
+            &cache,
+            &generation,
+            &notify,
+        );
+        let cached = cache.lock().unwrap().clone();
+        assert_eq!(cached.sources.len(), 4);
+        for source in &cached.sources {
+            assert_eq!(source.origin, "cache");
+            assert_eq!(source.lines[0].text, "legacy first");
+            assert!(source.lines.iter().all(|line| line.words.is_empty()));
+            assert_eq!(
+                fs::read_to_string(directory.join(format!("artist - song [{}].lrc", source.id)))
+                    .unwrap(),
+                legacy
+            );
+        }
+        let fresh = ttml_to_lrc("<p begin='1s' end='9s'>la <span begin='5s'>la</span></p><p begin='10s' end='12s'>next</p>", "original").unwrap();
+        fs::write(
+            directory.join("artist - song [portato_timed_v1].lrc"),
+            fresh,
+        )
+        .unwrap();
+        fetch_all_sources(
+            &directory,
+            &directory.join("manual"),
+            &backoff,
+            &req,
+            &cache,
+            &generation,
+            &notify,
+        );
+        let upgraded = cache.lock().unwrap().clone();
+        assert_eq!(upgraded.sources.len(), 4);
+        assert_eq!(upgraded.sources[0].id, "portato");
+        assert_eq!(upgraded.sources[0].lines[0].text, "la la");
+        assert_eq!(upgraded.sources[0].lines[0].words[0].start_utf16, Some(3));
+        assert!(backoff
+            .lock()
+            .unwrap()
+            .values()
+            .all(|state| state.fails == 0));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn manual_metadata_scan_does_not_slice_through_a_unicode_lyric() {
+        let directory = std::env::temp_dir().join(format!(
+            "celestia-lyrics-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let file = directory.join("unrelated-name.lrc");
+        fs::write(
+            &file,
+            "\u{00e9}\u{1f469}\u{200d}\u{1f680}\n[ti:song]\n[ar:artist]\n[00:01]line",
+        )
+        .unwrap();
+        let result = find_manual_lrc_file(&directory, "artist", "song");
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&directory).unwrap();
+        assert_eq!(result, Some(file));
+    }
+
+    #[test]
+    fn resolve_respects_real_ends_gaps_seeks_and_offset_without_compressing_words() {
+        let (mut mgr, requests) = manager_without_worker();
+        let mut media = MediaInfo {
+            has_media: true,
+            is_playing: true,
+            title: "song".into(),
+            artist: "artist".into(),
+            app_id: "spotify.exe".into(),
+            position_ms: 2500,
+            ..MediaInfo::default()
+        };
+        mgr.resolve(&media);
+        let request = requests.try_recv().unwrap();
+        *mgr.cache.lock().unwrap() = CachedTrackLyrics {
+            track_key: request.track_key,
+            sources: vec![SourceLyrics {
+                lines: parse_lrc("[00:01.000][end:12000]<00:01.000>first<00:01.500> <00:09.000>held<00:12.000>\n[00:20.000][end:21000]second"),
+                ..source("portato")
+            }],
+            ..CachedTrackLyrics::default()
+        };
+        let first = mgr.resolve(&media);
+        assert_eq!(
+            (first.active_index, first.line_start_ms, first.line_end_ms),
+            (0, 1000, 12000)
+        );
+        assert_eq!(first.lines[0].words[1].start_ms, 9000);
+        media.position_ms = 13000;
+        let gap = mgr.resolve(&media);
+        assert_eq!(gap.active_index, -1);
+        assert!(gap.current_line.is_empty());
+        assert_eq!(gap.next_line, "second");
+        media.position_ms = 1100;
+        assert_eq!(mgr.resolve(&media).active_index, 0);
+        media.position_ms = 500;
+        assert_eq!(mgr.resolve(&media).active_index, -1);
+        mgr.karaoke_offset_ms = 1000;
+        assert_eq!(mgr.resolve(&media).active_index, 0);
+        let plain = parse_lrc("[00:01]line\n[00:15]next");
+        assert_eq!(line_bounds(&plain, 0, 4000), (1000, 15000));
+        assert_eq!(line_bounds(&plain, 1, 4000), (15000, 19000));
+    }
+
+    #[test]
+    fn lyrics_whitelist_matches_media_app_id_or_name_case_insensitively() {
+        assert!(matches_lyrics_whitelist(
+            "spotify.exe",
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            "Spotify"
+        ));
+        assert!(matches_lyrics_whitelist("foobar", "", "Foobar2000"));
+        assert!(!matches_lyrics_whitelist("vlc", "Spotify", "Spotify"));
+        assert!(!matches_lyrics_whitelist("  ", "Spotify", "Spotify"));
+        assert!(!matches_lyrics_whitelist(".exe", "Spotify", "Spotify"));
+        assert!(!matches_lyrics_whitelist("spotify", "", ""));
+        assert!(!matches_lyrics_whitelist("foobar2000", "", "foo"));
+    }
+
+    fn manager_without_worker() -> (LyricsManager, mpsc::Receiver<FetchReq>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            LyricsManager {
+                tx,
+                cache: Arc::new(Mutex::new(CachedTrackLyrics::default())),
+                generation: Arc::new(AtomicU64::new(0)),
+                cache_dir: PathBuf::new(),
+                manual_dir: PathBuf::new(),
+                last_requested_key: String::new(),
+                last_artist: String::new(),
+                last_title: String::new(),
+                last_dur_sec: 0,
+                last_app_id: String::new(),
+                last_app_name: String::new(),
+                cache_enabled: true,
+                whitelist: vec!["spotify".into(), "vlc".into()],
+                language_mode: "original".into(),
+                karaoke_offset_ms: 0,
+                karaoke_max_line_ms: 4000,
+                cache_entries_count: 0,
+                cache_count_updated_at: Instant::now(),
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn whitelist_blocks_fetch_display_refresh_and_stale_results() {
+        let (mut mgr, requests) = manager_without_worker();
+        let mut media = MediaInfo {
+            has_media: true,
+            title: "song".into(),
+            artist: "artist".into(),
+            app_id: "spotify.exe".into(),
+            ..MediaInfo::default()
+        };
+        mgr.resolve(&media);
+        let request = requests.try_recv().unwrap();
+        *mgr.cache.lock().unwrap() = CachedTrackLyrics {
+            track_key: request.track_key.clone(),
+            sources: vec![source("lrclib")],
+            ..CachedTrackLyrics::default()
+        };
+        assert!(mgr.resolve(&media).has_lyrics);
+
+        media.app_id = "unlisted.exe".into();
+        assert!(!mgr.resolve(&media).has_lyrics);
+        mgr.force_refresh_current();
+        assert!(requests.try_recv().is_err());
+        assert!(mgr.generation.load(Ordering::Acquire) > request.generation);
+        let (notify, updates) = mpsc::channel();
+        publish_source(
+            &mgr.cache,
+            &mgr.generation,
+            request.generation,
+            &request.track_key,
+            source("portato"),
+            &notify,
+        );
+        assert!(mgr.cache.lock().unwrap().sources.is_empty());
+        assert!(updates.try_recv().is_err());
+
+        mgr.whitelist.clear();
+        media.app_id = "spotify.exe".into();
+        assert!(!mgr.resolve(&media).has_lyrics);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn same_track_source_change_updates_whitelist_identity() {
+        let (mut mgr, requests) = manager_without_worker();
+        let mut media = MediaInfo {
+            has_media: true,
+            title: "song".into(),
+            artist: "artist".into(),
+            app_id: "spotify.exe".into(),
+            ..MediaInfo::default()
+        };
+        mgr.resolve(&media);
+        let request = requests.try_recv().unwrap();
+        media.app_id = "vlc.exe".into();
+        media.app_name = "VLC".into();
+        mgr.resolve(&media);
+        assert_eq!(mgr.last_app_id, "vlc.exe");
+        assert_eq!(mgr.last_app_name, "VLC");
+        assert!(requests.try_recv().is_err());
+
+        mgr.update_settings(true, vec!["spotify".into()], "original".into(), 0, 4000);
+        assert!(mgr.last_requested_key.is_empty());
+        assert!(mgr.cache.lock().unwrap().sources.is_empty());
+        assert!(mgr.generation.load(Ordering::Acquire) > request.generation);
+        mgr.force_refresh_current();
+        assert!(requests.try_recv().is_err());
+        assert!(!mgr.resolve(&media).has_lyrics);
+
+        mgr.update_settings(true, vec!["vlc".into()], "original".into(), 0, 4000);
+        mgr.resolve(&media);
+        assert!(requests.try_recv().is_ok());
+    }
+
     fn source(id: &str) -> SourceLyrics {
         SourceLyrics {
             id: id.into(),
@@ -1766,6 +2482,8 @@ mod tests {
             lines: vec![LyricLineItem {
                 time_ms: 0,
                 text: "line".into(),
+                words: Vec::new(),
+                end_ms: None,
             }],
         }
     }

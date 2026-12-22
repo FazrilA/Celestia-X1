@@ -13,6 +13,9 @@ Window {
     property real drawerWidth: 0
     property real drawerHeight: 0
     property real drawerCornerRadius: 10
+    property bool drawerHandleVisible: false
+    property real drawerHandleInset: 0
+    property bool drawerHandleCovered: false
     property real launcherWidth: 0
     property real launcherHeight: 0
     property real launcherCornerRadius: 22
@@ -73,7 +76,10 @@ Window {
         if ((req === "top" || req === "bottom" || req === "left" || req === "right") && req !== barEdge) {
             return req
         }
-        return (barEdge === "top") ? "bottom" : "top"
+        if (barEdge === "left") return "right"
+        if (barEdge === "right") return "left"
+        if (barEdge === "top") return "bottom"
+        return "top"
     }
     readonly property string frameStyle: Core.frameStyle || "full"
     readonly property int edgeThickness: Core.borderEnabled ? Math.max(4, Core.borderThickness) : 0
@@ -87,7 +93,7 @@ Window {
 
     function edgeSizeFor(side) {
         if (side === barEdge) return barSize
-        if (!Core.borderEnabled || frameStyle === "left_only") return 0
+        if (!Core.borderEnabled || frameStyle === "left_only" || frameStyle === "bar_drawer_no_frame") return 0
         if (frameStyle === "full") return edgeThickness
         // "top_left" ("Bar + Drawer"): keep frame edge on Drawer's side ONLY when perpendicular to Bar!
         // When Drawer is on the opposite edge (e.g. Left Bar + Right Drawer), omit the connecting frame edge!
@@ -268,5 +274,24 @@ Window {
         }
 
         fragmentShader: "qrc:/CelestiaUI/shaders/caelestia_frame.frag.qsb"
+    }
+
+    // The handle stays on the fixed frame, behind drawer content, never on its resizing HWND.
+    Rectangle {
+        objectName: "drawerHandle"
+        z: frameWin.drawerHandleCovered ? -1 : 1
+        readonly property bool side: frameWin.resolvedDrawerEdge === "left" || frameWin.resolvedDrawerEdge === "right"
+        width: side ? 3 : 40
+        height: side ? 40 : 3
+        x: frameWin.resolvedDrawerEdge === "left" ? frameWin.drawerHandleInset
+            : (frameWin.resolvedDrawerEdge === "right" ? frameWin.width - frameWin.drawerHandleInset - width
+               : frameWin.drawerCenter - width * 0.5)
+        y: frameWin.resolvedDrawerEdge === "top" ? frameWin.drawerHandleInset
+            : (frameWin.resolvedDrawerEdge === "bottom" ? frameWin.height - frameWin.drawerHandleInset - height
+               : frameWin.drawerCenter - height * 0.5)
+        radius: 1.5
+        color: Theme.accent
+        opacity: 0.9
+        visible: frameWin.drawerHandleVisible
     }
 }

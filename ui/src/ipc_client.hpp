@@ -9,6 +9,7 @@
 #include <QTimer>
 #include <QMutex>
 #include <atomic>
+#include <deque>
 
 #include <windows.h>
 
@@ -133,6 +134,7 @@ class IpcClient : public QObject {
     Q_PROPERTY(QVariantList calendarEvents READ calendarEvents NOTIFY stateChanged)
     Q_PROPERTY(QVariantList runningAudioApps READ runningAudioApps NOTIFY stateChanged)
     Q_PROPERTY(QStringList visualizerWhitelist READ visualizerWhitelist NOTIFY stateChanged)
+    Q_PROPERTY(QStringList lyricsWhitelist READ lyricsWhitelist NOTIFY stateChanged)
     Q_PROPERTY(bool widgetsEditMode READ widgetsEditMode NOTIFY stateChanged)
     Q_PROPERTY(QString widgetsDir READ widgetsDir NOTIFY stateChanged)
     Q_PROPERTY(QVariantList desktopWidgets READ desktopWidgets NOTIFY desktopWidgetsChanged)
@@ -306,6 +308,7 @@ public:
     QVariantList calendarEvents() const { return m_calendarEvents; }
     QVariantList runningAudioApps() const { return m_runningAudioApps; }
     QStringList visualizerWhitelist() const { return m_visualizerWhitelist; }
+    QStringList lyricsWhitelist() const { return m_lyricsWhitelist; }
     bool widgetsEditMode() const { return m_widgetsEditMode; }
     QString widgetsDir() const { return m_widgetsDir; }
     QVariantList desktopWidgets() const { return m_desktopWidgets; }
@@ -410,6 +413,8 @@ public:
     Q_INVOKABLE void deleteCalendarEvent(qint64 id);
     Q_INVOKABLE void addVisualizerWhitelist(const QString &app);
     Q_INVOKABLE void removeVisualizerWhitelist(const QString &app);
+    Q_INVOKABLE void addLyricsWhitelist(const QString &app);
+    Q_INVOKABLE void removeLyricsWhitelist(const QString &app);
     Q_INVOKABLE void setWidgetsEditMode(bool enabled);
     Q_INVOKABLE void setWidgetEnabled(const QString &id, bool enabled);
     Q_INVOKABLE void moveWidget(const QString &id, int x, int y);
@@ -526,7 +531,11 @@ signals:
     void shutdownRequested();
 
 private:
+    friend class IpcClientTest;
+    IpcClient(const QString &pipeName, QObject *parent);
     void readerLoop();
+    void reportSendError();
+    // Success means accepted by this connection's queue, not acknowledged by Core.
     bool sendJsonLine(const QByteArray &jsonLine);
     void sendAppCommand(const QJsonObject &command);
     void applySnapshot(const QVariantMap &stateMap);
@@ -539,7 +548,13 @@ private:
     QTimer m_clockTimer;
 
     QMutex m_pipeMutex;
+    const QString m_pipeName;
     HANDLE m_pipe{INVALID_HANDLE_VALUE};
+    HANDLE m_stopEvent{nullptr};
+    HANDLE m_outboundEvent{nullptr};
+    std::deque<QByteArray> m_outbound;
+    qsizetype m_outboundBytes{0};
+    std::atomic<bool> m_sendErrorPending{false};
 
     bool m_connected{false};
     QString m_version{QStringLiteral("0.1.0")};
@@ -661,6 +676,7 @@ private:
     QVariantList m_calendarEvents;
     QVariantList m_runningAudioApps;
     QStringList m_visualizerWhitelist;
+    QStringList m_lyricsWhitelist;
     bool m_widgetsEditMode{false};
     QString m_widgetsDir;
     QVariantList m_desktopWidgets;

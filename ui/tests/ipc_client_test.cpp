@@ -1,0 +1,241 @@
+#include "ipc_client.hpp"
+
+#include <QElapsedTimer>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSignalSpy>
+#include <QTest>
+#include <QUuid>
+
+namespace {
+QString uniquePipeName() {
+    return QStringLiteral("\\\\.\\pipe\\CelestiaIpcTest-%1-%2")
+        .arg(QCoreApplication::applicationPid())
+        .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+}
+
+// All server I/O has a deadline and drains cancellation before stack buffers die.
+class TestPipe {
+public:
+    explicit TestPipe(const QString &name) {
+        handle = CreateNamedPipeW(reinterpret_cast<LPCWSTR>(name.utf16()),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1, 4096, 4096, 0, nullptr);
+    }
+    ~TestPipe() { close(); }
+    void close() {
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
+    }
+    bool accept() {
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) return false;
+        bool ok = ConnectNamedPipe(handle, &ov);
+        if (!ok) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_PIPE_CONNECTED) ok = true;
+            else if (error == ERROR_IO_PENDING) {
+                const DWORD ready = WaitForSingleObject(ov.hEvent, 3000);
+                if (ready != WAIT_OBJECT_0) CancelIoEx(handle, &ov);
+                DWORD ignored = 0;
+                ok = GetOverlappedResult(handle, &ov, &ignored, TRUE) && ready == WAIT_OBJECT_0;
+            }
+        }
+        CloseHandle(ov.hEvent);
+        return ok;
+    }
+    QByteArray readLine(DWORD timeout = 3000) {
+        while (!buffer.contains('\n')) {
+            char chunk[4096];
+            OVERLAPPED ov{};
+            ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ov.hEvent) return {};
+            DWORD bytes = 0;
+            bool ok = ReadFile(handle, chunk, sizeof(chunk), &bytes, &ov);
+            if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                const DWORD ready = WaitForSingleObject(ov.hEvent, timeout);
+                if (ready != WAIT_OBJECT_0) CancelIoEx(handle, &ov);
+                ok = GetOverlappedResult(handle, &ov, &bytes, TRUE) && ready == WAIT_OBJECT_0;
+            }
+            CloseHandle(ov.hEvent);
+            if (!ok || !bytes) return {};
+            buffer.append(chunk, bytes);
+        }
+        const auto end = buffer.indexOf('\n');
+        const auto line = buffer.first(end);
+        buffer.remove(0, end + 1);
+        return line;
+    }
+    bool writeLine(const QByteArray &line) {
+        const auto payload = line + '\n';
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) return false;
+        DWORD written = 0;
+        bool ok = WriteFile(handle, payload.constData(), static_cast<DWORD>(payload.size()), &written, &ov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            const DWORD ready = WaitForSingleObject(ov.hEvent, 1000);
+            if (ready != WAIT_OBJECT_0) CancelIoEx(handle, &ov);
+            ok = GetOverlappedResult(handle, &ov, &written, TRUE) && ready == WAIT_OBJECT_0;
+        }
+        CloseHandle(ov.hEvent);
+        return ok && written == payload.size();
+    }
+    HANDLE handle{INVALID_HANDLE_VALUE};
+private:
+    QByteArray buffer;
+};
+
+QJsonObject object(const QByteArray &line) {
+    return QJsonDocument::fromJson(line).object();
+}
+}
+
+class IpcClientTest : public QObject {
+    Q_OBJECT
+private slots:
+    void helloPrecedesOrderedCommands() {
+        const auto name = uniquePipeName();
+        TestPipe server(name);
+        QVERIFY(server.handle != INVALID_HANDLE_VALUE);
+        IpcClient client(name, nullptr);
+        connect(&client, &IpcClient::connectedChanged, &client, [&] {
+            if (!client.connected()) return;
+            client.setVolume(12);
+            client.adjustVolume(3);
+            client.toggleMute();
+        });
+        client.start();
+        QVERIFY(server.accept());
+        QTRY_VERIFY_WITH_TIMEOUT(client.connected(), 3000);
+        QCOMPARE(object(server.readLine()).value("type").toString(), "hello");
+        const auto volume = object(server.readLine());
+        QCOMPARE(volume.value("type").toString(), "set_volume");
+        QCOMPARE(volume.value("percent").toInt(), 12);
+        QCOMPARE(object(server.readLine()).value("type").toString(), "adjust_volume");
+        QCOMPARE(object(server.readLine()).value("type").toString(), "toggle_mute");
+        client.stop(); // A read is still pending; stop must cancel and join it.
+        QVERIFY(!client.m_workerThread);
+        QVERIFY(!client.connected());
+        client.stop();
+    }
+
+    void nonReadingServerKeepsGuiResponsiveAndQueueBounded() {
+        const auto name = uniquePipeName();
+        TestPipe server(name);
+        QVERIFY(server.handle != INVALID_HANDLE_VALUE);
+        IpcClient client(name, nullptr);
+        QSignalSpy errors(&client, &IpcClient::toastReceived);
+        client.start();
+        QVERIFY(server.accept());
+        QTRY_VERIFY_WITH_TIMEOUT(client.connected(), 3000);
+        QCOMPARE(object(server.readLine()).value("type").toString(), "hello");
+
+        const QByteArray large = QJsonDocument(QJsonObject{{"type", "test"},
+            {"data", QString(64 * 1024, QLatin1Char('x'))}}).toJson(QJsonDocument::Compact);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QVERIFY(client.sendJsonLine(large));
+        QVERIFY2(elapsed.elapsed() < 250, "Enqueue waited for the non-reading server");
+        QVERIFY(server.writeLine("{\"type\":\"toast\",\"level\":\"info\",\"message\":\"inbound-alive\"}"));
+        QTRY_COMPARE_WITH_TIMEOUT(client.lastToast(), QStringLiteral("inbound-alive"), 250);
+        DWORD available = 0;
+        QTRY_VERIFY_WITH_TIMEOUT(PeekNamedPipe(server.handle, nullptr, 0, nullptr, &available, nullptr)
+            && available > 0, 250);
+        // Peek may expose the entire pending write, even beyond the configured pipe quota.
+
+        // Timer overruns coalesce under build load; prove useful GUI work, not tick frequency.
+        bool commandServiced = false;
+        qint64 callbackMs = -1;
+        elapsed.restart();
+        QVERIFY(QMetaObject::invokeMethod(&client, [&] {
+            client.setVolume(42);
+            callbackMs = elapsed.elapsed();
+            commandServiced = true;
+        }, Qt::QueuedConnection));
+        QTRY_VERIFY_WITH_TIMEOUT(commandServiced, 250);
+        QVERIFY2(callbackMs < 250, "GUI callback could not enqueue a command within 250 ms");
+        {
+            QMutexLocker lock(&client.m_pipeMutex);
+            QVERIFY(client.m_pipe != INVALID_HANDLE_VALUE);
+            QVERIFY(!client.m_outbound.empty()); // No server reads have released the pending write.
+        }
+        for (int i = 0; i < 256; ++i) client.setVolume(i);
+        {
+            QMutexLocker lock(&client.m_pipeMutex);
+            QCOMPARE(client.m_outbound.size(), size_t(128));
+            QVERIFY(client.m_outboundBytes <= 1024 * 1024);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(errors.size() >= 2, 1000); // Void callers report rejection.
+        QCOMPARE(errors.last().at(0).toString(), QStringLiteral("error"));
+        elapsed.restart();
+        client.stop(); // Cancels a pending write as well as the independent pending read.
+        QVERIFY2(elapsed.elapsed() < 500, "Shutdown did not promptly cancel the blocked I/O");
+        QVERIFY(!client.m_workerThread);
+        QVERIFY(client.m_outbound.empty());
+        QCOMPARE(client.m_outboundBytes, 0);
+    }
+
+    void timeoutDropsOldCommandsAndReconnectStartsWithHello() {
+        const auto name = uniquePipeName();
+        TestPipe first(name);
+        QVERIFY(first.handle != INVALID_HANDLE_VALUE);
+        IpcClient client(name, nullptr);
+        QSignalSpy errors(&client, &IpcClient::toastReceived);
+        client.start();
+        QVERIFY(first.accept());
+        QTRY_VERIFY_WITH_TIMEOUT(client.connected(), 3000);
+        QCOMPARE(object(first.readLine()).value("type").toString(), "hello");
+        const QByteArray large = QJsonDocument(QJsonObject{{"type", "test"},
+            {"data", QString(128 * 1024, QLatin1Char('x'))}}).toJson(QJsonDocument::Compact);
+        QVERIFY(client.sendJsonLine(large));
+        int accepted = 0;
+        while (client.sendJsonLine(large)) ++accepted;
+        QVERIFY(accepted > 0);
+        {
+            QMutexLocker lock(&client.m_pipeMutex);
+            QVERIFY(client.m_outboundBytes <= 1024 * 1024);
+            QVERIFY(client.m_outbound.size() < 128); // Byte bound, not just count bound.
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!client.connected(), 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(!errors.isEmpty(), 1000);
+        {
+            QMutexLocker lock(&client.m_pipeMutex);
+            QVERIFY(client.m_outbound.empty());
+            QCOMPARE(client.m_outboundBytes, 0);
+        }
+        QVERIFY(!client.sendJsonLine("{\"type\":\"stale_disconnected\"}"));
+        first.close();
+        TestPipe second(name);
+        QVERIFY(second.handle != INVALID_HANDLE_VALUE);
+        QVERIFY(second.accept());
+        QTRY_VERIFY_WITH_TIMEOUT(client.connected(), 3000);
+        QCOMPARE(object(second.readLine()).value("type").toString(), "hello");
+        client.setVolume(77);
+        const auto fresh = object(second.readLine());
+        QCOMPARE(fresh.value("type").toString(), "set_volume");
+        QCOMPARE(fresh.value("percent").toInt(), 77);
+        QVERIFY(second.readLine(50).isEmpty());
+        client.stop();
+    }
+
+    void stopDuringConnectAndRestart() {
+        IpcClient client(uniquePipeName(), nullptr);
+        for (int i = 0; i < 3; ++i) {
+            client.start();
+            QTest::qWait(10);
+            QElapsedTimer elapsed;
+            elapsed.start();
+            client.stop();
+            QVERIFY(elapsed.elapsed() < 500);
+            QVERIFY(!client.m_workerThread);
+            QVERIFY(!client.m_stopEvent);
+            QVERIFY(!client.m_outboundEvent);
+        }
+    }
+};
+
+QTEST_GUILESS_MAIN(IpcClientTest)
+#include "ipc_client_test.moc"

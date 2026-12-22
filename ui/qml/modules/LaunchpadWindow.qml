@@ -346,7 +346,10 @@ Window {
         updateHoverAutoClose()
     }
 
-    onClosing: closePad()
+    onClosing: event => {
+        event.accepted = false
+        closePad()
+    }
 
     function closePad() {
         if (!open || browsingDialog) return

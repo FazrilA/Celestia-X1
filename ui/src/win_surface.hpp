@@ -58,9 +58,6 @@ public:
     /// Reserve work area on ANY edge ("left" | "right" | "top" | "bottom") via SHAppBarMessage.
     Q_INVOKABLE void registerAppBar(QWindow *window, const QString &screenName, const QString &edge, int logicalSize, bool taskbarHidden);
 
-    /// Legacy alias for Left edge AppBar reservation.
-    Q_INVOKABLE void registerLeftAppBar(QWindow *window, const QString &screenName, int logicalWidth, bool taskbarHidden);
-
     /// Release AppBar work-area reservation safely.
     Q_INVOKABLE void unregisterAppBar(QWindow *window);
 
@@ -88,6 +85,9 @@ public:
 
     /// Toggle native hit-testing for the Top Lyrics Pill.
     Q_INVOKABLE void setLyricsClickThrough(QWindow *window, bool enabled);
+
+    /// Exclude retained backing space without clipping the animated lyrics content.
+    Q_INVOKABLE void setLyricsMask(QWindow *window, const QRectF &pill, const QRectF &panel);
 
     /// Convert a local file path to a `file:///` URL string for QML Loader.
     Q_INVOKABLE QString toFileUrl(const QString &localPath) const;

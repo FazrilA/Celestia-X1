@@ -98,7 +98,7 @@ pub struct BorderConfig {
     pub enabled: bool,
     pub thickness: u32,
     pub inner_radius: u32,
-    /// "full" (default 4-sided frame) | "top_left" (top edge + left bar only) | "left_only" (left bar only, disables top hover)
+    /// "full" (default 4-sided frame) | "top_left" (bar + drawer connecting edges only) | "bar_drawer_no_frame" (bar + drawer hover, no frame edges) | "left_only" (bar only, disables drawer hover)
     #[serde(default = "default_frame_style")]
     pub frame_style: String,
 }
@@ -351,6 +351,8 @@ impl Default for WidgetVisibilityConfig {
 #[serde(default)]
 pub struct LyricsConfig {
     pub cache_enabled: bool,
+    /// Only matching GSMTC app IDs/names may fetch or display lyrics; empty blocks all apps.
+    pub whitelist: Vec<String>,
     pub layer_mode: String, // "always_on_top" | "normal" | "desktop"
     pub click_through: bool,
     pub hide_in_fullscreen: bool,
@@ -381,6 +383,19 @@ impl Default for LyricsConfig {
     fn default() -> Self {
         Self {
             cache_enabled: true,
+            whitelist: vec![
+                "ytm-rs".into(),
+                "spotify".into(),
+                "chrome".into(),
+                "msedge".into(),
+                "firefox".into(),
+                "brave".into(),
+                "zen".into(),
+                "vlc".into(),
+                "foobar2000".into(),
+                "musicbee".into(),
+                "applemusic".into(),
+            ],
             layer_mode: "always_on_top".into(),
             click_through: false,
             hide_in_fullscreen: false,

@@ -12,7 +12,9 @@
 //! 6. Supports `--sandbox <dir>` for isolated automated dry-run verification without touching live registry/Start Menu!
 
 use anyhow::{bail, Context, Result};
-use celestia_protocol::{config_dir as default_user_config_dir, runtime_lease_path};
+use celestia_protocol::{
+    config_dir as default_user_config_dir, runtime_lease_path, KEYHOOK_TASK_NAME,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -21,8 +23,8 @@ use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::LPARAM;
+use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, LPARAM, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
@@ -32,11 +34,19 @@ use windows::Win32::System::Registry::{
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
     REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::UI::Shell::{
-    IShellLinkW, SHAppBarMessage, ShellLink, ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP,
-    APPBARDATA,
+use windows::Win32::System::TaskScheduler::{
+    IExecAction2, ITaskService, TaskScheduler, TASK_ACTION_EXEC, TASK_CREATE_OR_UPDATE,
+    TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST,
+    TASK_TRIGGER_LOGON,
 };
-use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SHAppBarMessage, ShellExecuteExW, ShellLink, ABM_GETSTATE, ABM_SETSTATE,
+    ABS_ALWAYSONTOP, APPBARDATA, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_HIDE};
+
+mod gui;
 
 const APP_VERSION: &str = "0.5.0";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -300,6 +310,165 @@ fn create_shortcut(
     Ok(())
 }
 
+fn register_keyhook_task(exe: &Path) -> Result<()> {
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let result = (|| -> Result<()> {
+        let service: ITaskService =
+            unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }?;
+        unsafe {
+            service.Connect(
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+            )?
+        };
+        let root = unsafe { service.GetFolder(&windows::core::BSTR::from("\\"))? };
+        let definition = unsafe { service.NewTask(0)? };
+        unsafe {
+            let principal = definition.Principal()?;
+            principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
+            principal.SetRunLevel(TASK_RUNLEVEL_HIGHEST)?;
+            let settings = definition.Settings()?;
+            settings.SetHidden(VARIANT_TRUE)?;
+            settings.SetAllowDemandStart(VARIANT_TRUE)?;
+            settings.SetDisallowStartIfOnBatteries(VARIANT_FALSE)?;
+            settings.SetStopIfGoingOnBatteries(VARIANT_FALSE)?;
+            settings.SetExecutionTimeLimit(&windows::core::BSTR::from("PT0S"))?;
+            settings.SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)?;
+            definition.Triggers()?.Create(TASK_TRIGGER_LOGON)?;
+            let action = definition.Actions()?.Create(TASK_ACTION_EXEC)?;
+            let exec: IExecAction2 = action.cast()?;
+            exec.SetPath(&windows::core::BSTR::from(
+                exe.to_string_lossy().to_string(),
+            ))?;
+            exec.SetArguments(&windows::core::BSTR::from("--keyhook"))?;
+            if let Some(dir) = exe.parent() {
+                exec.SetWorkingDirectory(&windows::core::BSTR::from(
+                    dir.to_string_lossy().to_string(),
+                ))?;
+            }
+            let mut xml = windows::core::BSTR::new();
+            definition.XmlText(&mut xml)?;
+            root.RegisterTask(
+                &windows::core::BSTR::from(KEYHOOK_TASK_NAME),
+                &xml,
+                TASK_CREATE_OR_UPDATE.0,
+                &Default::default(),
+                &Default::default(),
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &Default::default(),
+            )?;
+        }
+        Ok(())
+    })();
+    if com.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+fn delete_keyhook_task() -> bool {
+    let ok = Command::new("schtasks.exe")
+        .args(["/delete", "/tn", KEYHOOK_TASK_NAME, "/f"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if ok || is_elevated() {
+        return ok;
+    }
+    run_installer_elevated("--delete-keyhook-task").is_ok()
+}
+
+fn run_installer_elevated(args: &str) -> Result<()> {
+    let Ok(exe) = std::env::current_exe() else {
+        bail!("cannot resolve current installer path");
+    };
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let file = to_wide(&exe.to_string_lossy());
+    let params = to_wide(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    let result = unsafe { ShellExecuteExW(&mut info) };
+    if com.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    match result {
+        Ok(()) => {
+            if !info.hProcess.is_invalid() {
+                unsafe {
+                    let _ = WaitForSingleObject(info.hProcess, 30_000);
+                    let mut code = 0u32;
+                    let _ = GetExitCodeProcess(info.hProcess, &mut code);
+                    let _ = CloseHandle(info.hProcess);
+                    if code == 0 {
+                        return Ok(());
+                    }
+                    bail!("elevated installer exited with code {code}");
+                }
+            }
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn is_elevated() -> bool {
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+fn ensure_keyhook_task(exe: &Path) -> bool {
+    if register_keyhook_task(exe).is_ok() {
+        println!("  Elevated keyhook task registered (no UAC needed on startup).");
+        return true;
+    }
+    if is_elevated() {
+        println!("  Note: elevated keyhook task registration failed.");
+        return false;
+    }
+    let args = format!("--register-keyhook-task \"{}\"", exe.display());
+    match run_installer_elevated(&args) {
+        Ok(()) => {
+            println!("  Elevated keyhook task registered (one-time admin approval).");
+            true
+        }
+        Err(err) => {
+            println!(
+                "  Note: elevated keyhook task not registered ({err}); UAC will appear on startup."
+            );
+            false
+        }
+    }
+}
+
 fn default_install_dir() -> PathBuf {
     // Prefer E:\Apps\Celestia-X1 when E:\ exists (keeps C:\ clean!), otherwise %LOCALAPPDATA%\Celestia-X1
     if Path::new(r"E:\").exists() {
@@ -339,6 +508,18 @@ fn start_menu_programs_dir(sandbox_root: Option<&Path>) -> PathBuf {
     } else {
         PathBuf::from("StartMenu").join("Celestia-X1")
     }
+}
+
+fn uninstall_gui_args(sandbox_root: Option<&Path>) -> Result<String> {
+    Ok(if let Some(root) = sandbox_root {
+        // Keep relative sandboxes absolute and avoid a quoted trailing backslash.
+        format!(
+            "--gui --uninstall --sandbox \"{}\"",
+            std::path::absolute(root)?.join(".").display()
+        )
+    } else {
+        "--gui --uninstall".into()
+    })
 }
 
 fn copy_dir_recursive_tracked(
@@ -509,7 +690,7 @@ fn run_install(
             create_shortcut(
                 &uninst_lnk,
                 &target_dir.join("celestia-setup.exe"),
-                "--uninstall",
+                &uninstall_gui_args(sandbox_root)?,
                 target_dir,
                 "Cleanly uninstall Celestia-X1 and restore Windows settings",
             )?;
@@ -525,6 +706,7 @@ fn run_install(
             println!("[3/4] Registering per-user Windows Installed Apps entry...");
             let core_exe = target_dir.join("Celestia-X1.exe");
             let setup_exe = target_dir.join("celestia-setup.exe");
+            ensure_keyhook_task(&core_exe);
             if autostart {
                 let run_cmd = format!("\"{}\"", core_exe.display());
                 reg_set_sz(RUN_SUBKEY, RUN_VALUE_NAME, &run_cmd)?;
@@ -544,7 +726,7 @@ fn run_install(
             reg_set_sz(
                 UNINSTALL_SUBKEY,
                 "UninstallString",
-                &format!("\"{}\" --uninstall", setup_exe.display()),
+                &format!("\"{}\" --gui --uninstall", setup_exe.display()),
             )?;
             reg_set_dword(UNINSTALL_SUBKEY, "NoModify", 1)?;
             reg_set_dword(UNINSTALL_SUBKEY, "NoRepair", 0)?;
@@ -595,10 +777,18 @@ fn run_install(
 }
 
 fn run_uninstall(mode: &str, sandbox_root: Option<&Path>) -> Result<()> {
+    if !matches!(mode, "app-only" | "full" | "rescue-only") {
+        bail!("Unknown uninstall mode: {mode}");
+    }
     let manifest_path = backup_manifest_path(sandbox_root);
     let manifest: Option<InstallManifest> = fs::read_to_string(&manifest_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
+
+    // A missing sandbox manifest must never fall back to live installation paths.
+    if sandbox_root.is_some() && !manifest.as_ref().map(|m| m.sandbox_mode).unwrap_or(false) {
+        bail!("Sandbox uninstall requires a valid sandbox installation manifest");
+    }
 
     let sandbox =
         sandbox_root.is_some() || manifest.as_ref().map(|m| m.sandbox_mode).unwrap_or(false);
@@ -665,6 +855,7 @@ fn run_uninstall(mode: &str, sandbox_root: Option<&Path>) -> Result<()> {
             let _ = reg_delete_value(RUN_SUBKEY, RUN_VALUE_NAME);
         }
         let _ = reg_delete_tree(UNINSTALL_SUBKEY);
+        delete_keyhook_task();
     } else {
         println!("[2/4] Sandbox mode: skipping live registry restoration.");
     }
@@ -758,6 +949,28 @@ fn interactive_uninstall(sandbox_root: Option<&Path>) -> Result<()> {
     }
 }
 
+fn has_caller_console() -> bool {
+    unsafe {
+        let mut list = [0u32; 2];
+        // Explorer can create a console containing only this process.
+        windows::Win32::System::Console::GetConsoleProcessList(&mut list) > 1
+    }
+}
+
+fn use_gui(
+    mode: &str,
+    no_args: bool,
+    explicit_gui: bool,
+    explicit_cli: bool,
+    has_uninstall_mode: bool,
+    caller_console: bool,
+) -> bool {
+    !explicit_cli
+        && (explicit_gui
+            || no_args
+            || (mode == "uninstall" && !has_uninstall_mode && !caller_console))
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode = "interactive";
@@ -768,10 +981,21 @@ fn main() -> Result<()> {
     let mut create_shortcuts = true;
     let mut uninstall_mode: Option<String> = None;
     let mut simulate_failure = false;
+    let mut register_task_exe: Option<PathBuf> = None;
+    let mut explicit_gui = false;
+    let mut explicit_cli = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--gui" => explicit_gui = true,
+            "--cli" => explicit_cli = true,
+            "--register-keyhook-task" if i + 1 < args.len() => {
+                i += 1;
+                register_task_exe = Some(PathBuf::from(&args[i]));
+                mode = "register-keyhook-task";
+            }
+            "--delete-keyhook-task" => mode = "delete-keyhook-task",
             "install" | "--install" => mode = "install",
             "uninstall" | "--uninstall" => mode = "uninstall",
             "--source" if i + 1 < args.len() => {
@@ -793,9 +1017,36 @@ fn main() -> Result<()> {
             "--autostart" => autostart = true,
             "--no-shortcuts" => create_shortcuts = false,
             "--simulate-failure" => simulate_failure = true,
+            "--register-keyhook-task" | "--source" | "--dir" | "--sandbox" | "--mode" => {
+                bail!("{} requires a value", args[i]);
+            }
             _ => {}
         }
         i += 1;
+    }
+
+    if explicit_gui && explicit_cli {
+        bail!("Choose either --gui or --cli");
+    }
+    if use_gui(
+        mode,
+        args.is_empty(),
+        explicit_gui,
+        explicit_cli,
+        uninstall_mode.is_some(),
+        has_caller_console(),
+    ) {
+        if !matches!(mode, "interactive" | "uninstall")
+            || uninstall_mode.is_some()
+            || source_dir.is_some()
+            || target_dir.is_some()
+            || autostart
+            || !create_shortcuts
+            || simulate_failure
+        {
+            bail!("GUI accepts only --gui, --uninstall and --sandbox <dir>; use --cli for other options");
+        }
+        return gui::run_gui(sandbox_root.as_deref(), mode == "uninstall");
     }
 
     let exe_dir = std::env::current_exe()
@@ -806,10 +1057,40 @@ fn main() -> Result<()> {
     let default_src = if exe_dir.join("bundle").join("Celestia-X1.exe").exists() {
         exe_dir.join("bundle")
     } else {
-        exe_dir
+        exe_dir.clone()
     };
 
     match mode {
+        "register-keyhook-task" => {
+            let exe = register_task_exe
+                .or_else(|| {
+                    exe_dir
+                        .join("Celestia-X1.exe")
+                        .exists()
+                        .then(|| exe_dir.join("Celestia-X1.exe"))
+                })
+                .context("missing Celestia-X1.exe path for --register-keyhook-task")?;
+            match register_keyhook_task(&exe) {
+                Ok(()) => Ok(()),
+                Err(_) if !is_elevated() => run_installer_elevated(&format!(
+                    "--register-keyhook-task \"{}\"",
+                    exe.display()
+                )),
+                Err(err) => Err(err),
+            }
+        }
+        "delete-keyhook-task" => {
+            let ok = Command::new("schtasks.exe")
+                .args(["/delete", "/tn", KEYHOOK_TASK_NAME, "/f"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok || is_elevated() {
+                Ok(())
+            } else {
+                run_installer_elevated("--delete-keyhook-task")
+            }
+        }
         "install" => {
             let src = source_dir.unwrap_or(default_src);
             let dst = target_dir.unwrap_or_else(|| {
@@ -846,7 +1127,10 @@ fn main() -> Result<()> {
             let c = prompt_line("\nSelect option [1/2/3/0]: ");
             match c.as_str() {
                 "1" | "2" => {
-                    let def = default_install_dir();
+                    let def = sandbox_root
+                        .as_ref()
+                        .map(|sb| sb.join("InstalledApp"))
+                        .unwrap_or_else(default_install_dir);
                     println!("\nDefault install folder: {}", def.display());
                     println!("(Press Enter for default, type a custom path, or type 'browse' to pick a folder)");
                     let custom = prompt_line("Install directory: ");
@@ -865,7 +1149,7 @@ fn main() -> Result<()> {
                         sandbox_root.as_deref(),
                         false,
                     );
-                    if res.is_ok() {
+                    if res.is_ok() && sandbox_root.is_none() {
                         let launch = prompt_line("\nLaunch Celestia-X1 now? [Y/n]: ");
                         if launch.is_empty() || launch.eq_ignore_ascii_case("y") {
                             let core_exe = dst.join("Celestia-X1.exe");
@@ -881,6 +1165,93 @@ fn main() -> Result<()> {
                 _ => Ok(()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_uninstall, uninstall_gui_args, use_gui};
+
+    #[test]
+    fn gui_routing_preserves_cli_and_shortcuts() {
+        // mode, no args, GUI flag, CLI flag, uninstall mode, caller console, GUI result
+        for (mode, empty, gui, cli, selected_mode, console, expected) in [
+            ("interactive", true, false, false, false, false, true),
+            ("interactive", true, false, false, false, true, true),
+            ("interactive", false, false, true, false, true, false),
+            ("interactive", false, true, false, false, true, true),
+            ("install", false, false, false, false, false, false),
+            ("install", false, false, false, false, true, false),
+            ("uninstall", false, false, false, false, false, true),
+            ("uninstall", false, false, false, false, true, false),
+            ("uninstall", false, true, false, false, true, true),
+            ("uninstall", false, false, true, false, false, false),
+            ("uninstall", false, false, false, true, false, false),
+            (
+                "register-keyhook-task",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                "delete-keyhook-task",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                use_gui(mode, empty, gui, cli, selected_mode, console),
+                expected,
+                "mode={mode}, empty={empty}, gui={gui}, cli={cli}, selected={selected_mode}, console={console}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_uninstall_mode_is_rejected_without_side_effects() {
+        let error = run_uninstall("invalid", None).unwrap_err();
+        assert!(error.to_string().contains("Unknown uninstall mode"));
+    }
+
+    #[test]
+    fn uninstall_shortcut_keeps_sandbox_when_working_directory_changes() {
+        assert_eq!(uninstall_gui_args(None).unwrap(), "--gui --uninstall");
+        let sandbox = std::path::Path::new("sandbox with spaces");
+        assert_eq!(
+            uninstall_gui_args(Some(sandbox)).unwrap(),
+            format!(
+                "--gui --uninstall --sandbox \"{}\"",
+                std::env::current_dir()
+                    .unwrap()
+                    .join(sandbox)
+                    .join(".")
+                    .display()
+            )
+        );
+    }
+
+    #[test]
+    fn missing_sandbox_manifest_never_uses_live_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "celestia-missing-sandbox-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        assert!(!root.exists());
+        for mode in ["app-only", "full", "rescue-only"] {
+            let error = run_uninstall(mode, Some(&root)).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("valid sandbox installation manifest"));
+        }
+        assert!(!root.exists());
     }
 }
 

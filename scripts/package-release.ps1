@@ -28,7 +28,8 @@ if (-not (Test-Path (Join-Path $distDir "Celestia-X1.exe"))) {
 foreach ($file in @(
     'imageformats\qgif.dll', 'imageformats\qjpeg.dll',
     'Qt6QuickControls2.dll', 'Qt6QuickControls2Basic.dll', 'Qt6QuickControls2BasicStyleImpl.dll',
-    'Qt6QuickControls2Impl.dll', 'Qt6QuickTemplates2.dll',
+    'Qt6QuickControls2Impl.dll', 'Qt6QuickTemplates2.dll', 'Qt6QuickEffects.dll',
+    'qml\QtQuick\Effects\qmldir', 'qml\QtQuick\Effects\effectsplugin.dll',
     'qml\QtQuick\Controls\Basic\qmldir', 'qml\QtQuick\Controls\Basic\qtquickcontrols2basicstyleplugin.dll',
     'qml\QtQuick\Controls\Basic\impl\qmldir', 'qml\QtQuick\Controls\Basic\impl\qtquickcontrols2basicstyleimplplugin.dll',
     'qml\QtQuick\Templates\qmldir', 'qml\QtQuick\Templates\qtquicktemplates2plugin.dll'
@@ -58,16 +59,13 @@ $readme = @"
          Celestia-X1 Desktop Shell v$Version (Windows 11)
 ============================================================
 
-Cara Install (Per-User, Tanpa Admin / Tanpa UAC):
+Cara Install (Per-User; satu persetujuan admin saat install):
 1. Ekstrak seluruh isi ZIP ini ke folder sementara.
 2. Klik dua kali celestia-setup.exe di sebelah folder bundle.
-3. Pilih opsi:
-   - [1] Install Celestia-X1 (dengan Start Menu shortcut)
-   - [2] Install Celestia-X1 + Auto-Start saat login Windows
-4. Pilih folder instalasi sesuka hati:
-   - Tekan Enter untuk lokasi default,
-   - Ketik path folder custom (mis. D:\Apps\Celestia-X1), atau
-   - Ketik browse untuk membuka jendela pilih folder Windows!
+3. Di jendela setup, pilih folder instalasi lewat Browse.
+4. Aktifkan Auto-start jika diperlukan, lalu klik Install.
+5. Setujui UAC satu kali saat install agar helper Win-key takeover terdaftar.
+   Setelah itu shell dan Win-key takeover berjalan tanpa konfirmasi saat startup.
 
 Fitur Aman & Privasi:
 - Cuaca otomatis mendeteksi lokasi IP pengguna (bisa diganti manual di widget Weather).

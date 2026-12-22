@@ -116,7 +116,7 @@ function clears(rect, obstacles, gap = 24) {
 
 test('OSD stays attached at the nearest free gap for every bar edge and frame style', () => {
     for (const edge of edges) {
-        for (const style of ['full', 'top_left', 'left_only']) {
+        for (const style of ['full', 'top_left', 'bar_drawer_no_frame', 'left_only']) {
             const inset = layout.insets(edge, 52, style, true, 6, 'auto');
             const bounds = { x: inset.left, y: inset.top,
                 width: 1280 - inset.left - inset.right, height: 720 - inset.top - inset.bottom };
@@ -227,7 +227,7 @@ test('volume, mic and brightness OSD events remain visible while Controls is ope
 });
 test('all bar edges and popup positions stay inside the usable screen', () => {
     for (const edge of edges) {
-        for (const style of ['full', 'top_left', 'left_only']) {
+        for (const style of ['full', 'top_left', 'bar_drawer_no_frame', 'left_only']) {
             const ins = layout.insets(edge, 52, style, true, 6, 'auto');
             const bounds = { x: ins.left, y: ins.top,
                 width: 1280 - ins.left - ins.right, height: 720 - ins.top - ins.bottom };
@@ -268,6 +268,23 @@ test('avoidance preserves an unobstructed anchor and clamps oversized drawers', 
     for (const edge of edges) {
         inside(layout.edgeRect(edge, -1, 1200, 900, 640, 480,
             { left: 0, top: 0, right: 0, bottom: 0 }), bounds);
+    }
+});
+
+test('auto drawer edge sits opposite the bar on every side', () => {
+    assert.equal(layout.drawerEdge('left', 'auto'), 'right');
+    assert.equal(layout.drawerEdge('right', 'auto'), 'left');
+    assert.equal(layout.drawerEdge('top', 'auto'), 'bottom');
+    assert.equal(layout.drawerEdge('bottom', 'auto'), 'top');
+    assert.equal(layout.drawerEdge('left', 'left'), 'right');
+});
+
+test('Bar + Drawer (no frame) keeps the bar inset with no frame edges', () => {
+    for (const edge of edges) {
+        const ins = layout.insets(edge, 52, 'bar_drawer_no_frame', true, 6, 'auto');
+        for (const side of edges) {
+            assert.equal(ins[side], side === edge ? 52 : 0, `${edge}/${side}`);
+        }
     }
 });
 

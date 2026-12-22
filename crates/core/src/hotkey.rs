@@ -9,22 +9,46 @@
 
 use celestia_protocol::config::HotkeysConfig;
 use celestia_protocol::ipc::HotkeyStatusItem;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 use tracing::{info, warn};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    LPARAM, LRESULT, WPARAM,
+};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
     INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, ASFW_ANY, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL,
-    WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    UnhookWindowsHookEx, ASFW_ANY, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SW_HIDE,
+    WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+
+const KEYHOOK_ACTION_PIPE: &str = r"\\.\pipe\CelestiaX1KeyHook";
+const KEYHOOK_CONFIG_PIPE: &str = r"\\.\pipe\CelestiaX1KeyHookCfg";
 
 struct HookRuntime {
     tx: Mutex<Option<Sender<String>>>,
@@ -48,6 +72,410 @@ fn hook_rt() -> &'static HookRuntime {
         win_down: AtomicBool::new(false),
         win_combo_used: AtomicBool::new(false),
     })
+}
+
+static HELPER_ACTION_SERVER_STARTED: AtomicBool = AtomicBool::new(false);
+static HELPER_CONFIG_SERVER_STARTED: AtomicBool = AtomicBool::new(false);
+static HELPER_CONNECTED: AtomicBool = AtomicBool::new(false);
+static HELPER_SPAWNED: AtomicBool = AtomicBool::new(false);
+static HELPER_IS_HELPER: AtomicBool = AtomicBool::new(false);
+static HELPER_CONFIG_TX: OnceLock<Mutex<Option<Sender<String>>>> = OnceLock::new();
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn is_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+fn helper_config_line() -> String {
+    let rt = hook_rt();
+    let action = rt.win_key_action.lock().unwrap().clone();
+    let mut line = serde_json::json!({
+        "action": action,
+        "enabled": rt.win_takeover_enabled.load(Ordering::Relaxed),
+        "disable_in_games": rt.disable_in_games.load(Ordering::Relaxed),
+        "fullscreen": rt.fullscreen_game_active.load(Ordering::Relaxed),
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
+fn send_helper_config() {
+    let line = helper_config_line();
+    let slot = HELPER_CONFIG_TX.get_or_init(|| Mutex::new(None));
+    if let Some(tx) = slot.lock().unwrap().as_ref() {
+        let _ = tx.send(line);
+    }
+}
+
+fn write_helper_config(handle: HANDLE, line: &str) -> bool {
+    let mut written = 0u32;
+    unsafe {
+        WriteFile(handle, Some(line.as_bytes()), Some(&mut written), None).is_ok()
+            && written as usize == line.len()
+    }
+}
+
+fn ensure_helper_servers(on_trigger: Sender<String>) {
+    if !HELPER_ACTION_SERVER_STARTED.swap(true, Ordering::SeqCst) {
+        thread::spawn(move || {
+            let name = to_wide(KEYHOOK_ACTION_PIPE);
+            loop {
+                let handle = unsafe {
+                    CreateNamedPipeW(
+                        PCWSTR(name.as_ptr()),
+                        PIPE_ACCESS_INBOUND,
+                        PIPE_TYPE_BYTE
+                            | PIPE_READMODE_BYTE
+                            | PIPE_WAIT
+                            | PIPE_REJECT_REMOTE_CLIENTS,
+                        1,
+                        4096,
+                        4096,
+                        0,
+                        None,
+                    )
+                };
+                if handle == INVALID_HANDLE_VALUE {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                let connected = unsafe {
+                    match ConnectNamedPipe(handle, None) {
+                        Ok(()) => true,
+                        Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+                        Err(_) => false,
+                    }
+                };
+                if !connected {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                HELPER_CONNECTED.store(true, Ordering::SeqCst);
+                send_helper_config();
+                let mut acc = Vec::new();
+                let mut chunk = [0u8; 512];
+                loop {
+                    let mut nread = 0u32;
+                    let ok =
+                        unsafe { ReadFile(handle, Some(&mut chunk[..]), Some(&mut nread), None) };
+                    if ok.is_err() || nread == 0 {
+                        break;
+                    }
+                    acc.extend_from_slice(&chunk[..nread as usize]);
+                    while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = acc.drain(..=pos).collect();
+                        let action = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                        if !action.is_empty() {
+                            let _ = on_trigger.send(action);
+                        }
+                    }
+                }
+                HELPER_CONNECTED.store(false, Ordering::SeqCst);
+                HELPER_SPAWNED.store(false, Ordering::SeqCst);
+                hook_rt()
+                    .win_takeover_enabled
+                    .store(false, Ordering::SeqCst);
+                unsafe {
+                    let _ = DisconnectNamedPipe(handle);
+                    let _ = CloseHandle(handle);
+                }
+            }
+        });
+    }
+
+    if !HELPER_CONFIG_SERVER_STARTED.swap(true, Ordering::SeqCst) {
+        let (cfg_tx, cfg_rx) = mpsc::channel::<String>();
+        let slot = HELPER_CONFIG_TX.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some(cfg_tx);
+        thread::spawn(move || {
+            let name = to_wide(KEYHOOK_CONFIG_PIPE);
+            loop {
+                let handle = unsafe {
+                    CreateNamedPipeW(
+                        PCWSTR(name.as_ptr()),
+                        PIPE_ACCESS_OUTBOUND,
+                        PIPE_TYPE_BYTE
+                            | PIPE_READMODE_BYTE
+                            | PIPE_WAIT
+                            | PIPE_REJECT_REMOTE_CLIENTS,
+                        1,
+                        4096,
+                        4096,
+                        0,
+                        None,
+                    )
+                };
+                if handle == INVALID_HANDLE_VALUE {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                let connected = unsafe {
+                    match ConnectNamedPipe(handle, None) {
+                        Ok(()) => true,
+                        Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+                        Err(_) => false,
+                    }
+                };
+                if !connected {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let mut latest = helper_config_line();
+                while let Ok(line) = cfg_rx.try_recv() {
+                    latest = line;
+                }
+                let mut alive = write_helper_config(handle, &latest);
+                while alive {
+                    match cfg_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(line) => {
+                            latest = line;
+                            while let Ok(newer) = cfg_rx.try_recv() {
+                                latest = newer;
+                            }
+                            alive = write_helper_config(handle, &latest);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            alive = false;
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = DisconnectNamedPipe(handle);
+                    let _ = CloseHandle(handle);
+                }
+            }
+        });
+    }
+}
+
+fn start_scheduled_keyhook() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("schtasks.exe")
+        .args(["/run", "/tn", celestia_protocol::KEYHOOK_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    matches!(status, Ok(s) if s.success())
+}
+
+fn spawn_keyhook_helper() {
+    if HELPER_SPAWNED.swap(true, Ordering::SeqCst) || HELPER_CONNECTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        HELPER_SPAWNED.store(false, Ordering::SeqCst);
+        return;
+    };
+    thread::spawn(move || {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // At logon the Task Scheduler helper starts alongside the shell; give it a moment to
+        // connect before triggering the task again.
+        for _ in 0..5 {
+            if HELPER_CONNECTED.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if !HELPER_CONNECTED.load(Ordering::SeqCst) {
+            if start_scheduled_keyhook() {
+                for _ in 0..30 {
+                    if HELPER_CONNECTED.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+        if !HELPER_CONNECTED.load(Ordering::SeqCst) {
+            let file = to_wide(&exe.to_string_lossy());
+            let params = to_wide("--keyhook");
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+                lpVerb: w!("runas"),
+                lpFile: PCWSTR(file.as_ptr()),
+                lpParameters: PCWSTR(params.as_ptr()),
+                nShow: SW_HIDE.0,
+                ..Default::default()
+            };
+            let result = unsafe { ShellExecuteExW(&mut info) };
+            if let Err(e) = result {
+                warn!("Elevated Win-key helper launch failed or was cancelled: {e}");
+                HELPER_SPAWNED.store(false, Ordering::SeqCst);
+            } else {
+                thread::sleep(Duration::from_secs(5));
+                if !HELPER_CONNECTED.load(Ordering::SeqCst) {
+                    HELPER_SPAWNED.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        if com.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+    });
+}
+
+fn run_elevated_keyhook_session() {
+    let action_name = to_wide(KEYHOOK_ACTION_PIPE);
+    let config_name = to_wide(KEYHOOK_CONFIG_PIPE);
+    let mut action_pipe: Option<HANDLE> = None;
+    let mut config_pipe: Option<HANDLE> = None;
+    for _ in 0..60 {
+        if action_pipe.is_none() {
+            if let Ok(h) = unsafe {
+                CreateFileW(
+                    PCWSTR(action_name.as_ptr()),
+                    GENERIC_WRITE.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    HANDLE::default(),
+                )
+            } {
+                action_pipe = Some(h);
+            }
+        }
+        if config_pipe.is_none() {
+            if let Ok(h) = unsafe {
+                CreateFileW(
+                    PCWSTR(config_name.as_ptr()),
+                    GENERIC_READ.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    HANDLE::default(),
+                )
+            } {
+                config_pipe = Some(h);
+            }
+        }
+        if action_pipe.is_some() && config_pipe.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (Some(action_pipe), Some(config_pipe)) = (action_pipe, config_pipe) else {
+        unsafe {
+            if let Some(h) = action_pipe {
+                let _ = CloseHandle(h);
+            }
+            if let Some(h) = config_pipe {
+                let _ = CloseHandle(h);
+            }
+        }
+        return;
+    };
+
+    let rt = hook_rt();
+    rt.win_takeover_enabled.store(false, Ordering::SeqCst);
+    rt.disable_in_games.store(true, Ordering::SeqCst);
+    rt.fullscreen_game_active.store(false, Ordering::SeqCst);
+    let (act_tx, act_rx) = mpsc::channel::<String>();
+    *rt.tx.lock().unwrap() = Some(act_tx);
+
+    let action_raw = action_pipe.0 as usize;
+    let writer = thread::spawn(move || {
+        while let Ok(action) = act_rx.recv() {
+            let mut line = action;
+            line.push('\n');
+            let mut written = 0u32;
+            let _ = unsafe {
+                WriteFile(
+                    HANDLE(action_raw as *mut _),
+                    Some(line.as_bytes()),
+                    Some(&mut written),
+                    None,
+                )
+            };
+        }
+    });
+
+    let mut acc = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let mut nread = 0u32;
+        let ok = unsafe { ReadFile(config_pipe, Some(&mut chunk[..]), Some(&mut nread), None) };
+        if ok.is_err() || nread == 0 {
+            break;
+        }
+        acc.extend_from_slice(&chunk[..nread as usize]);
+        while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = acc.drain(..=pos).collect();
+            let raw = String::from_utf8_lossy(&line_bytes);
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+                continue;
+            };
+            if v.get("quit").and_then(|x| x.as_bool()).unwrap_or(false) {
+                return;
+            }
+            if let Some(act) = v.get("action").and_then(|x| x.as_str()) {
+                *rt.win_key_action.lock().unwrap() = act.to_string();
+            }
+            if let Some(b) = v.get("enabled").and_then(|x| x.as_bool()) {
+                rt.win_takeover_enabled.store(b, Ordering::SeqCst);
+            }
+            if let Some(b) = v.get("disable_in_games").and_then(|x| x.as_bool()) {
+                rt.disable_in_games.store(b, Ordering::SeqCst);
+            }
+            if let Some(b) = v.get("fullscreen").and_then(|x| x.as_bool()) {
+                rt.fullscreen_game_active.store(b, Ordering::SeqCst);
+            }
+        }
+    }
+    rt.win_takeover_enabled.store(false, Ordering::SeqCst);
+    *rt.tx.lock().unwrap() = None;
+    drop(writer);
+    unsafe {
+        let _ = CloseHandle(action_pipe);
+        let _ = CloseHandle(config_pipe);
+    }
+}
+
+pub fn run_elevated_keyhook() {
+    HELPER_IS_HELPER.store(true, Ordering::SeqCst);
+    thread::spawn(|| unsafe {
+        if let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_takeover_hook_proc), None, 0) {
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+            let _ = UnhookWindowsHookEx(h);
+        }
+    });
+    loop {
+        run_elevated_keyhook_session();
+        thread::sleep(Duration::from_millis(400));
+    }
 }
 
 /// Injects an unassigned mask key (`0xE8`, the exact technique Microsoft PowerToys uses)
@@ -101,9 +529,13 @@ impl HotkeyGuard {
     }
 
     pub fn set_fullscreen_game(&self, active: bool) {
-        hook_rt()
+        if hook_rt()
             .fullscreen_game_active
-            .store(active, Ordering::Relaxed);
+            .swap(active, Ordering::Relaxed)
+            != active
+        {
+            send_helper_config();
+        }
     }
 
     pub fn statuses(&self) -> Vec<HotkeyStatusItem> {
@@ -135,6 +567,12 @@ impl HotkeyGuard {
             .store(cfg.disable_in_games, Ordering::SeqCst);
         rt.win_down.store(false, Ordering::SeqCst);
         rt.win_combo_used.store(false, Ordering::SeqCst);
+
+        if enable_win_hook && !is_process_elevated() {
+            ensure_helper_servers(self.on_trigger.clone());
+            spawn_keyhook_helper();
+        }
+        send_helper_config();
 
         if !cfg.enabled {
             *self.statuses.lock().unwrap() = vec![HotkeyStatusItem {
@@ -286,6 +724,9 @@ unsafe extern "system" fn win_takeover_hook_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if code < 0 {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    if HELPER_CONNECTED.load(Ordering::Relaxed) && !HELPER_IS_HELPER.load(Ordering::Relaxed) {
         return CallNextHookEx(None, code, wparam, lparam);
     }
     let rt = hook_rt();
