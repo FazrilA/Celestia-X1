@@ -25,6 +25,9 @@ QtObject {
     readonly property var previewRect: taskbarPeek && taskbarPeek.visible
         ? [{ x: taskbarPeek.visualX, y: taskbarPeek.visualY,
              width: taskbarPeek.width, height: taskbarPeek.height }] : []
+    // Reserve the whole capsule through reveal/close so lyrics dodge only once, not every frame.
+    readonly property var osdRect: rightOsd && rightOsd.visible && rightOsd.surfaceOpen
+        ? [rightOsd.placement] : []
     // Monitor-local base rect of the active bar tooltip (used only for dodge calculations).
     readonly property var tooltipObstacle: {
         const t = leftBar ? leftBar.tooltipBaseRect : null
@@ -57,6 +60,32 @@ QtObject {
         return out.filter(r => r.width > 0.5 && r.height > 0.5)
     }
 
+    function backgroundOccluders(role) {
+        if (!screenFrame) return []
+        // Match WinSurface's front-to-back native band, not the most recently opened window.
+        const cards = [
+            ["notif", topRightNotif, {x: topRightNotif?.visualX, y: topRightNotif?.visualY,
+                width: topRightNotif?.visualWidth, height: topRightNotif?.visualHeight}, topRightNotif?.surfaceRadii, topRightNotif?.surfaceOpacity],
+            ["launchpad", launchpadWin, {x: launchpadWin?.visualX, y: launchpadWin?.visualY,
+                width: launchpadWin?.visualWidth, height: launchpadWin?.visualHeight}, launchpadWin?.surfaceRadii, launchpadWin?.drawerMode ? 1 : 0],
+            ["launcher", bottomLauncher, {x: bottomLauncher?.visualX, y: bottomLauncher?.visualY,
+                width: bottomLauncher?.visualWidth, height: bottomLauncher?.visualHeight}, bottomLauncher?.surfaceRadii, 1],
+            ["drawer", topDrawer, screenFrame.drawerBodyRect, screenFrame.drawerBodyRadii, topDrawer?.surfaceOpen ? 1 : 0],
+            ["popout", leftPopout, screenFrame.popoutBodyRect, screenFrame.popoutBodyRadii, 1],
+            ["osd", rightOsd, {x: rightOsd?.visualX, y: rightOsd?.visualY,
+                width: rightOsd?.visualWidth, height: rightOsd?.visualHeight}, rightOsd?.surfaceRadii, 1]
+        ]
+        let out = []
+        for (const card of cards) {
+            if (card[0] === role) break
+            const rect = card[2]
+            if (card[1]?.visible && card[4] > 0 && rect.width > 0.5 && rect.height > 0.5)
+                out.push({x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                    radii: card[3], opacity: card[4]})
+        }
+        return out
+    }
+
     property var screenFrame: ScreenFrameWindow {
         targetScreen: root.primaryScreen
         drawerCenter: topDrawer.shaderCenter
@@ -66,6 +95,7 @@ QtObject {
         drawerHandleVisible: topDrawer.hoverAllowed
         drawerHandleInset: topDrawer.edgeInset
         drawerHandleCovered: topDrawer.surfaceOpen
+        drawerBodyVisible: topDrawer.visible && topDrawer.surfaceOpen
         launcherWidth: bottomLauncher.visible ? bottomLauncher.visualWidth : 0
         launcherHeight: bottomLauncher.visible ? bottomLauncher.visualHeight : 0
         launcherCornerRadius: 22
@@ -188,6 +218,8 @@ QtObject {
     }
 
     property var leftPopout: LeftPopoutWindow {
+        backgroundOccluders: root.backgroundOccluders("popout")
+        surfaceRadii: screenFrame.popoutBodyRadii
         targetScreen: root.primaryScreen
         barTriggerHovered: leftBar.hoveringPopoutWidget && leftBar.hoveredPopoutSection !== "search" && leftBar.hoveredPopoutSection !== "launchpad"
         onOpenSettingsWindowRequested: function(tabIndex) {
@@ -197,6 +229,8 @@ QtObject {
     }
 
     property var topDrawer: TopDrawerWindow {
+        backgroundOccluders: root.backgroundOccluders("drawer")
+        surfaceRadii: screenFrame.drawerBodyRadii
         targetScreen: root.primaryScreen
         onExpandedChanged: WinSurface.setOutsideClickWatch(expanded)
         onOpenSettingsRequested: {
@@ -218,12 +252,14 @@ QtObject {
     }
 
     property var bottomLauncher: BottomLauncherWindow {
+        backgroundOccluders: root.backgroundOccluders("launcher")
         surfaceRadii: screenFrame.surfaceRadii(visualX, visualY, visualWidth, visualHeight, 22, screenFrame.notifContact)
         targetScreen: root.primaryScreen
         barTriggerHovered: leftBar.hoveredPopoutSection === "search"
     }
 
     property var launchpadWin: LaunchpadWindow {
+        backgroundOccluders: root.backgroundOccluders("launchpad")
         surfaceRadii: screenFrame.surfaceRadii(visualX, visualY, visualWidth, visualHeight, 22, screenFrame.notifContact)
         targetScreen: root.primaryScreen
         barTriggerHovered: leftBar.hoveredPopoutSection === "launchpad"
@@ -283,6 +319,8 @@ QtObject {
     }
 
     property var rightOsd: OsdWindow {
+        backgroundOccluders: root.backgroundOccluders("osd")
+        surfaceRadii: screenFrame.osdBodyRadii
         avoidRects: root.popupObstacles.concat(topDrawer.visible && !topDrawer.surfaceOpen
             ? [root.panelRect(topDrawer.drawerEdge, topDrawer.shaderCenter, topDrawer.visualWidth, topDrawer.visualHeight)] : [])
             .concat(topRightNotif.visible ? [{x: topRightNotif.visualX,
@@ -310,10 +348,10 @@ QtObject {
         }
     }
 
-    // Top-Left Synced Lyrics Pill right beside X1 (auto-dodges rightward when a top-left drawer opens!)
+    // Lyrics yield to resolved transient surfaces; none of them dodge lyrics back.
     property var topLyrics: TopLyricsWindow {
         targetScreen: root.primaryScreen
-        avoidRects: root.popupObstacles.concat(root.notificationRect)
+        avoidRects: root.popupObstacles.concat(root.notificationRect, root.osdRect, leftBar.tooltipRect)
         dashboardCenterX: topDrawer.drawerEdge === "top" || topDrawer.drawerEdge === "bottom"
                           ? topDrawer.shaderCenter : (topDrawer.targetScreen ? topDrawer.targetScreen.width * 0.5 : Screen.width * 0.5)
         dashboardCenterY: topDrawer.drawerEdge === "left" || topDrawer.drawerEdge === "right"

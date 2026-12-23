@@ -31,6 +31,7 @@
 
 namespace {
 constexpr UINT kAppBarCallbackMsg = WM_APP + 0x41;
+QHash<HWINEVENTHOOK, WinSurfaceHelper *> layerWatchers;
 
 QScreen *findQtScreenByName(const QString &screenName) {
     if (!screenName.isEmpty()) {
@@ -316,6 +317,12 @@ HWND layerHandle(QWindow *window) {
 }
 } // namespace
 
+void CALLBACK WinSurfaceHelper::layerReordered(HWINEVENTHOOK hook, DWORD, HWND window,
+    LONG, LONG, DWORD, DWORD) {
+    if (window != GetDesktopWindow()) return;
+    if (auto *helper = layerWatchers.value(hook)) helper->queueLayerCheck();
+}
+
 WinSurfaceHelper::WinSurfaceHelper(QObject *parent) : QObject(parent) {
     // Never install a global WH_MOUSE_LL hook on the Qt GUI thread (causes system-wide cursor freezes
     // and scroll lag whenever Qt initializes/paints). Poll mouse button rising edge ONLY when needed.
@@ -335,6 +342,11 @@ WinSurfaceHelper::WinSurfaceHelper(QObject *parent) : QObject(parent) {
     if (qApp) {
         qApp->installNativeEventFilter(this);
         connect(qApp, &QGuiApplication::focusWindowChanged, this, &WinSurfaceHelper::queueLayerCheck);
+        // Qt's native filter cannot see another process splitting a popup from its backdrop.
+        m_layerReorderHook = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER,
+            nullptr, &WinSurfaceHelper::layerReordered, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        if (m_layerReorderHook) layerWatchers.insert(m_layerReorderHook, this);
+        else qWarning("Cannot watch shell layer reordering: %lu", GetLastError());
     }
 }
 
@@ -354,6 +366,10 @@ void WinSurfaceHelper::setOutsideClickWatch(bool active) {
 
 WinSurfaceHelper::~WinSurfaceHelper() {
     m_outsideClickTimer.stop();
+    if (m_layerReorderHook) {
+        layerWatchers.remove(m_layerReorderHook);
+        UnhookWinEvent(m_layerReorderHook);
+    }
     if (qApp) {
         qApp->removeNativeEventFilter(this);
     }

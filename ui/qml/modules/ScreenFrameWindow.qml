@@ -16,6 +16,7 @@ Window {
     property bool drawerHandleVisible: false
     property real drawerHandleInset: 0
     property bool drawerHandleCovered: false
+    property bool drawerBodyVisible: false
     property real launcherWidth: 0
     property real launcherHeight: 0
     property real launcherCornerRadius: 22
@@ -110,11 +111,11 @@ Window {
         return 0.0
     }
 
-    function surfaceRadii(x, y, w, h, radius, neighbors) {
+    function surfaceRadii(x, y, w, h, radius, neighbors, contactTolerance) {
         const radii = SurfaceLayout.cornerRadii(
             {x: x, y: y, width: w, height: h},
             {left: leftEdge, top: topEdge, right: width - rightEdge, bottom: height - bottomEdge},
-            radius, neighbors
+            radius, neighbors, contactTolerance
         )
         return Qt.vector4d(radii.topLeft, radii.topRight, radii.bottomRight, radii.bottomLeft)
     }
@@ -132,6 +133,17 @@ Window {
     readonly property int topEdge: edgeSizeFor("top")
     readonly property int rightEdge: edgeSizeFor("right")
     readonly property int bottomEdge: edgeSizeFor("bottom")
+    readonly property var drawerBodyRect: SurfaceLayout.edgeRect(resolvedDrawerEdge, drawerCenter,
+        drawerWidth, drawerHeight, width, height,
+        {left: leftEdge, top: topEdge, right: rightEdge, bottom: bottomEdge})
+    readonly property var popoutBodyRect: SurfaceLayout.edgeRect(barEdge, leftPopoutCenter,
+        leftPopoutWidth, leftPopoutHeight, width, height,
+        {left: leftEdge, top: topEdge, right: rightEdge, bottom: bottomEdge})
+    readonly property vector4d drawerBodyRadii: surfaceRadii(drawerBodyRect.x, drawerBodyRect.y,
+        drawerBodyRect.width, drawerBodyRect.height, drawerCornerRadius, notifContact, 8)
+    readonly property vector4d popoutBodyRadii: surfaceRadii(popoutBodyRect.x, popoutBodyRect.y,
+        popoutBodyRect.width, popoutBodyRect.height, leftPopoutCornerRadius, notifContact, 8)
+    readonly property vector4d osdBodyRadii: surfaceRadii(osdX, osdY, osdWidth, osdHeight, osdCornerRadius, [])
 
     screen: targetScreen
     visible: !Core.fullscreenActive
@@ -202,6 +214,13 @@ Window {
             frameWin.drawerHeight,
             frameWin.drawerCornerRadius
         )
+        property vector4d drawerCardRect: frameWin.drawerBodyVisible
+            ? Qt.vector4d(frameWin.drawerBodyRect.x, frameWin.drawerBodyRect.y, frameWin.drawerWidth, frameWin.drawerHeight)
+            : Qt.vector4d(0, 0, 0, 0)
+        property vector4d popoutCardRect: Qt.vector4d(frameWin.popoutBodyRect.x, frameWin.popoutBodyRect.y,
+            frameWin.leftPopoutWidth, frameWin.leftPopoutHeight)
+        property vector4d drawerRadii: frameWin.drawerBodyRadii
+        property vector4d popoutRadii: frameWin.popoutBodyRadii
         property vector4d launcherRect: Qt.vector4d(
             frameWin.launcherX,
             frameWin.launcherY,
@@ -215,9 +234,7 @@ Window {
             frameWin.osdWidth,
             frameWin.osdHeight
         )
-        property vector4d osdRadii: frameWin.osdWidth > 0 && frameWin.osdHeight > 0
-            ? frameWin.surfaceRadii(frameWin.osdX, frameWin.osdY, frameWin.osdWidth, frameWin.osdHeight, frameWin.osdCornerRadius, [])
-            : Qt.vector4d(frameWin.osdCornerRadius, frameWin.osdCornerRadius, frameWin.osdCornerRadius, frameWin.osdCornerRadius)
+        property vector4d osdRadii: frameWin.osdBodyRadii
         property real osdEdge: frameWin.edgeToId(frameWin.osdEdge)
         property vector4d leftPopoutRect: Qt.vector4d(
             frameWin.leftPopoutCenter,
@@ -267,7 +284,7 @@ Window {
         property real filletK: 22.0
 
         Behavior on fillColor {
-            ColorAnimation { duration: 240; easing.type: Easing.OutCubic }
+            ColorAnimation { duration: 220; easing.type: Easing.OutCubic }
         }
         Behavior on rimColor {
             ColorAnimation { duration: 240; easing.type: Easing.OutCubic }

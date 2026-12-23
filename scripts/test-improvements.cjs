@@ -112,10 +112,10 @@ test('settings moved out of Popups and Drawers', () => {
     assert.doesNotMatch(presentation, /MEDIA TITLE MOTION|X1 DASHBOARD WIDGET|LYRICS PILL/);
 });
 
-test('compact and expanded lyrics dodge the live notification footprint at every anchor', () => {
+test('compact and expanded lyrics dodge transient surfaces at every anchor', () => {
     const main = read('ui/qml/Main.qml');
     const lyrics = read('ui/qml/modules/TopLyricsWindow.qml');
-    assert.match(main, /property var topLyrics: TopLyricsWindow \{[\s\S]*?avoidRects: root\.popupObstacles\.concat\(root\.notificationRect\)/);
+    assert.match(main, /property var topLyrics: TopLyricsWindow \{[\s\S]*?avoidRects: root\.popupObstacles\.concat\(root\.notificationRect, root\.osdRect, leftBar\.tooltipRect\)/);
     const context = vm.createContext({});
     vm.runInContext(read('ui/qml/components/SurfaceLayout.js').replace(/^\.pragma library\s*/, ''), context);
     const bounds = { x: 60, y: 14, width: 1846, height: 1052 };
@@ -149,7 +149,7 @@ test('preview is an independent obstacle and popup avoidance cannot feed back th
     assert.match(main, /previewRect: taskbarPeek && taskbarPeek\.visible/);
     assert.match(main, /drawerRects\(false\)\.concat\(previewRect\)/);
     assert.match(main, /targetRects: root\.drawerRects\(true\).*\.concat\(root\.previewRect\)/);
-    const obstacles = main.match(/readonly property var popupObstacles: ([\s\S]*?)\n\n/)[1];
+    const obstacles = main.match(/readonly property var popupObstacles: ([\s\S]*?)\r?\n\r?\n/)[1];
     assert.match(obstacles, /topRightNotif\.wantsVisible \|\| topRightNotif\.revealProgress > 0/);
     assert.doesNotMatch(obstacles, /topRightNotif\.visible/);
     assert.match(preview, /color: Theme\.surface\s/);

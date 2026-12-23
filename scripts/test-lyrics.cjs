@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const source = fs.readFileSync(path.join(__dirname, '../ui/qml/modules/TopLyricsWindow.qml'), 'utf8');
 function context() {
     const scope = vm.createContext({ Core: { lyricsLineEndMs: 9000, mediaPlaying: true } });
-    for (const name of ['karaokeState', 'recomputeSmoothProgress']) {
+    for (const name of ['karaokeState', 'recomputeSmoothProgress', 'updateDisplayedLyrics']) {
         const fn = source.match(new RegExp(`    function ${name}\\([^]*?\\n    \\}`, 'm'));
         assert.ok(fn, `${name} must remain testable from the actual QML source`);
         vm.runInContext(fn[0], scope);
@@ -131,6 +131,64 @@ test('interpolation is bounded, offset applied once, pause and seek replace the 
     Object.assign(scope, { syncMediaPosMs: 9000, syncClockMs: 2000, now: 2000 });
     scope.recomputeSmoothProgress();
     assert.equal(scope.playbackPositionMs, 9250);
+});
+
+test('valid blank gaps stay blank at all three display entry points instead of showing a status note', () => {
+    const scope = context();
+    const entries = [...source.matchAll(/(?:const incoming|displayedLine) = ([^\n]*Core\.[^\n]*)/g)];
+    assert.equal(entries.length, 3);
+    for (const [, expression] of entries) {
+        Object.assign(scope.Core, { lyricsHasLyrics: true, lyricsCurrentLine: '', lyricsStatusNote: 'Manual file warning' });
+        assert.equal(vm.runInContext(expression, scope), '');
+        scope.Core.lyricsCurrentLine = 'next';
+        assert.equal(vm.runInContext(expression, scope), 'next');
+        scope.Core.lyricsHasLyrics = false;
+        scope.Core.lyricsCurrentLine = '';
+        assert.equal(vm.runInContext(expression, scope), 'Manual file warning');
+    }
+});
+
+test('blank lyric gaps retain visibility while respecting playback, settings and fullscreen', () => {
+    const scope = context();
+    const expression = source.match(/readonly property bool shouldShow: ([^]*?)\n\s*readonly property string barEdge/);
+    assert.ok(expression);
+    Object.assign(scope, { visibleBySetting: true, expanded: false, blockedByFullscreen: false });
+    Object.assign(scope.Core, { lyricsHasLyrics: true, lyricsCurrentLine: '', lyricsStatusNote: '' });
+    const visible = () => !!vm.runInContext(expression[1], scope);
+    assert.equal(visible(), true);
+    scope.Core.mediaPlaying = false;
+    assert.equal(visible(), false);
+    scope.expanded = true;
+    assert.equal(visible(), true);
+    scope.blockedByFullscreen = true;
+    assert.equal(visible(), false);
+    scope.blockedByFullscreen = false;
+    scope.visibleBySetting = false;
+    assert.equal(visible(), false);
+    scope.visibleBySetting = true;
+    scope.Core.lyricsHasLyrics = false;
+    assert.equal(visible(), false);
+    scope.Core.lyricsStatusNote = 'No valid timestamps';
+    assert.equal(visible(), true);
+});
+
+test('expanded lyrics follow a selectable empty gap row and backwards seeks', () => {
+    const scope = context();
+    let transitions = 0;
+    Object.assign(scope, {
+        expanded: true, displayedLine: 'first', outgoingLine: '',
+        fullLyricsList: { count: 3, currentIndex: 0 },
+        lineTransAnim: { restart: () => transitions++ },
+    });
+    Object.assign(scope.Core, { lyricsHasLyrics: true, lyricsStatusNote: 'Warning' });
+    for (const [index, text] of [[1, ''], [2, 'next'], [1, ''], [0, 'first']]) {
+        Object.assign(scope.Core, { lyricsActiveIndex: index, lyricsCurrentLine: text });
+        scope.updateDisplayedLyrics();
+        assert.equal(scope.displayedLine, text);
+        assert.equal(scope.fullLyricsList.currentIndex, index);
+    }
+    assert.equal(transitions, 4);
+    assert.match(source, /height: Math\.max\(28, baseLyricTxt\.implicitHeight/);
 });
 
 test('lyric glyph layers use plain text and a glyph-only shadow instead of HTML/character tokens', () => {

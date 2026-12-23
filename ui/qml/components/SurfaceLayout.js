@@ -157,27 +157,28 @@ function avoidEdge(edge, coord, length, depth, sw, sh, inset, obstacles, gap) {
     return best
 }
 
-function cornerRadii(rect, bounds, radius, neighbors) {
+function cornerRadii(rect, bounds, radius, neighbors, contactTolerance) {
     radius = Math.max(0, Math.min(radius, rect.width * 0.5, rect.height * 0.5))
     let topLeft = radius
     let topRight = radius
     let bottomRight = radius
     let bottomLeft = radius
     const tolerance = 1
+    const edgeTolerance = contactTolerance === undefined ? tolerance : contactTolerance
 
-    if (rect.x <= bounds.left + tolerance) {
+    if (rect.x <= bounds.left + edgeTolerance) {
         topLeft = 0
         bottomLeft = 0
     }
-    if (rect.y <= bounds.top + tolerance) {
+    if (rect.y <= bounds.top + edgeTolerance) {
         topLeft = 0
         topRight = 0
     }
-    if (rect.x + rect.width >= bounds.right - tolerance) {
+    if (rect.x + rect.width >= bounds.right - edgeTolerance) {
         topRight = 0
         bottomRight = 0
     }
-    if (rect.y + rect.height >= bounds.bottom - tolerance) {
+    if (rect.y + rect.height >= bounds.bottom - edgeTolerance) {
         bottomRight = 0
         bottomLeft = 0
     }

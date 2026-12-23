@@ -22,6 +22,10 @@ layout(std140, binding = 0) uniform buf {
     vec4 osdRadii;
     vec4 drawerLimits;
     vec4 popoutLimits;
+    vec4 drawerCardRect;
+    vec4 popoutCardRect;
+    vec4 drawerRadii;
+    vec4 popoutRadii;
     vec4 barMeta;        // x=barEdgeId, y=drawerEdgeId, z=launchpadEdgeId, w=launcherEdgeId
     vec4 barStyle;       // islands, rail height, island radius, edge radius
     vec4 group0;
@@ -251,8 +255,23 @@ void main() {
     mask = mix(baseMask, mask, clamp(notifOpacity, 0.0, 1.0));
     float rim = (1.0 - smoothstep(0.0, 1.35, abs(dSolid))) * mask;
 
-    vec3 rgb = mix(fillColor.rgb, rimColor.rgb, rim * rimColor.a);
+    // Unpremultiply Qt color uniforms before mixing, then premultiply once at output.
+    vec3 rgb = mix(fillColor.rgb / max(fillColor.a, 0.0001),
+                   rimColor.rgb / max(rimColor.a, 0.0001), rim * rimColor.a);
     float alpha = fillColor.a * mask * qt_Opacity;
+    // Content windows own their cards; only the liquid shoulders remain in this window.
+    float localAlpha = 1.0;
+    localAlpha *= 1.0 - surfaceCoverage(cardDistance(p, drawerCardRect, drawerRadii));
+    localAlpha *= 1.0 - surfaceCoverage(cardDistance(p, popoutCardRect, popoutRadii));
+    localAlpha *= 1.0 - surfaceCoverage(cardDistance(p, launcherRect, launcherRadii));
+    localAlpha *= 1.0 - surfaceCoverage(cardDistance(p, launchpadRect, launchpadRadii));
+    localAlpha *= 1.0 - surfaceCoverage(cardDistance(p, osdRect, osdRadii));
+    if (notifOpacity > 0.0 && notifRect.z > 0.5 && notifRect.w > 0.5) {
+        localAlpha *= 1.0 - surfaceCoverage(cardDistance(p, notifRect, notifRadii))
+            * clamp(notifOpacity, 0.0, 1.0);
+    }
+    float cardAlpha = fillColor.a * (1.0 - localAlpha) * qt_Opacity;
+    alpha = max(0.0, (alpha - cardAlpha) / max(1.0 - cardAlpha, 0.0001));
 
     fragColor = vec4(rgb * alpha, alpha);
 }

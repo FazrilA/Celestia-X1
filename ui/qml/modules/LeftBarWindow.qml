@@ -168,6 +168,9 @@ Window {
     property var avoidRects: []
     readonly property var tooltipBaseRect: trayTooltipWin ? trayTooltipWin.baseScreenRect
                                                           : ({ x: 0, y: 0, width: 0, height: 0 })
+    readonly property var tooltipRect: trayTooltipWin && trayTooltipWin.visible
+        ? [{ x: trayTooltipWin.x - trayTooltipWin.originX, y: trayTooltipWin.y - trayTooltipWin.originY,
+             width: trayTooltipWin.calcW, height: trayTooltipWin.calcH }] : []
 
     readonly property var fallbackLayout: [
         { id: "x1", section: "top", visible: true },

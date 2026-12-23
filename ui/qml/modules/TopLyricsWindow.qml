@@ -114,7 +114,7 @@ Window {
     }
 
     function updateDisplayedLyrics() {
-        const incoming = Core.lyricsCurrentLine || Core.lyricsStatusNote || ""
+        const incoming = (Core.lyricsHasLyrics ? Core.lyricsCurrentLine : Core.lyricsStatusNote) || ""
         if (incoming !== displayedLine) {
             outgoingLine = displayedLine
             displayedLine = incoming
@@ -261,7 +261,6 @@ Window {
     readonly property bool shouldShow: visibleBySetting
                                        && (Core.lyricsHasLyrics || (Core.lyricsStatusNote && Core.lyricsStatusNote.length > 0))
                                        && (Core.mediaPlaying || expanded)
-                                       && (Core.lyricsCurrentLine.length > 0 || (Core.lyricsStatusNote && Core.lyricsStatusNote.length > 0))
                                        && !blockedByFullscreen
 
     readonly property string barEdge: Core.barPosition || "left"
@@ -360,6 +359,9 @@ Window {
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
 
+    // Mark placement explicit so Qt cannot auto-center the HWND when lyrics resume.
+    x: (targetScreen ? targetScreen.virtualX : 0) + Math.round(surfaceX)
+    y: (targetScreen ? targetScreen.virtualY : 0) + Math.round(surfaceY)
     width: surfaceWidth
     height: surfaceHeight
 
@@ -384,9 +386,10 @@ Window {
 
     function updateBackingSize() {
         if (!geometryReady) return
-        // Reserve the panel before a click; resizing a visible DXGI surface stalls presentation.
-        backingWidth = visible ? Math.max(backingWidth, winW, panelWidth) : winW
-        backingHeight = visible ? Math.max(backingHeight, pillHeight + panelGap + panelHeight) : winH
+        // Keep the backing through lyric gaps so a stale compact frame cannot flash on re-show.
+        const retain = visible || (Core.mediaPlaying && Core.lyricsHasLyrics)
+        backingWidth = retain ? Math.max(backingWidth, winW, panelWidth) : winW
+        backingHeight = retain ? Math.max(backingHeight, pillHeight + panelGap + panelHeight) : winH
     }
 
     function updateInputMask() {
@@ -465,7 +468,7 @@ Window {
     onVisibleChanged: {
         updateBackingSize()
         if (visible) {
-            displayedLine = Core.lyricsCurrentLine || Core.lyricsStatusNote || ""
+            displayedLine = (Core.lyricsHasLyrics ? Core.lyricsCurrentLine : Core.lyricsStatusNote) || ""
             syncMediaPosMs = Core.mediaPositionMs
             syncClockMs = Date.now()
             recomputeSmoothProgress()
@@ -529,6 +532,7 @@ Window {
     Connections {
         target: Core
         function onMediaChanged() {
+            lyricsWin.updateBackingSize()
             lyricsWin.syncMediaPosMs = Core.mediaPositionMs
             lyricsWin.syncClockMs = Date.now()
             lyricsWin.recomputeSmoothProgress()
@@ -562,7 +566,7 @@ Window {
     }
 
     Component.onCompleted: {
-        displayedLine = Core.lyricsCurrentLine || Core.lyricsStatusNote || ""
+        displayedLine = (Core.lyricsHasLyrics ? Core.lyricsCurrentLine : Core.lyricsStatusNote) || ""
         syncMediaPosMs = Core.mediaPositionMs
         syncClockMs = Date.now()
         WinSurface.configureShellWindow(lyricsWin, false, false)
@@ -959,6 +963,7 @@ Window {
                 // Full Scrollable Karaoke Lyrics ListView (YouTube Music / ytm-rs smooth pacing!)
                 ListView {
                     id: fullLyricsList
+                    objectName: "fullLyricsList"
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
@@ -992,7 +997,7 @@ Window {
                         height: Math.max(28, baseLyricTxt.implicitHeight + (isCurrent ? 12 : 4))
 
                         Rectangle {
-                            visible: isCurrent
+                            visible: isCurrent && modelData.text.length > 0
                             anchors.fill: parent
                             anchors.leftMargin: -4
                             anchors.rightMargin: -4

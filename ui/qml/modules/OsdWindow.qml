@@ -13,6 +13,8 @@ Window {
     required property var targetScreen
     property real anchorCenterY: 640
     property bool shown: false
+    property vector4d surfaceRadii: Qt.vector4d(20, 20, 20, 20)
+    property var backgroundOccluders: []
     property var avoidRects: []
     property var targetRects: []
     property bool geometryReady: false
@@ -153,20 +155,28 @@ Window {
         function onLogicalPixelDensityChanged() { Qt.callLater(osdWin.syncPosition) }
     }
 
-    // Content clips smoothly outward from ANY of the 4 bar edges while ScreenFrameWindow draws the liquid body!
-    Item {
+    // Keep the body with its contents; the frame supplies only the liquid shoulders.
+    RoundedSurface {
+        objectName: "surfaceBackground"
+        textureBounds: Qt.size(osdWin.pillW, osdWin.pillH)
         x: osdWin.surfaceEdge === "right" ? (parent.width - width) : 0
         y: osdWin.surfaceEdge === "bottom" ? (parent.height - height) : 0
         width: osdWin.isHorizontalOsd ? osdWin.width : osdWin.visualWidth
         height: osdWin.isHorizontalOsd ? osdWin.visualHeight : osdWin.height
-        clip: true
-        opacity: {
+        color: "transparent"
+        fillColor: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.surfaceOpacity)
+        fillOrigin: Qt.point(osdWin.visualX, osdWin.visualY)
+        fillOccluders: osdWin.backgroundOccluders
+        cornerRadii: osdWin.surfaceRadii
+
+        readonly property real contentOpacity: {
             const dim = osdWin.isHorizontalOsd ? osdWin.visualHeight : osdWin.visualWidth
             return Math.max(0, Math.min(1, (dim - 14) / 28.0))
         }
 
         // VERTICAL BAR OSD (Left / Right)
         ColumnLayout {
+            opacity: parent.contentOpacity
             visible: !osdWin.isHorizontalOsd
             x: osdWin.surfaceEdge === "right" ? 10 : 8
             y: 12
@@ -232,6 +242,7 @@ Window {
 
         // HORIZONTAL BAR OSD (Top / Bottom)
         RowLayout {
+            opacity: parent.contentOpacity
             visible: osdWin.isHorizontalOsd
             x: 12
             y: osdWin.surfaceEdge === "bottom" ? 10 : 8

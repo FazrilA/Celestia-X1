@@ -9,6 +9,7 @@ import "../components/SurfaceLayout.js" as SurfaceLayout
 // - Right-click any tile -> Run Admin, Open Location, Edit, or Remove (64-bit ID safe!)
 Window {
     id: lpWin
+    property var backgroundOccluders: []
 
     required property var targetScreen
     readonly property string screenName: targetScreen ? targetScreen.name : ""
@@ -468,18 +469,21 @@ Window {
 
     RoundedSurface {
         id: contentClip
+        objectName: "surfaceBackground"
         textureBounds: Qt.size(lpWin.panelRect.width, lpWin.panelRect.height)
         x: lpWin.visualX - lpWin.panelRect.x
         y: lpWin.visualY - lpWin.panelRect.y
         width: lpWin.visualWidth
         height: lpWin.visualHeight
-        radius: 22
+        radius: lpWin.drawerMode ? 0 : 22
         cornerRadii: lpWin.drawerMode ? lpWin.surfaceRadii : Qt.vector4d(22, 22, 22, 22)
         color: lpWin.drawerMode ? "transparent" : Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.darkMode ? 0.95 : 0.97)
+        fillColor: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, lpWin.drawerMode ? Theme.surfaceOpacity : 0)
+        fillOrigin: Qt.point(lpWin.visualX, lpWin.visualY)
+        fillOccluders: lpWin.backgroundOccluders
         border.width: lpWin.drawerMode ? 0 : 1
         border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.48)
         clip: true
-        opacity: lpWin.drawerMode ? lpWin.reveal : 1
 
         Keys.onEscapePressed: {
             if (lpWin.dragIndex >= 0) lpWin.dragIndex = -1
@@ -489,6 +493,7 @@ Window {
         }
 
         ColumnLayout {
+            opacity: lpWin.drawerMode ? lpWin.reveal : 1
             x: lpWin.panelRect.x - lpWin.visualX + 18
             y: lpWin.panelRect.y - lpWin.visualY + 18
             width: Math.max(0, lpWin.panelRect.width - 36)

@@ -140,6 +140,9 @@ private:
     bool eventFilter(QObject *object, QEvent *event) override;
     void queueLayerCheck();
     void arrangeLayers(bool repairOnly);
+    static void CALLBACK layerReordered(HWINEVENTHOOK hook, DWORD event, HWND window,
+        LONG object, LONG child, DWORD thread, DWORD time);
+    HWINEVENTHOOK m_layerReorderHook{nullptr};
     bool m_arrangingLayers{false};
     bool m_layerCheckQueued{false};
     bool m_lowMemoryRenderLoop{false};

@@ -3,7 +3,7 @@ import QtQuick.Layouts
 import CelestiaUI
 import "../components/SurfaceLayout.js" as SurfaceLayout
 
-// The frame shader consumes the same screen-local rectangle that clips this popup.
+// The popup owns its fill; the frame shader supplies only the remaining liquid connection.
 Window {
     id: notifWin
 
@@ -170,6 +170,9 @@ Window {
         }
     }
 
+    // Keep the content HWND aligned with the shared backdrop before each presentation.
+    x: (targetScreen ? targetScreen.virtualX : 0) + windowLocalX
+    y: (targetScreen ? targetScreen.virtualY : 0) + windowLocalY
     width: cardWidth
     height: cardHeight
 
@@ -399,6 +402,7 @@ Window {
         width: notifWin.visualWidth
         height: notifWin.visualHeight
         color: "transparent"
+        fillColor: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.surfaceOpacity)
         cornerRadii: notifWin.surfaceRadii
         opacity: notifWin.surfaceOpacity
         enabled: notifWin.wantsVisible && notifWin.surfaceOpacity > 0.8

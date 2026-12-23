@@ -108,6 +108,7 @@ qt_add_shaders(celestia_ui "celestia_shaders"
     FILES
         shaders/caelestia_frame.frag
         shaders/surface_mask.frag
+        shaders/surface_fill.frag
         shaders/rounded_image.frag
         shaders/x1_crop_image.frag
         shaders/wallpaper_transition.frag

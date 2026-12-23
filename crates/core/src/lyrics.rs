@@ -2006,7 +2006,25 @@ fn parse_lrc(raw: &str) -> Vec<LyricLineItem> {
         }
     }
     lines.sort_by_key(|l| l.time_ms);
-    lines
+    let mut normalized: Vec<LyricLineItem> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if let Some(previous) = normalized.last() {
+            // Only real line ends establish silence, never progress fallbacks or word gaps.
+            if let Some(end) = previous
+                .end_ms
+                .filter(|end| !previous.text.is_empty() && *end < line.time_ms)
+            {
+                normalized.push(LyricLineItem {
+                    time_ms: end,
+                    end_ms: Some(line.time_ms),
+                    text: String::new(),
+                    words: Vec::new(),
+                });
+            }
+        }
+        normalized.push(line);
+    }
+    normalized
 }
 
 fn validate_lyrics_lines(lines: &[LyricLineItem]) -> bool {
@@ -2063,8 +2081,12 @@ mod tests {
             (2100, 3789)
         );
         assert_eq!(lines[0].end_ms, Some(3789));
-        assert_eq!(lines[1].end_ms, Some(12789));
-        assert_eq!(lines[1].words[0].start_ms, 10123);
+        assert_eq!(lines.len(), 3);
+        assert_eq!((lines[1].time_ms, lines[1].end_ms), (3789, Some(10000)));
+        assert!(lines[1].text.is_empty());
+        assert!(lines[1].words.is_empty());
+        assert_eq!(lines[2].end_ms, Some(12789));
+        assert_eq!(lines[2].words[0].start_ms, 10123);
         let start_only = parse_lrc("[00:01]<00:01>first <00:02>last\n[00:05]next");
         assert_eq!(start_only[0].words[1].text, "last");
         assert_eq!(
@@ -2074,6 +2096,40 @@ mod tests {
             ),
             (2000, 2000)
         );
+    }
+
+    #[test]
+    fn lrc_normalizes_sorted_real_gaps_and_preserves_explicit_blank_cues() {
+        let lines = parse_lrc(
+            "[00:10][end:11000]next\n[00:01][end:2000]first\n[00:02]\n[00:03]\n[00:05][end:6000]middle",
+        );
+        assert_eq!(
+            lines.iter().map(|line| line.time_ms).collect::<Vec<_>>(),
+            vec![1000, 2000, 3000, 5000, 6000, 10000]
+        );
+        for index in [1, 2, 4] {
+            assert!(lines[index].text.is_empty());
+            assert!(lines[index].words.is_empty());
+        }
+        assert_eq!(lines[1].end_ms, None);
+        assert_eq!(lines[2].end_ms, None);
+        assert_eq!(lines[4].end_ms, Some(10000));
+    }
+
+    #[test]
+    fn lrc_does_not_invent_silence_from_fallbacks_overlaps_or_word_gaps() {
+        for raw in [
+            "[00:01]first\n[01:00]next",
+            "[00:01][end:5000]first\n[00:05]next",
+            "[00:01][end:6000]first\n[00:05]next",
+            "[00:01][end:2000]first\n[00:01]same start",
+            "[00:01][end:10000]<00:01>first<00:02> <00:08>held<00:10>\n[00:10]next",
+            "[00:01]<00:01>first <00:02>last\n[01:00]next",
+        ] {
+            let lines = parse_lrc(raw);
+            assert_eq!(lines.len(), 2, "{raw}");
+            assert!(lines.iter().all(|line| !line.text.is_empty()), "{raw}");
+        }
     }
 
     #[test]
@@ -2342,20 +2398,89 @@ mod tests {
             (0, 1000, 12000)
         );
         assert_eq!(first.lines[0].words[1].start_ms, 9000);
-        media.position_ms = 13000;
-        let gap = mgr.resolve(&media);
-        assert_eq!(gap.active_index, -1);
-        assert!(gap.current_line.is_empty());
-        assert_eq!(gap.next_line, "second");
+        for position in [12000, 13000, 19999] {
+            media.position_ms = position;
+            let gap = mgr.resolve(&media);
+            assert!(gap.has_lyrics);
+            assert_eq!(
+                (gap.active_index, gap.line_start_ms, gap.line_end_ms),
+                (1, 12000, 20000)
+            );
+            assert!(gap.current_line.is_empty());
+            assert_eq!(gap.next_line, "second");
+            assert!((gap.line_progress - (position - 12000) as f32 / 8000.0).abs() < 0.0001);
+        }
+        for (position, index, text) in [
+            (20000, 2, "second"),
+            (21000, -1, ""),
+            (15000, 1, ""),
+            (11999, 0, "first held"),
+        ] {
+            media.position_ms = position;
+            let resolved = mgr.resolve(&media);
+            assert_eq!(
+                (resolved.active_index, resolved.current_line.as_str()),
+                (index, text)
+            );
+        }
         media.position_ms = 1100;
         assert_eq!(mgr.resolve(&media).active_index, 0);
         media.position_ms = 500;
         assert_eq!(mgr.resolve(&media).active_index, -1);
         mgr.karaoke_offset_ms = 1000;
         assert_eq!(mgr.resolve(&media).active_index, 0);
+        media.position_ms = 11000;
+        assert_eq!(mgr.resolve(&media).active_index, 1);
+        media.position_ms = 19000;
+        assert_eq!(mgr.resolve(&media).active_index, 2);
         let plain = parse_lrc("[00:01]line\n[00:15]next");
+        assert_eq!(plain.len(), 2);
         assert_eq!(line_bounds(&plain, 0, 4000), (1000, 15000));
         assert_eq!(line_bounds(&plain, 1, 4000), (15000, 19000));
+        mgr.cache.lock().unwrap().sources[0].lines = plain;
+        media.position_ms = 30000;
+        assert_eq!(mgr.resolve(&media).current_line, "next");
+    }
+
+    #[test]
+    fn resolve_selects_explicit_blank_cues_at_boundaries_and_after_seeks() {
+        let (mut mgr, requests) = manager_without_worker();
+        let mut media = MediaInfo {
+            has_media: true,
+            title: "song".into(),
+            artist: "artist".into(),
+            app_id: "spotify.exe".into(),
+            ..MediaInfo::default()
+        };
+        mgr.resolve(&media);
+        *mgr.cache.lock().unwrap() = CachedTrackLyrics {
+            track_key: requests.try_recv().unwrap().track_key,
+            sources: vec![SourceLyrics {
+                lines: parse_lrc("[00:01]first\n[00:02]\n[00:05]next"),
+                ..source("manual")
+            }],
+            ..CachedTrackLyrics::default()
+        };
+        for (position, index, text) in [
+            (1999, 0, "first"),
+            (2000, 1, ""),
+            (4999, 1, ""),
+            (5000, 2, "next"),
+            (3000, 1, ""),
+            (1000, 0, "first"),
+        ] {
+            media.position_ms = position;
+            let resolved = mgr.resolve(&media);
+            assert!(resolved.has_lyrics);
+            assert_eq!(resolved.lines.len(), 3);
+            assert_eq!(
+                (resolved.active_index, resolved.current_line.as_str()),
+                (index, text)
+            );
+            if index == 1 {
+                assert_eq!((resolved.line_start_ms, resolved.line_end_ms), (2000, 5000));
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Celestia-X1 | Pedoman UI dan rendering
 
-Audit 2026-12-13. Angka berikut berasal dari source pada tanggal audit. Gunakan sebagai referensi saat menyentuh komponen terkait. Ukuran layout menggunakan piksel logis Qt atau DIP, kecuali bila disebut sebagai ukuran tekstur fisik.
+Diperbarui 23 Desember 2026 untuk lyrics, background lokal dan opacity. Ukuran layout menggunakan piksel logis Qt atau DIP, kecuali bila disebut sebagai ukuran tekstur fisik. Bukti tes dan batas runtime ada di [CURRENT_STATE.md](CURRENT_STATE.md).
 
 ## Referensi visual
 
@@ -32,12 +32,26 @@ Gunakan properti singleton Theme yang mengacu ke warna bertipe pada [IpcClient](
 ## Permukaan dan bayangan
 
 1. [Main](../../ui/qml/Main.qml) menghubungkan geometri dari window konten ke `ScreenFrameWindow`. `Theme.radiusSmall/Medium/Large` bernilai 10/16/22. Binding Main menetapkan 22 untuk Search dan Launchpad, 20 untuk OSD, popout dan notifikasi, 22 atau 8 untuk dashboard sesuai ekspansi. `border.inner_radius` default 18 dan `border.thickness` default 8. Pembulatan ujung bar dikontrol terpisah oleh `presentation.edge_rounding` dan `edge_radius` di luar mode `full`.
-2. [SurfaceLayout.js](../../ui/qml/components/SurfaceLayout.js) menentukan `drawerEdge`, `insets`, `edgeRect`, `anchor`, `avoid` dan `cornerRadii`. Radius tiap sudut dibatasi setengah dimensi terkecil saat itu. Urutan vektor adalah kiri atas, kanan atas, kanan bawah, kiri bawah. Sisi dengan jarak kontak sampai 1 DIP meratakan kedua sudutnya.
+2. [SurfaceLayout.js](../../ui/qml/components/SurfaceLayout.js) menentukan `drawerEdge`, `insets`, `edgeRect`, `anchor`, `avoid` dan `cornerRadii`. Radius tiap sudut dibatasi setengah dimensi terkecil saat itu. Urutan vektor adalah kiri atas, kanan atas, kanan bawah, kiri bawah. Kontak dengan tetangga memakai toleransi 1 DIP; attached panel memakai `contactTolerance` 8 DIP untuk sisi frame. Konten dan backdrop harus memakai rect/radii aktual yang sama.
 3. [Shader frame](../../ui/shaders/caelestia_frame.frag) menerima `barMeta` dalam urutan bar, dashboard, Launchpad, Launcher. `mergeSurface` memilih satu sisi untuk panel yang melekat atau bentuk floating bila terpisah. Pertahankan sumbu lebar dan tinggi pada sisi vertikal. `mergeFromEdge` memakai toleransi kontak 1 untuk jalur tersebut dan 8 untuk popout Storage, dashboard dan OSD. Ujung bar menggunakan `edgeCurve` dan `min`. Smooth union berulang pada kontur yang sama dapat menimbulkan tonjolan.
-4. [RoundedSurface](../../ui/qml/components/RoundedSurface.qml) mewarisi `StyledRect` dan memproses isi layer melalui [surface_mask.frag](../../ui/shaders/surface_mask.frag). `clip: true` saja memotong persegi panjang. `surfaceRadii()` pada frame dan mask memakai geometri yang sama. [surface_sdf.glsl](../../ui/shaders/surface_sdf.glsl) menyediakan `sdRoundedBoxCorners` dan `surfaceCoverage` dengan setengah `fwidth` untuk antialiasing.
+4. [RoundedSurface](../../ui/qml/components/RoundedSurface.qml) mewarisi `StyledRect` dan memproses isi layer melalui [surface_mask.frag](../../ui/shaders/surface_mask.frag). `clip: true` saja memotong persegi panjang. Fill opt-in memakai `fillColor`, `fillOrigin` dan `fillOccluders` melalui [surface_fill.frag](../../ui/shaders/surface_fill.frag), di belakang konten (`z: -1`). [surface_sdf.glsl](../../ui/shaders/surface_sdf.glsl) menyediakan jarak sudut dan coverage AA yang dipakai bersama.
 5. [RoundedImage](../../ui/qml/components/RoundedImage.qml) memakai [rounded_image.frag](../../ui/shaders/rounded_image.frag) untuk artwork. Settings memakai shader ini juga pada layer jendelanya. [Wallpaper](../../ui/shaders/wallpaper_transition.frag) mempunyai pipeline sendiri. Perubahan shader harus mempertahankan nama uniform, tipe, urutan dan URL QSB pada [CMake](../../ui/CMakeLists.txt).
 
 Window shell transparan menggunakan konfigurasi [WinSurfaceHelper](../../ui/src/win_surface.cpp) untuk mengatur dekorasi DWM. Kontur frame memiliki rim berbasis jarak hingga 1.35 DIP. Bila muncul halo, bandingkan alpha backdrop, mask konten dan capture desktop sebelum menambahkan shadow atau mengubah style native. Hasil compositing DWM lintas mesin belum terverifikasi penuh.
+
+### Kepemilikan fill dan opacity
+
+- Dashboard, shared popout, Search, Launchpad mode drawer, OSD dan notification popup menggambar body fill di HWND kontennya sendiri. `ScreenFrameWindow` menyumbang residual liquid shoulders, bukan body kedua di bawah kartu. Menyembunyikan frame tidak boleh menghilangkan fill kartu.
+- `Main.backgroundOccluders(role)` mengikuti urutan native dari depan ke belakang: notification, launchpad, launcher, drawer, popout, osd. Fill bawah dikompensasi terhadap kartu di atasnya; dua/tiga kartu alpha 0.5 tidak boleh menumpuk menjadi 0.75 atau lebih. Jangan kompensasikan opacity teks/controls.
+- Pisahkan fill dari animasi fade konten. Launchpad drawer memakai radius dasar 0 agar mask per-corner menjadi satu-satunya pemilik bentuk luar; styling standalone tetap terpisah.
+- Qt mengirim color uniform premultiplied. Shader fill mengoreksi RGB dengan `alpha / max(fillColor.a, 0.0001)`; frame melakukan unpremultiply sebelum pencampuran fill/rim dan premultiply sekali pada output. Mengalikan RGB uniform dengan alpha sekali lagi membuat drawer terlalu gelap.
+- Pertahankan WinEvent reorder hook lintas proses dan coalesced layer repair pada `WinSurface`. Fill lokal tidak menggantikan perbaikan native layering untuk liquid connection.
+
+### Lyrics dan jeda
+
+Blank cue adalah state timeline yang valid, bukan tanda lyrics tidak tersedia. Compact pill tetap terlihat kosong; status note hanya saat `!Core.lyricsHasLyrics`. Panel panjang memilih dan menggulir blank row, termasuk backward seek, tanpa highlight teks kosong. Parser menyisipkan blank row hanya dari `end_ms` nyata ke cue berikutnya, bukan durasi fallback, overlap, atau jeda antar kata.
+
+Pertahankan backing selama playback dengan lyrics dan penempatan monitor eksplisit; jangan resize/remask setiap frame. Dodge memakai obstacle drawer/popout/Search/Launchpad/notifikasi/preview, full OSD footprint selama reveal/close dan rect tooltip yang sudah resolved. Hindari feedback loop geometry dan polling baru.
 
 ## Interaksi dan gerakan
 
@@ -55,3 +69,5 @@ Window shell transparan menggunakan konfigurasi [WinSurfaceHelper](../../ui/src/
 Gunakan `monitorMetrics` untuk batas native. Gabungkan inset frame dan work area dengan nilai maksimum per sisi pada jalur yang sudah memakainya agar AppBar tidak dihitung dua kali. `drawerEdge` menghindari sisi bar yang sama. `top_left` mengikuti sisi dashboard yang tegak lurus, `left_only` hanya menyisakan bar. `avoid` memprioritaskan overlap kecil dan jarak dari anchor. Ruang yang penuh dapat menyisakan overlap.
 
 Jaga `textureBounds` sesuai target panel penuh saat reveal. `layer.textureSize` eksplisit membutuhkan `ceil(textureBounds * Screen.devicePixelRatio)` dengan minimum satu piksel tiap sumbu. Periksa scale pecahan, layar berdimensi ganjil dan perubahan monitor saat panel terbuka. Uji pada beberapa skala DPI dan pisahkan ukuran tekstur, kualitas alpha serta waktu frame dalam laporan.
+
+Untuk perubahan fill, periksa RGB **dan** alpha notification/drawer/frame pada palet terang/gelap serta opacity 0, 0.25, 0.52, 0.75 dan 1 di fixture. Uji overlap, frame tersembunyi, empat sisi, pembalikan animasi dan recreated HWNDs. Fixture sintetis tidak membuktikan mixed-DPI fisik, frame pertama DWM atau kelancaran shell aktif.

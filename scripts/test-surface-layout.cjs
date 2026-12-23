@@ -332,6 +332,16 @@ test('lyricsOffset shifts inward along the active edge or corner axes', () => {
     }
 });
 
+test('edge-panel contact matches the frame tolerance without extending neighbor contact', () => {
+    const bounds = { left: 52, top: 8, right: 1272, bottom: 712 };
+    const rect = { x: 52, y: 14, width: 340, height: 180 };
+    assert.equal(layout.cornerRadii(rect, bounds, 20, [], 8).topRight, 0);
+    assert.equal(layout.cornerRadii(rect, bounds, 20).topRight, 20);
+    const detachedNeighbor = { x: rect.x + rect.width + 6, y: rect.y, width: 100, height: 180 };
+    const radii = layout.cornerRadii(rect, bounds, 20, [detachedNeighbor], 8);
+    assert.equal(radii.bottomRight, 20);
+});
+
 test('animated surface radii remain valid for tiny and non-square rectangles', () => {
     const bounds = { left: 0, top: 0, right: 2000, bottom: 1200 };
     for (const [w, h] of [[0, 0], [1, 4], [4, 1], [12, 160], [356, 8], [780, 540]]) {

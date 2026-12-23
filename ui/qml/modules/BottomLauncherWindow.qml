@@ -6,6 +6,7 @@ import "../components/SurfaceLayout.js" as SurfaceLayout
 // App search with a legacy bottom position or an edge-attached drawer.
 Window {
     id: launcherWin
+    property var backgroundOccluders: []
 
     required property var targetScreen
     property bool open: false
@@ -392,12 +393,16 @@ Window {
 
     RoundedSurface {
         id: clipBox
+        objectName: "surfaceBackground"
         textureBounds: Qt.size(launcherWin.panelRect.width, launcherWin.panelRect.height)
         x: launcherWin.visualX - launcherWin.panelRect.x
         y: launcherWin.visualY - launcherWin.panelRect.y
         width: launcherWin.visualWidth
         height: Math.max(0, launcherWin.visualHeight)
         color: "transparent"
+        fillColor: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.surfaceOpacity)
+        fillOrigin: Qt.point(launcherWin.visualX, launcherWin.visualY)
+        fillOccluders: launcherWin.backgroundOccluders
         cornerRadii: launcherWin.surfaceRadii
 
         Item {

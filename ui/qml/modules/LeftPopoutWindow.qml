@@ -13,6 +13,8 @@ Window {
 
     required property var targetScreen
     property bool expanded: false
+    property vector4d surfaceRadii: Qt.vector4d(20, 20, 20, 20)
+    property var backgroundOccluders: []
     readonly property bool surfaceOpen: expanded || reveal > 0
     property string section: "clock"
     property int desktopMenuIndex: 1
@@ -443,12 +445,19 @@ Window {
     }
 
     // Animated content clipping smoothly outward from ANY of the 4 bar edges!
-    Item {
+    RoundedSurface {
+        objectName: "surfaceBackground"
+        textureBounds: Qt.size(popoutWin.targetWidth, popoutWin.targetHeight)
         x: popoutWin.barEdge === "right" ? (parent.width - width) : 0
         y: popoutWin.barEdge === "bottom" ? (parent.height - height) : 0
         width: popoutWin.isHorizontalBar ? popoutWin.width : popoutWin.visualWidth
         height: popoutWin.isHorizontalBar ? popoutWin.visualHeight : popoutWin.height
-        clip: true
+        color: "transparent"
+        fillColor: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.surfaceOpacity)
+        fillOrigin: Qt.point(popoutWin.x - (targetScreen ? targetScreen.virtualX : 0) + x,
+                             popoutWin.y - (targetScreen ? targetScreen.virtualY : 0) + y)
+        fillOccluders: popoutWin.backgroundOccluders
+        cornerRadii: popoutWin.surfaceRadii
 
         Item {
             id: innerPanel

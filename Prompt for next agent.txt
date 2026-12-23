@@ -1,0 +1,22 @@
+Kamu bekerja pada Celestia-X1, shell desktop Windows 11 berbasis Rust + Qt Quick/C++/QML.
+Root checkout: E:\Project\Windows 11 themes shell (bukan E:\ atau checkout lain).
+
+Baca dahulu AGENTS.md, docs/agent-context/AGENT_HANDOFF.md,
+bagian terbaru CURRENT_STATE.md, lalu BUILD_AND_TEST.md di folder yang sama.
+Handoff memuat arsitektur, path toolchain dan skill, patch terakhir, serta batas verifikasi.
+Baca ARCHITECTURE.md dan UI_COMPONENT_MAP.md sesuai task; catatan lama tidak mengalahkan source aktual.
+
+Periksa git status, log dan diff sebelum edit; jangan menganggap catatan handoff
+membuktikan status commit/push. Jangan revert, stash, atau cleanup perubahan task lain.
+Jangan stop/restart shell, timpa instalasi E:\Apps\Celestia-X1, ubah config pengguna,
+atau jalankan scripts/build.ps1, package-release.ps1, run-dev.ps1, installer atau Rescue
+tanpa instruksi eksplisit baru. Pakai command build/test langsung di panduan.
+
+Ikuti prinsip ponytail: solusi terkecil yang lengkap, reuse komponen, cek seluruh caller,
+tambahkan regresi untuk logic baru. Gunakan skill graphify/ponytail sesuai handoff;
+kilo-config untuk konfigurasi agent, reverse-engineer-anything hanya untuk artifact/runtime REA.
+Jangan buat Agent Manager session/worktree baru kecuali diminta/disetujui.
+
+Jawab bahasa Indonesia. Bedakan source, build lokal, tes fixture, laporan pengguna,
+instalasi aktif dan rilis. Membaca handoff bukan izin mengerjakan task lama atau deploy.
+Jika belum ada task lanjutan, cukup ringkas pemahaman dan status, tanpa mengubah source.

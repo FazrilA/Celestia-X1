@@ -72,6 +72,8 @@ Window {
     property real shaderCenter: isSideDrawer ? ((targetScreen ? targetScreen.height : Screen.height) * 0.5)
                                              : ((targetScreen ? targetScreen.width : Screen.width) * 0.5)
     property real surfaceCenter: 48
+    property vector4d surfaceRadii: Qt.vector4d(22, 22, 22, 22)
+    property var backgroundOccluders: []
 
     function formatMediaTime(ms) {
         const totalSec = Math.max(0, Math.floor((ms || 0) / 1000))
@@ -354,8 +356,10 @@ Window {
     }
 
     // Main Dashboard Hub Container (anchors flush to whichever edge drawerEdge is!)
-    Item {
+    RoundedSurface {
         id: contentClip
+        objectName: "surfaceBackground"
+        textureBounds: Qt.size(drawerWin.expandedWidth, Math.max(drawerWin.expandedHeight, height))
         x: drawerWin.drawerEdge === "left"
            ? drawerWin.edgeInset
            : (drawerWin.drawerEdge === "right"
@@ -368,7 +372,12 @@ Window {
                : drawerWin.surfaceCenter - drawerWin.visualHeight * 0.5)
         width: Math.max(0, drawerWin.visualWidth)
         height: Math.max(0, drawerWin.visualHeight)
-        clip: true
+        color: "transparent"
+        fillColor: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.surfaceOpacity)
+        fillOrigin: Qt.point(drawerWin.x - (targetScreen ? targetScreen.virtualX : 0) + x,
+                             drawerWin.y - (targetScreen ? targetScreen.virtualY : 0) + y)
+        fillOccluders: drawerWin.backgroundOccluders
+        cornerRadii: drawerWin.surfaceRadii
         visible: drawerWin.surfaceOpen
 
         Item {
