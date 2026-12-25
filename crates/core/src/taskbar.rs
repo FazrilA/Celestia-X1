@@ -26,9 +26,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowExW, GetClassNameW, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsWindowVisible, PostThreadMessageW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GWL_EXSTYLE, MSG,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA,
-    WINEVENT_OUTOFCONTEXT, WM_QUIT, WS_EX_LAYERED,
+    ShowWindow, TranslateMessage, EVENT_OBJECT_SHOW, GWL_EXSTYLE, MSG, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    WS_EX_LAYERED,
 };
 
 static TASKBAR_HIDE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -86,6 +86,10 @@ fn is_taskbar_class(hwnd: HWND) -> bool {
 /// Immediately hide & push a Windows 11 taskbar window below its monitor bounds + empty HRGN
 /// so Explorer cannot flash a visible or black XAML Island strip during `Win+Ctrl+Left/Right`.
 unsafe fn cloak_taskbar_hwnd(hwnd: HWND) {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return;
+    }
+
     // Never leave WS_EX_LAYERED on Win11 XAML Island taskbars (causes solid black boxes)
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (ex & (WS_EX_LAYERED.0 as isize)) != 0 {
@@ -158,8 +162,7 @@ unsafe fn uncloak_taskbar_hwnd(hwnd: HWND) {
     let _ = ShowWindow(hwnd, SW_SHOWNA);
 }
 
-/// Zero-latency kernel WinEventHook callback: triggers in <1ms the instant Explorer tries to
-/// re-show or move `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` during `Win+Ctrl+Left/Right`.
+/// Listen only for shows. SetWindowRgn itself emits EVENT_OBJECT_LOCATIONCHANGE.
 unsafe extern "system" fn taskbar_winevent_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -236,13 +239,15 @@ impl TaskbarGuard {
                 pid
             })
             .unwrap_or(0);
+        if explorer_pid == 0 {
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         std::thread::spawn(move || unsafe {
             let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-            let _ = tx.send(tid);
             // Scope hook to explorer.exe PID so scrolling/moving windows in other apps (Task Manager,
             // browsers, games) never wakes this hook thread.
-            let h1 = SetWinEventHook(
+            let hook = SetWinEventHook(
                 EVENT_OBJECT_SHOW,
                 EVENT_OBJECT_SHOW,
                 None,
@@ -251,26 +256,17 @@ impl TaskbarGuard {
                 0,
                 WINEVENT_OUTOFCONTEXT,
             );
-            let h2 = SetWinEventHook(
-                EVENT_OBJECT_LOCATIONCHANGE,
-                EVENT_OBJECT_LOCATIONCHANGE,
-                None,
-                Some(taskbar_winevent_proc),
-                explorer_pid,
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            );
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            if hook.0.is_null() {
+                return;
             }
-            if !h1.0.is_null() {
-                let _ = UnhookWinEvent(h1);
+            if tx.send(tid).is_ok() {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
-            if !h2.0.is_null() {
-                let _ = UnhookWinEvent(h2);
-            }
+            let _ = UnhookWinEvent(hook);
         });
         if let Ok(tid) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
             self.hook_thread_id = Some(tid);
@@ -304,13 +300,7 @@ impl TaskbarGuard {
                 .into_iter()
                 .chain(secondary_trays())
             {
-                let mut rc = RECT::default();
-                let on_screen = GetWindowRect(hwnd, &mut rc)
-                    .map(|_| rc.top < 1400)
-                    .unwrap_or(false);
-                if IsWindowVisible(hwnd).as_bool() || on_screen {
-                    cloak_taskbar_hwnd(hwnd);
-                }
+                cloak_taskbar_hwnd(hwnd);
             }
         }
     }
@@ -397,7 +387,8 @@ impl TaskbarGuard {
         hide_windows_taskbar();
         self.active = true;
         info!(
-            "Soft-Replacement active (watchdog armed, WinEventHook active, taskbar hidden safely)"
+            show_hook = self.hook_thread_id.is_some(),
+            "Soft-Replacement active (watchdog armed)"
         );
         Ok(())
     }
@@ -518,4 +509,61 @@ fn restore_windows_taskbar(original_state: u32) {
             uncloak_taskbar_hwnd(hwnd);
         }
     }
+}
+
+#[test]
+fn repeated_hide_does_not_generate_more_location_events() {
+    use crate::running_apps::tests::{fixture, on_private_desktop, pump_messages};
+    use std::sync::atomic::AtomicUsize;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, EVENT_OBJECT_LOCATIONCHANGE, WS_POPUP, WS_VISIBLE,
+    };
+
+    static EVENTS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "system" fn count(
+        _: HWINEVENTHOOK,
+        _: u32,
+        _: HWND,
+        object: i32,
+        _: i32,
+        _: u32,
+        _: u32,
+    ) {
+        if object == 0 {
+            EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    on_private_desktop(|| unsafe {
+        let hwnd = fixture(WS_POPUP | WS_VISIBLE, HWND::default());
+        let hook = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(count),
+            std::process::id(),
+            GetCurrentThreadId(),
+            WINEVENT_OUTOFCONTEXT,
+        );
+        assert!(!hook.0.is_null());
+        cloak_taskbar_hwnd(hwnd);
+        assert!(!IsWindowVisible(hwnd).as_bool());
+        pump_messages();
+        let initial = EVENTS.swap(0, Ordering::Relaxed);
+        for _ in 0..100 {
+            cloak_taskbar_hwnd(hwnd);
+            pump_messages();
+        }
+        let repeats = EVENTS.load(Ordering::Relaxed);
+        let _ = UnhookWinEvent(hook);
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        assert!(IsWindowVisible(hwnd).as_bool());
+        cloak_taskbar_hwnd(hwnd);
+        assert!(!IsWindowVisible(hwnd).as_bool());
+        uncloak_taskbar_hwnd(hwnd);
+        assert!(IsWindowVisible(hwnd).as_bool());
+        DestroyWindow(hwnd).unwrap();
+        assert!(initial > 0);
+        assert_eq!(repeats, 0);
+    });
 }

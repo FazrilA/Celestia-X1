@@ -313,13 +313,8 @@ Window {
         if (newOnes.length === 0) return
         if (Core.dndEnabled || Core.fullscreenActive) return
 
-        // Show newest first (if multiple arrived together, cap queue to 4 so user isn't flooded)
-        for (let j = newOnes.length - 1; j >= 0; --j) {
-            if (pendingQueue.length >= 4) break
-            let q = pendingQueue.slice()
-            q.push(newOnes[j])
-            pendingQueue = q
-        }
+        // Core sorts newest first. Keep that order and discard older overflow.
+        pendingQueue = newOnes.concat(pendingQueue).slice(0, 4)
 
         showNextFromQueue()
     }

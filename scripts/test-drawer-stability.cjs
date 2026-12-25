@@ -110,6 +110,57 @@ test('collapse timer protects both whitelist editors and the style switch guard'
     }
 });
 
+test('tray waits for native menu completion before checking the cursor, but explicit close cancels', () => {
+    const qml = fs.readFileSync(path.join(__dirname, '../ui/qml/modules/LeftPopoutWindow.qml'), 'utf8');
+    const handler = qml.match(/id: trayMenuWatchTimer[\s\S]*?onTriggered: ({[\s\S]*?\n {8}})/)[1];
+    for (const action of ['inside', 'outside', 'close']) {
+        let open = true, inside = false, cancels = 0;
+        const state = vm.createContext({
+            expanded: true, section: 'tray', Core: { setPopoutState() {} },
+            focusGuardTimer: { stop() {} }, hoverAutoCloseTimer: { stop() {} },
+            trayMenuWatchTimer: { start() {}, stop() {} }, trayMenuGraceTimer: { restart() {}, stop() {} },
+            WinSurface: { isNativeMenuOrPopupOpen: () => open, cursorInWindow: () => inside,
+                cancelNativeMenu() { cancels++; } },
+        });
+        state.popoutWin = state;
+        for (const name of ['close', 'beginTrayContextMenuHold', 'finishTrayContextMenuHold']) {
+            vm.runInContext(qml.match(new RegExp(`function ${name}\\(\\) {[\\s\\S]*?\\n {4}}`))[0], state);
+        }
+        const tick = vm.runInContext(`() => ${handler}`, state);
+        state.beginTrayContextMenuHold();
+        tick();
+        tick();
+        assert.equal(cancels, 0, 'hover outside must not cancel an open menu');
+        assert.equal(state.expanded, true);
+        assert.equal(state.trayMenuHold, true);
+        if (action === 'close') {
+            state.close();
+        } else {
+            inside = action === 'inside';
+            open = false;
+            tick();
+        }
+        assert.equal(state.trayMenuHold, false, action);
+        assert.equal(state.expanded, action === 'inside', action);
+        assert.equal(cancels, action === 'close' ? 1 : 0, action);
+    }
+});
+
+test('bar hover cannot close or replace the tray while its menu is held', () => {
+    const main = fs.readFileSync(path.join(__dirname, '../ui/qml/Main.qml'), 'utf8');
+    const handler = main.match(/onHoverOpenPopoutRequested: (function[\s\S]*?\n {8}})/)[1];
+    const changes = [];
+    const leftPopout = { trayMenuHold: true, close: () => changes.push('close'),
+        openSectionFromHover: section => changes.push(section) };
+    const hover = vm.runInNewContext(`(${handler})`, { leftPopout, topDrawer: {},
+        launchpadWin: { closePad() {}, openFromHover() {} }, bottomLauncher: { closeLauncher() {}, openFromHover() {} } });
+    for (const section of ['search', 'launchpad', 'controls']) hover(section, 270);
+    assert.deepEqual(changes, []);
+    leftPopout.trayMenuHold = false;
+    hover('controls', 270);
+    assert.deepEqual(changes, ['controls']);
+});
+
 test('notification owns its fill and shares only liquid geometry with the frame', () => {
     const popup = fs.readFileSync(path.join(__dirname, '../ui/qml/modules/TopRightNotifWindow.qml'), 'utf8');
     const main = fs.readFileSync(path.join(__dirname, '../ui/qml/Main.qml'), 'utf8');

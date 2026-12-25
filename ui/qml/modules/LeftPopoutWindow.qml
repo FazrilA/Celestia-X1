@@ -251,6 +251,7 @@ Window {
 
     function close() {
         if (!expanded) return
+        if (trayMenuHold) WinSurface.cancelNativeMenu()
         lastClosedMs = Date.now()
         lastClosedSection = section
         expanded = false
@@ -258,19 +259,24 @@ Window {
         focusGuardTimer.stop()
         hoverAutoCloseTimer.stop()
         trayMenuHold = false
-        trayMenuSeenNative = false
         trayMenuWatchTimer.stop()
         trayMenuGraceTimer.stop()
-        trayMenuAfterTimer.stop()
         Core.setPopoutState(false, "")
     }
 
     function beginTrayContextMenuHold() {
         trayMenuHold = true
         trayMenuSeenNative = false
-        trayMenuAfterTimer.stop()
         trayMenuGraceTimer.restart()
         trayMenuWatchTimer.start()
+    }
+
+    function finishTrayContextMenuHold() {
+        trayMenuHold = false
+        trayMenuSeenNative = false
+        trayMenuWatchTimer.stop()
+        trayMenuGraceTimer.stop()
+        if (expanded && !WinSurface.cursorInWindow(popoutWin)) close()
     }
 
     function syncPosition() {
@@ -334,15 +340,7 @@ Window {
     }
 
     onActiveChanged: {
-        if (active && trayMenuHold) {
-            // User clicked back onto our Tray popout â€” keep it open and release hold!
-            trayMenuHold = false
-            trayMenuSeenNative = false
-            trayMenuWatchTimer.stop()
-            trayMenuGraceTimer.stop()
-            trayMenuAfterTimer.stop()
-            return
-        }
+        if (active && trayMenuHold) return
         // Auto-dismiss cleanly when clicking on desktop or another app window
         if (!active && expanded && !justOpened && !trayMenuHold) {
             close()
@@ -351,43 +349,23 @@ Window {
 
     Timer {
         id: trayMenuGraceTimer
-        interval: 480
+        interval: 600
         repeat: false
     }
 
     Timer {
         id: trayMenuWatchTimer
-        interval: 90
+        interval: 120
         repeat: true
         onTriggered: {
-            if (!popoutWin.expanded || !popoutWin.trayMenuHold) {
-                stop()
-                return
-            }
-            const nativeOpen = WinSurface.isNativeMenuOrPopupOpen(popoutWin)
-            if (nativeOpen) {
+            if (!popoutWin.expanded || !popoutWin.trayMenuHold) { stop(); return }
+            if (WinSurface.isNativeMenuOrPopupOpen(popoutWin)) {
                 popoutWin.trayMenuSeenNative = true
+                trayMenuGraceTimer.stop()
                 return
             }
-            // Wait for grace period so the target app has time to spawn its menu before checking dismissal
-            if (trayMenuGraceTimer.running && !popoutWin.trayMenuSeenNative) {
-                return
-            }
-            stop()
-            trayMenuAfterTimer.restart()
-        }
-    }
-
-    Timer {
-        id: trayMenuAfterTimer
-        interval: 140
-        repeat: false
-        onTriggered: {
-            popoutWin.trayMenuHold = false
-            popoutWin.trayMenuSeenNative = false
-            if (popoutWin.expanded && !popoutWin.active) {
-                popoutWin.close()
-            }
+            if (!popoutWin.trayMenuSeenNative && trayMenuGraceTimer.running) return
+            popoutWin.finishTrayContextMenuHold()
         }
     }
 

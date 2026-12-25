@@ -407,11 +407,11 @@ fn handle_cmd(
                     &item.app,
                     true,
                 );
-                if !ok {
-                    show_app_fallback(&item.aumid);
-                }
-                if let Ok(u32_id) = u32::try_from(id) {
-                    let _ = listener.RemoveNotification(u32_id);
+                let activated = ok || show_app_fallback(&item.aumid);
+                if activated {
+                    if let Ok(u32_id) = u32::try_from(id) {
+                        let _ = listener.RemoveNotification(u32_id);
+                    }
                 }
                 refresh_into(listener, shared, dirty_tx);
             }
@@ -455,12 +455,16 @@ fn handle_cmd(
                     &item.app,
                     false,
                 );
-                if !ok {
+                let activated = if !ok {
                     // Fallback: bring app to foreground if COM activator was unavailable (e.g. UWP background-only task)
-                    show_app_fallback(&item.aumid);
-                }
-                if let Ok(u32_id) = u32::try_from(id) {
-                    let _ = listener.RemoveNotification(u32_id);
+                    show_app_fallback(&item.aumid)
+                } else {
+                    true
+                };
+                if activated {
+                    if let Ok(u32_id) = u32::try_from(id) {
+                        let _ = listener.RemoveNotification(u32_id);
+                    }
                 }
                 refresh_into(listener, shared, dirty_tx);
             }
@@ -498,11 +502,15 @@ fn handle_cmd(
                     &item.app,
                     false,
                 );
-                if !ok && effective_type != "background" {
-                    show_app_fallback(&item.aumid);
-                }
-                if let Ok(u32_id) = u32::try_from(id) {
-                    let _ = listener.RemoveNotification(u32_id);
+                let activated = if !ok && effective_type != "background" {
+                    show_app_fallback(&item.aumid)
+                } else {
+                    ok
+                };
+                if activated {
+                    if let Ok(u32_id) = u32::try_from(id) {
+                        let _ = listener.RemoveNotification(u32_id);
+                    }
                 }
                 refresh_into(listener, shared, dirty_tx);
             }
@@ -709,12 +717,7 @@ fn refresh_into(
     }
 
     let mut g = shared.lock().unwrap();
-    let changed = !g.access_allowed
-        || g.items.len() != items.len()
-        || g.items
-            .iter()
-            .zip(items.iter())
-            .any(|(a, b)| a.id != b.id || a.title != b.title || a.image_path != b.image_path);
+    let changed = !g.access_allowed || g.items != items;
     g.access_allowed = true;
     g.items = items;
     g.last_ids = ids;
@@ -1239,7 +1242,7 @@ fn activate_toast_with_inputs(
     {
         let verb = to_wide("open");
         let target = to_wide(launch);
-        unsafe {
+        let result = unsafe {
             ShellExecuteW(
                 None,
                 PCWSTR(verb.as_ptr()),
@@ -1247,9 +1250,9 @@ fn activate_toast_with_inputs(
                 PCWSTR::null(),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
-            );
-        }
-        return true;
+            )
+        };
+        return result.0 as usize > 32;
     }
 
     // Out-of-process COM INotificationActivationCallback (used by Discord, Telegram, Snipping Tool, Electron, UWP!)
@@ -1368,9 +1371,9 @@ fn invoke_com_toast_activator(
     }
 }
 
-fn show_app_fallback(aumid: &str) {
+fn show_app_fallback(aumid: &str) -> bool {
     if aumid.is_empty() {
-        return;
+        return false;
     }
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -1378,7 +1381,7 @@ fn show_app_fallback(aumid: &str) {
     let verb = to_wide("open");
     let exe = to_wide("explorer.exe");
     let args = to_wide(&format!("shell:AppsFolder\\{aumid}"));
-    unsafe {
+    let result = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
@@ -1386,8 +1389,9 @@ fn show_app_fallback(aumid: &str) {
             PCWSTR(args.as_ptr()),
             PCWSTR::null(),
             SW_SHOWNORMAL,
-        );
-    }
+        )
+    };
+    result.0 as usize > 32
 }
 
 fn format_winrt_time_hm(universal_100ns: i64) -> String {

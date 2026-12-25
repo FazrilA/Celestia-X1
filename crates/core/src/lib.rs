@@ -285,7 +285,7 @@ fn run_core_main() -> Result<()> {
 
     let mut hotkey_guard = HotkeyGuard::start(
         initial_cfg.hotkeys.clone(),
-        initial_cfg.mode == ShellMode::SoftReplacement,
+        state.lock().unwrap().config.mode == ShellMode::SoftReplacement,
         hk_tx,
     );
     state.lock().unwrap().hotkey_statuses = hotkey_guard.statuses();
@@ -311,23 +311,29 @@ fn run_core_main() -> Result<()> {
         .ok();
 
     let ipc = IpcHub::new();
-    ipc.start_accept_loop(Arc::clone(&running), cmd_tx.clone());
+    // Keep readers connected until the UI has received the final shutdown message.
+    let ipc_running = Arc::new(AtomicBool::new(true));
+    ipc.start_accept_loop(Arc::clone(&ipc_running), cmd_tx.clone());
 
     let mut ui_supervisor = UiSupervisor::new(initial_cfg.low_memory_render_loop)?;
     if !no_ui {
-        if let Some(custom_ui) = custom_ui_path {
-            if let Err(err) = ui_supervisor.spawn_ui(&custom_ui, &[]) {
-                error!("UI launch error: {err}");
-            }
+        let launch_result = if let Some(custom_ui) = custom_ui_path {
+            ui_supervisor.spawn_ui(&custom_ui, &[])
         } else if let Some(ref self_exe) = current_exe_path {
-            // Single-Executable: spawn `Celestia-X1.exe --ui` so Task Manager groups all 3 under `Celestia-X1 (3)`!
-            if let Err(err) = ui_supervisor.spawn_ui(self_exe, &["--ui"]) {
-                error!("UI launch error: {err}");
-            }
+            ui_supervisor.spawn_ui(self_exe, &["--ui"])
         } else {
             let ui_exe = TaskbarGuard::resolve_sibling_exe("celestia-ui.exe");
-            if let Err(err) = ui_supervisor.spawn_ui(&ui_exe, &[]) {
-                error!("UI launch error: {err}");
+            ui_supervisor.spawn_ui(&ui_exe, &[])
+        };
+        if let Err(err) = launch_result {
+            error!("UI launch error: {err}");
+            taskbar_guard.disable_soft_replacement();
+            let mut st = state.lock().unwrap();
+            st.set_mode(ShellMode::SafeCompanion);
+            st.watchdog_active = false;
+            st.taskbar_hidden = false;
+            if let Err(save_err) = st.config.save_atomic(&cfg_path) {
+                warn!("Failed to persist Safe Companion fallback: {save_err}");
             }
         }
     }
@@ -339,11 +345,13 @@ fn run_core_main() -> Result<()> {
     let mut last_fs_tick = std::time::Instant::now();
     let mut last_fast_tick = std::time::Instant::now();
     let mut last_media_lyrics_tick = std::time::Instant::now();
+    let mut last_lyrics_content_tick = std::time::Instant::now();
     let mut last_window_tick = std::time::Instant::now();
     let mut last_fallback_win_sync = std::time::Instant::now();
     let mut last_tray_sync = std::time::Instant::now();
     let mut last_perf_tick = std::time::Instant::now();
     let mut last_slow_tick = std::time::Instant::now();
+    let mut last_calendar_tick = std::time::Instant::now();
     let mut last_sent_snap_json = String::new();
     let mut gaming_mode_active = false;
     let mut restart_requested = false;
@@ -464,7 +472,7 @@ fn run_core_main() -> Result<()> {
         }
 
         // 1. Handle hot-reloaded config changes (only re-apply mode or wallpaper theme if actually changed!)
-        while let Ok((new_cfg, warn_msg)) = cfg_rx.try_recv() {
+        while let Ok((mut new_cfg, warn_msg)) = cfg_rx.try_recv() {
             let (prev_mode, prev_theme) = {
                 let st = state.lock().unwrap();
                 (st.config.mode, st.config.theme.clone())
@@ -473,6 +481,12 @@ fn run_core_main() -> Result<()> {
             if requested_mode != prev_mode {
                 apply_mode(&mut taskbar_guard, &state, requested_mode, &ipc);
             }
+            let effective_mode = state.lock().unwrap().config.mode;
+            new_cfg.mode = effective_mode;
+            hotkey_guard.reload(
+                new_cfg.hotkeys.clone(),
+                effective_mode == ShellMode::SoftReplacement,
+            );
             if new_cfg.theme != prev_theme {
                 trigger_palette_async(&mut wp_theme, &new_cfg.theme, true, &pal_tx);
             }
@@ -486,6 +500,7 @@ fn run_core_main() -> Result<()> {
             );
             let mut st = state.lock().unwrap();
             st.update_config(new_cfg, warn_msg);
+            st.hotkey_statuses = hotkey_guard.statuses();
             st.lyrics = lyrics_mgr.resolve(&st.media);
             st.watchdog_active = taskbar_guard.watchdog_running();
             st.taskbar_hidden = taskbar_guard.is_hidden();
@@ -722,8 +737,14 @@ fn run_core_main() -> Result<()> {
                 }
                 UiToCore::SetShellMode { mode } => {
                     apply_mode(&mut taskbar_guard, &state, mode, &ipc);
+                    let effective_mode = state.lock().unwrap().config.mode;
+                    hotkey_guard.reload(
+                        state.lock().unwrap().config.hotkeys.clone(),
+                        effective_mode == ShellMode::SoftReplacement,
+                    );
                     let cfg_to_save = {
                         let mut st = state.lock().unwrap();
+                        st.hotkey_statuses = hotkey_guard.statuses();
                         st.watchdog_active = taskbar_guard.watchdog_running();
                         st.taskbar_hidden = taskbar_guard.is_hidden();
                         st.config.clone()
@@ -1907,6 +1928,17 @@ fn run_core_main() -> Result<()> {
                 UiToCore::ReloadConfig => {
                     if let Ok((new_cfg, warn_msg)) = ShellConfig::load_or_create(&cfg_path) {
                         trigger_palette_async(&mut wp_theme, &new_cfg.theme, true, &pal_tx);
+                        let previous_mode = state.lock().unwrap().config.mode;
+                        if new_cfg.mode != previous_mode {
+                            apply_mode(&mut taskbar_guard, &state, new_cfg.mode, &ipc);
+                        }
+                        let effective_mode = state.lock().unwrap().config.mode;
+                        let mut new_cfg = new_cfg;
+                        new_cfg.mode = effective_mode;
+                        hotkey_guard.reload(
+                            new_cfg.hotkeys.clone(),
+                            effective_mode == ShellMode::SoftReplacement,
+                        );
                         lyrics_mgr.update_settings(
                             new_cfg.widgets.lyrics.cache_enabled,
                             new_cfg.widgets.lyrics.whitelist.clone(),
@@ -1916,6 +1948,9 @@ fn run_core_main() -> Result<()> {
                         );
                         let mut st = state.lock().unwrap();
                         st.update_config(new_cfg, warn_msg);
+                        st.hotkey_statuses = hotkey_guard.statuses();
+                        st.watchdog_active = taskbar_guard.watchdog_running();
+                        st.taskbar_hidden = taskbar_guard.is_hidden();
                         st.lyrics = lyrics_mgr.resolve(&st.media);
                         st.push_notification(
                             "Config",
@@ -2064,27 +2099,47 @@ fn run_core_main() -> Result<()> {
         if last_media_lyrics_tick.elapsed() >= Duration::from_millis(media_lyrics_interval_ms) {
             last_media_lyrics_tick = std::time::Instant::now();
             let media_info = media_ctrl.sample();
-            let lyrics_info = lyrics_mgr.resolve(&media_info);
-            let lyrics_progress = LyricsProgress::from(&lyrics_info);
+            let refresh_lyrics = {
+                let st = state.lock().unwrap();
+                last_lyrics_content_tick.elapsed() >= Duration::from_secs(1)
+                    || st.media.has_media != media_info.has_media
+                    || st.media.app_id != media_info.app_id
+                    || st.media.app_name != media_info.app_name
+                    || st.media.title != media_info.title
+                    || st.media.artist != media_info.artist
+                    || st.media.duration_ms != media_info.duration_ms
+            };
+            let lyrics_info = if refresh_lyrics {
+                last_lyrics_content_tick = std::time::Instant::now();
+                Some(lyrics_mgr.resolve(&media_info))
+            } else { None };
 
-            let (media_changed, progress_changed, content_changed) = {
+            let (media_changed, progress_changed, content_changed, lyrics_progress) = {
                 let mut st = state.lock().unwrap();
                 let media_changed = st.media != media_info;
-                let progress_changed = LyricsProgress::from(&st.lyrics) != lyrics_progress;
-                let old = &st.lyrics;
-                let content_changed = old.has_lyrics != lyrics_info.has_lyrics
-                    || old.source_id != lyrics_info.source_id
-                    || old.source != lyrics_info.source
-                    || old.origin != lyrics_info.origin
-                    || old.has_manual_file != lyrics_info.has_manual_file
-                    || old.manual_dir != lyrics_info.manual_dir
-                    || old.cache_entries_count != lyrics_info.cache_entries_count
-                    || old.status_note != lyrics_info.status_note
-                    || old.available_sources != lyrics_info.available_sources
-                    || old.lines != lyrics_info.lines;
+                let previous_progress = LyricsProgress::from(&st.lyrics);
+                let content_changed = if let Some(lyrics_info) = lyrics_info {
+                    let old = &st.lyrics;
+                    let changed = old.has_lyrics != lyrics_info.has_lyrics
+                        || old.source_id != lyrics_info.source_id
+                        || old.source != lyrics_info.source
+                        || old.origin != lyrics_info.origin
+                        || old.has_manual_file != lyrics_info.has_manual_file
+                        || old.manual_dir != lyrics_info.manual_dir
+                        || old.cache_entries_count != lyrics_info.cache_entries_count
+                        || old.status_note != lyrics_info.status_note
+                        || old.available_sources != lyrics_info.available_sources
+                        || old.lines != lyrics_info.lines;
+                    st.lyrics = lyrics_info;
+                    changed
+                } else {
+                    lyrics_mgr.update_progress(&media_info, &mut st.lyrics);
+                    false
+                };
                 st.media = media_info.clone();
-                st.lyrics = lyrics_info;
-                (media_changed, progress_changed, content_changed)
+                let lyrics_progress = LyricsProgress::from(&st.lyrics);
+                let progress_changed = previous_progress != lyrics_progress;
+                (media_changed, progress_changed, content_changed, lyrics_progress)
             };
 
             if content_changed {
@@ -2150,10 +2205,11 @@ fn run_core_main() -> Result<()> {
         // Keep close/destroy events pending until the next eligible refresh.
         let win_event_fired = last_window_tick.elapsed() >= Duration::from_millis(win_min_gap_ms)
             && running_apps::take_windows_dirty();
-        let win_fallback_due =
-            last_fallback_win_sync.elapsed() >= Duration::from_secs(win_fallback_secs);
-        if win_event_fired || win_fallback_due {
+        if win_event_fired {
             last_window_tick = std::time::Instant::now();
+            let _ = window_scan_tx.try_send(());
+        }
+        if last_fallback_win_sync.elapsed() >= Duration::from_secs(win_fallback_secs) {
             last_fallback_win_sync = std::time::Instant::now();
             let desktops = vd_ctrl.list_desktops();
             let _ = window_scan_tx.try_send(());
@@ -2228,7 +2284,8 @@ fn run_core_main() -> Result<()> {
         }
 
         // 3c. Scheduled Calendar Reminder check (runs every 3s even in gaming mode; O(N) in-memory check)
-        if last_slow_tick.elapsed() >= Duration::from_secs(3) {
+        if last_calendar_tick.elapsed() >= Duration::from_secs(3) {
+            last_calendar_tick = std::time::Instant::now();
             let now_local = chrono::Local::now();
             let today_ymd = now_local.format("%Y-%m-%d").to_string();
             let now_hm = now_local.format("%H:%M").to_string();
@@ -2313,6 +2370,7 @@ fn run_core_main() -> Result<()> {
     audio_viz.set_enabled(false, viz_tx);
     ipc.broadcast(&CoreToUi::Shutdown);
     std::thread::sleep(Duration::from_millis(120));
+    ipc_running.store(false, Ordering::SeqCst);
     ui_supervisor.terminate_ui();
     taskbar_guard.disable_soft_replacement();
     unsafe {

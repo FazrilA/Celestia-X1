@@ -1371,6 +1371,24 @@ bool WinSurfaceHelper::isNativeMenuOrPopupOpen(QWindow *ignoreWindow) const {
     return false;
 }
 
+void WinSurfaceHelper::cancelNativeMenu() const {
+    HWND menuWnd = FindWindowW(L"#32768", nullptr);
+    if (!menuWnd || !IsWindowVisible(menuWnd)) return;
+    HWND owner = GetWindow(menuWnd, GW_OWNER);
+    if (owner) PostMessageW(owner, WM_CANCELMODE, 0, 0);
+    PostMessageW(menuWnd, WM_CANCELMODE, 0, 0);
+    PostMessageW(menuWnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    PostMessageW(menuWnd, WM_KEYUP, VK_ESCAPE, 0);
+}
+
+bool WinSurfaceHelper::cursorInWindow(QWindow *window) const {
+    POINT cursor{};
+    RECT bounds{};
+    return window && GetCursorPos(&cursor)
+        && GetWindowRect(reinterpret_cast<HWND>(window->winId()), &bounds)
+        && PtInRect(&bounds, cursor);
+}
+
 void WinSurfaceHelper::setLowMemoryRenderLoop(bool enabled) {
     m_lowMemoryRenderLoop = enabled;
 }

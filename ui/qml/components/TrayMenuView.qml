@@ -12,7 +12,6 @@ Item {
 
     signal closeRequested()
     signal contextMenuOpening()
-
     property string hoveredTooltip: ""
 
     // Stable in-place ListModel so scrolling NEVER resets to top or blinks on Core.stateChanged()!
@@ -182,7 +181,7 @@ Item {
                         }
                         onClicked: function(mouse) {
                             if (mouse.button === Qt.RightButton) {
-                                // Keep Tray popout open while the native Win32 context menu is active!
+                                WinSurface.cancelNativeMenu()
                                 root.contextMenuOpening()
                                 Core.trayIconAction(itemId, "right")
                             } else if (mouse.button === Qt.MiddleButton || (mouse.button === Qt.LeftButton && (mouse.modifiers & Qt.AltModifier))) {

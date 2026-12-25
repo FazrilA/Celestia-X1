@@ -163,6 +163,7 @@ QtObject {
             leftPopout.openOrToggle(section, anchorCoord)
         }
         onHoverOpenPopoutRequested: function(section, anchorCoord) {
+            if (leftPopout.trayMenuHold) return
             if (launchpadWin.open && launchpadWin.interactionHeld) return
             topDrawer.expanded = false
             if (section === "search") {
@@ -321,11 +322,11 @@ QtObject {
     property var rightOsd: OsdWindow {
         backgroundOccluders: root.backgroundOccluders("osd")
         surfaceRadii: screenFrame.osdBodyRadii
-        avoidRects: root.popupObstacles.concat(topDrawer.visible && !topDrawer.surfaceOpen
+        avoidRects: surfaceOpen ? root.popupObstacles.concat(topDrawer.visible && !topDrawer.surfaceOpen
             ? [root.panelRect(topDrawer.drawerEdge, topDrawer.shaderCenter, topDrawer.visualWidth, topDrawer.visualHeight)] : [])
             .concat(topRightNotif.visible ? [{x: topRightNotif.visualX,
-            y: topRightNotif.visualY, width: topRightNotif.visualWidth, height: topRightNotif.visualHeight}] : [])
-        targetRects: root.drawerRects(true)
+            y: topRightNotif.visualY, width: topRightNotif.visualWidth, height: topRightNotif.visualHeight}] : []) : []
+        targetRects: surfaceOpen ? root.drawerRects(true) : []
         targetScreen: root.primaryScreen
         anchorCenterY: leftBar.statusClusterCenterY()
     }

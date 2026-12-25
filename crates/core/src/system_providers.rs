@@ -22,7 +22,6 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
@@ -219,18 +218,6 @@ impl SystemProviders {
             self.fullscreen_since = None;
             return false;
         }
-        // If user taps the Windows key inside a fullscreen game, reveal Celestia-X1 bar
-        // immediately (stays revealed while Start Menu / Celestia-X1 shell is active!).
-        unsafe {
-            let lwin = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16) & 0x8001 != 0;
-            let rwin = (GetAsyncKeyState(VK_RWIN.0 as i32) as u16) & 0x8001 != 0;
-            if lwin || rwin {
-                self.win_key_reveal_until =
-                    Some(std::time::Instant::now() + std::time::Duration::from_millis(2200));
-                self.fullscreen_since = None;
-                return false;
-            }
-        }
         if let Some(until) = self.win_key_reveal_until {
             if std::time::Instant::now() < until {
                 self.fullscreen_since = None;
@@ -252,11 +239,9 @@ impl SystemProviders {
         }
     }
 
-    fn probe_fullscreen_raw(&self) -> bool {
+    fn probe_fullscreen_raw(&mut self) -> bool {
         unsafe {
-            // Check foreground window FIRST! Even if a D3D fullscreen game is behind Start Menu
-            // (after pressing Win key), Windows Start Menu / Search / Celestia-X1 being foreground
-            // MUST immediately reveal the Celestia-X1 shell bar!
+            // Check the foreground window first so Start, Search, and shell UI exit fullscreen mode.
             let fg = GetForegroundWindow();
             if fg.0.is_null() {
                 return false;
@@ -280,7 +265,13 @@ impl SystemProviders {
                 return false;
             }
 
-            if let Some(exe_lower) = foreground_process_exe_lower(fg) {
+            let exe_lower = foreground_process_exe_lower(fg);
+            if exe_lower.as_deref().is_some_and(is_game_bar_process) {
+                return self
+                    .fullscreen_since
+                    .is_some_and(|since| since.elapsed() >= std::time::Duration::from_millis(120));
+            }
+            if let Some(exe_lower) = exe_lower {
                 if matches!(
                     exe_lower.as_str(),
                     "explorer.exe"
@@ -506,6 +497,23 @@ fn foreground_process_exe_lower(hwnd: windows::Win32::Foundation::HWND) -> Optio
         }
         let full = String::from_utf16_lossy(&buf[..len as usize]);
         full.rsplit('\\').next().map(|s| s.to_ascii_lowercase())
+    }
+}
+
+fn is_game_bar_process(exe: &str) -> bool {
+    matches!(exe, "gamebar.exe" | "gamebarftserver.exe" | "gamepanel.exe")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_game_bar_process;
+
+    #[test]
+    fn recognizes_xbox_game_bar_processes_only() {
+        assert!(is_game_bar_process("gamebar.exe"));
+        assert!(is_game_bar_process("gamebarftserver.exe"));
+        assert!(is_game_bar_process("gamepanel.exe"));
+        assert!(!is_game_bar_process("game.exe"));
     }
 }
 

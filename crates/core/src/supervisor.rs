@@ -47,10 +47,10 @@ impl UiSupervisor {
     pub fn spawn_ui(&mut self, ui_exe: &Path, extra_args: &[&str]) -> Result<()> {
         if !ui_exe.exists() {
             warn!(
-                "UI executable not found at {}; running core headless",
+                "UI executable not found at {}",
                 ui_exe.display()
             );
-            return Ok(());
+            anyhow::bail!("UI executable not found at {}", ui_exe.display());
         }
 
         use std::os::windows::process::CommandExt;

@@ -108,6 +108,7 @@ private slots:
         QVERIFY(!bar.flags().testFlag(Qt::WindowDoesNotAcceptFocus));
         QVERIFY(!bar.property("_celestiaNoActivate").toBool());
     }
+
 };
 
 int main(int argc, char **argv) {

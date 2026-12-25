@@ -226,6 +226,11 @@ test('taskbar shutdown bounds the watchdog release wait', () => {
 });
 
 test('IPC writes cancel stalled pipe operations and shutdown still cleans up', () => {
+    const core = read('crates/core/src/lib.rs');
+    const flag = core.match(/ipc\.start_accept_loop\(Arc::clone\(&([a-z_]+)\)/)[1];
+    const shutdown = core.indexOf('ipc.broadcast(&CoreToUi::Shutdown)');
+    assert.ok(shutdown >= 0 && core.indexOf(flag + '.store(false') > shutdown,
+        'IPC readers must stay connected until Core sends shutdown');
     const client = read('ui/src/ipc_client.cpp');
     assert.match(client, /constexpr DWORD kIpcWriteTimeoutMs = 250/);
     assert.match(client, /m_running\.store\(false\);/);
@@ -252,6 +257,23 @@ test('lyrics and vinyl avoid edge clipping', () => {
 test('X1 toggle ignores bar-originated outside-click close', () => {
     const main = read('ui/qml/Main.qml');
     assert.match(main, /!WinSurface\.pointInsideWindow\(leftBar, x, y\)/);
+});
+
+test('notification popup keeps the newest four items in Core order', () => {
+    const source = read('ui/qml/modules/TopRightNotifWindow.qml');
+    const updateQueue = source.match(/pendingQueue = newOnes\.concat\(pendingQueue\)\.slice\(0, 4\)/)?.[0];
+    assert.ok(updateQueue);
+    assert.doesNotMatch(source, /for (let j = newOnes.length - 1; j >= 0; --j)/);
+    const state = vm.createContext({ pendingQueue: [], newOnes: [] });
+    vm.runInContext(updateQueue, state);
+    state.pendingQueue = [3, 4];
+    state.newOnes = [6, 5, 1, 2];
+    vm.runInContext(updateQueue, state);
+    assert.deepEqual(Array.from(state.pendingQueue), [6, 5, 1, 2]);
+    state.pendingQueue = [];
+    state.newOnes = [6, 5, 4, 3, 2, 1];
+    vm.runInContext(updateQueue, state);
+    assert.deepEqual(Array.from(state.pendingQueue), [6, 5, 4, 3]);
 });
 
 test('Desktop & Clock controls are mirrored in Desktop Widgets & SDK', () => {

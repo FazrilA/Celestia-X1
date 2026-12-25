@@ -117,6 +117,8 @@ public:
 
     /// Returns true while a native Win32 context menu (`#32768`) or small app tray popup menu is open.
     Q_INVOKABLE bool isNativeMenuOrPopupOpen(QWindow *ignoreWindow) const;
+    Q_INVOKABLE void cancelNativeMenu() const;
+    Q_INVOKABLE bool cursorInWindow(QWindow *window) const;
 
     /// Release a hidden QQuickWindow's scene graph and graphics resources.
     Q_INVOKABLE void releaseWindowResources(QWindow *window);

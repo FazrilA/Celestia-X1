@@ -824,7 +824,7 @@ fn target_identity_matches(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         is_system_task_manager, shell_hook_wnd_proc, target_identity_matches, window_event_proc,
     };
@@ -834,7 +834,7 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     // The workspace omits Win32_System_StationsAndDesktops. Never switch the input desktop.
-    fn on_private_desktop(test: fn()) {
+    pub(crate) fn on_private_desktop(test: fn()) {
         // Native activation can attach input queues; keep private-desktop lifetimes disjoint.
         static DESKTOP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = DESKTOP_TEST.lock().unwrap();
@@ -896,7 +896,7 @@ mod tests {
         }
     }
 
-    unsafe fn fixture(style: WINDOW_STYLE, owner: HWND) -> HWND {
+    pub(crate) unsafe fn fixture(style: WINDOW_STYLE, owner: HWND) -> HWND {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
@@ -914,7 +914,7 @@ mod tests {
         .unwrap()
     }
 
-    unsafe fn pump_messages() {
+    pub(crate) unsafe fn pump_messages() {
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             DispatchMessageW(&msg);
