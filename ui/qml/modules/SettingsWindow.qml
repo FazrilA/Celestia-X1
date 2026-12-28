@@ -25,7 +25,8 @@ Window {
         { tab: 5, title: "Visualizer",      sub: "Audio bars, waveform, colors & smoothing",     glyph: "\uE995" },
         { tab: 6, title: "Hotkeys",         sub: "Global shortcuts & Win-key takeover",          glyph: "\uE765" },
         { tab: 7, title: "Wallpaper",       sub: "Folder gallery, transitions & auto-rotate",    glyph: "\uEB9F" },
-        { tab: 10, title: "Settings Text",  sub: "Fonts and sizes for this window only",          glyph: "\uE8D2" }
+        { tab: 10, title: "Settings Text",  sub: "Fonts and sizes for this window only",          glyph: "\uE8D2" },
+        { tab: 11, title: "Cheat sheet",    sub: "Shell shortcuts and keyboard navigation",      glyph: "\uE765" }
     ]
 
     readonly property var currentNav: {

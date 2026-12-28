@@ -4,7 +4,7 @@ import CelestiaUI
 
 // Personalized CoinGecko Crypto Price Tracker & Full Interactive Chart Popout:
 // - Right Y-axis price scale + current price badge
-// - Bottom X-axis time/date labels (HH:mm for 1D, dd MMM for 7D/30D)
+// - Bottom X-axis time/date labels (HH:mm for 1D, dd MMM for 7D/30D, dd MMM yyyy for 1Y)
 // - Subtle bottom Volume histogram bars
 // - Interactive hover crosshair, glowing point dot, dimmed trail, & floating Price/Volume/Date tooltip card!
 Item {
@@ -88,6 +88,7 @@ Item {
             return hh + ":" + mm
         }
         return d.getDate() + " " + months[d.getMonth()]
+               + (days >= 365 ? " " + d.getFullYear() : "")
     }
 
     function formatFullDateTime(tsMs) {
@@ -161,11 +162,13 @@ Item {
 
                     Text {
                         Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
                         text: root.activeCoin ? root.activeCoin.name : "Loading..."
                         font.pixelSize: 13
                         font.bold: true
                         color: Theme.textPrimary
                         elide: Text.ElideRight
+                        verticalAlignment: Text.AlignVCenter
                     }
 
                     // IDR / USD Toggle Pill
@@ -295,7 +298,8 @@ Item {
                         model: [
                             { days: 1, label: "1D" },
                             { days: 7, label: "7D" },
-                            { days: 30, label: "30D" }
+                            { days: 30, label: "30D" },
+                            { days: 365, label: "1Y" }
                         ]
                         delegate: StyledRect {
                             required property var modelData

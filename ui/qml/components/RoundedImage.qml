@@ -24,7 +24,7 @@ Item {
         asynchronous: true
         cache: root.cacheImage
         visible: false
-        layer.enabled: true
+        layer.enabled: root.visible && (!root.Window.window || root.Window.window.visible)
         layer.smooth: true
     }
 

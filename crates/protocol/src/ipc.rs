@@ -489,6 +489,12 @@ pub struct AppEntry {
     pub is_calc: bool,
     #[serde(default)]
     pub is_file: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -613,6 +619,27 @@ pub enum CoreToUi {
     Shutdown,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::UiToCore;
+
+    #[test]
+    fn move_running_app_command_uses_the_expected_ipc_shape() {
+        let command = UiToCore::MoveRunningAppToDesktop {
+            group_key: "sample-app".into(),
+            index: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(command).unwrap(),
+            serde_json::json!({
+                "type": "move_running_app_to_desktop",
+                "group_key": "sample-app",
+                "index": 2
+            })
+        );
+    }
+}
+
 /// Commands sent from `celestia-ui` to `celestia-core` (NDJSON).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -671,6 +698,10 @@ pub enum UiToCore {
         opacity: f32,
     },
     SwitchDesktop {
+        index: u32,
+    },
+    MoveRunningAppToDesktop {
+        group_key: String,
         index: u32,
     },
     CycleDesktop {

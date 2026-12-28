@@ -136,6 +136,23 @@ Item {
     readonly property var lyrCfg: Core.lyricsConfig || ({})
     readonly property var vizCfg: Core.visualizerConfig || ({})
     readonly property var hkCfg: Core.hotkeysConfig || ({})
+    readonly property var globalShortcutItems: [
+        { key: "launcher", action: "launcher", label: "App Launcher", def: "Alt+Space" },
+        { key: "control_center", action: "controls", label: "Control Center", def: "Alt+A" },
+        { key: "notifications", action: "notifs", label: "Notifications", def: "Alt+N" },
+        { key: "tray", action: "tray", label: "System Tray", def: "Alt+B" },
+        { key: "launchpad", action: "launchpad", label: "Launchpad", def: "Alt+L" },
+        { key: "home_drawer", action: "home", label: "Home Drawer", def: "Alt+D" },
+        { key: "move_window_to_1", action: "move_window_to_1", label: "Move active window to Desktop 1", def: "Win+Ctrl+1" },
+        { key: "move_window_to_2", action: "move_window_to_2", label: "Move active window to Desktop 2", def: "Win+Ctrl+2" },
+        { key: "move_window_to_3", action: "move_window_to_3", label: "Move active window to Desktop 3", def: "Win+Ctrl+3" },
+        { key: "move_window_to_4", action: "move_window_to_4", label: "Move active window to Desktop 4", def: "Win+Ctrl+4" },
+        { key: "move_window_to_5", action: "move_window_to_5", label: "Move active window to Desktop 5", def: "Win+Ctrl+5" },
+        { key: "move_window_to_6", action: "move_window_to_6", label: "Move active window to Desktop 6", def: "Win+Ctrl+6" },
+        { key: "move_window_to_7", action: "move_window_to_7", label: "Move active window to Desktop 7", def: "Win+Ctrl+7" },
+        { key: "move_window_to_8", action: "move_window_to_8", label: "Move active window to Desktop 8", def: "Win+Ctrl+8" },
+        { key: "move_window_to_9", action: "move_window_to_9", label: "Move active window to Desktop 9", def: "Win+Ctrl+9" }
+    ]
     readonly property var wpCfg: Core.wallpaperConfig || ({})
     readonly property var presentationCfg: Core.presentationConfig || ({})
     readonly property bool fullFrame: (Core.frameStyle || "full") === "full"
@@ -258,6 +275,15 @@ Item {
             tray: "Alt+B",
             launchpad: "Alt+L",
             home_drawer: "Alt+D",
+            move_window_to_1: "Win+Ctrl+1",
+            move_window_to_2: "Win+Ctrl+2",
+            move_window_to_3: "Win+Ctrl+3",
+            move_window_to_4: "Win+Ctrl+4",
+            move_window_to_5: "Win+Ctrl+5",
+            move_window_to_6: "Win+Ctrl+6",
+            move_window_to_7: "Win+Ctrl+7",
+            move_window_to_8: "Win+Ctrl+8",
+            move_window_to_9: "Win+Ctrl+9",
             win_key_takeover_in_replacement: false,
             win_key_action: "home",
             disable_in_games: true
@@ -297,6 +323,7 @@ Item {
         case 8: return tab8Loader.item ? tab8Loader.item.scrollTarget : null
         case 9: return tab9Loader.item
         case 10: return typographyLoader.item
+        case 11: return cheatSheetLoader.item
         default: return null
         }
     }
@@ -310,7 +337,7 @@ Item {
         StyledRect {
             visible: !root.embeddedInWindow
             Layout.fillWidth: true
-            Layout.preferredHeight: 62
+            Layout.preferredHeight: 90
             radius: 10
             color: Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.88)
 
@@ -332,15 +359,17 @@ Item {
                         { label: "Hotkeys" },
                         { label: "Wallpaper" },
                         { label: "Bar Layout" },
-                        { label: "Popups & Drawers" }
+                        { label: "Popups & Drawers" },
+                        { label: "Cheat sheet", tab: 11 }
                     ]
                     delegate: StyledRect {
                         required property var modelData
                         required property int index
+                        readonly property int tabIndex: modelData.tab === undefined ? index : modelData.tab
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         radius: 7
-                        color: root.currentTab === index
+                        color: root.currentTab === tabIndex
                                ? Theme.accent
                                : (stTabMa.containsMouse ? Theme.surfaceContainerHigh : "transparent")
 
@@ -350,8 +379,8 @@ Item {
                             text: modelData.label
                             horizontalAlignment: Text.AlignHCenter
                             elide: Text.ElideRight
-                            font.bold: root.currentTab === index
-                            color: root.currentTab === index ? Theme.textOnAccent : Theme.textSecondary
+                            font.bold: root.currentTab === tabIndex
+                            color: root.currentTab === tabIndex ? Theme.textOnAccent : Theme.textSecondary
                         }
 
                         MouseArea {
@@ -359,7 +388,7 @@ Item {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.currentTab = index
+                            onClicked: root.currentTab = tabIndex
                         }
                     }
                 }
@@ -2622,14 +2651,7 @@ Item {
                         SettingsText { text: "SHORTCUTS (PRESS ENTER TO APPLY)"; level: SettingsText.Subheader; font.bold: true; color: Theme.textSecondary }
 
                         Repeater {
-                            model: [
-                                { key: "launcher", action: "launcher", label: "App Launcher", def: "Alt+Space" },
-                                { key: "control_center", action: "controls", label: "Control Center", def: "Alt+A" },
-                                { key: "notifications", action: "notifs", label: "Notifications", def: "Alt+N" },
-                                { key: "tray", action: "tray", label: "System Tray", def: "Alt+B" },
-                                { key: "launchpad", action: "launchpad", label: "Launchpad", def: "Alt+L" },
-                                { key: "home_drawer", action: "home", label: "Home Drawer", def: "Alt+D" }
-                            ]
+                            model: root.globalShortcutItems
                             delegate: RowLayout {
                                 required property var modelData
                                 readonly property var st: root.hotkeyStatusFor(modelData.action)
@@ -2652,6 +2674,10 @@ Item {
                                         verticalAlignment: TextInput.AlignVCenter
                                         font.family: SettingsFonts.body; font.pixelSize: SettingsFonts.bodySize; font.bold: true; color: Theme.textPrimary; clip: true
                                         text: root.hkCfg[modelData.key] || modelData.def
+                                        onActiveFocusChanged: {
+                                            if (activeFocus)
+                                                text = root.hkCfg[modelData.key] || modelData.def
+                                        }
                                         onAccepted: {
                                             let p = {}
                                             p[modelData.key] = text.trim() || modelData.def
@@ -3003,6 +3029,173 @@ Item {
             active: root.currentTab === 10
             visible: active
             source: "SettingsTypographyView.qml"
+        }
+        Component {
+            id: cheatSheetComponent
+            Flickable {
+                id: cheatSheetFlick
+                clip: true
+                contentWidth: width
+                contentHeight: cheatSheetColumn.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+
+                ColumnLayout {
+                    id: cheatSheetColumn
+                    width: parent.width
+                    spacing: 8
+
+                    StyledRect {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: globalShortcuts.implicitHeight + 18
+                        radius: Theme.radiusSmall
+                        color: Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.86)
+                        ColumnLayout {
+                            id: globalShortcuts
+                            anchors.fill: parent
+                            anchors.margins: 9
+                            spacing: 4
+                            SettingsText {
+                                text: "GLOBAL SHORTCUTS"
+                                level: SettingsText.Subheader
+                                font.bold: true
+                                color: Theme.textSecondary
+                            }
+                            Repeater {
+                                model: root.globalShortcutItems
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    readonly property var status: root.hotkeyStatusFor(modelData.action)
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 25
+                                    SettingsText {
+                                        Layout.fillWidth: true
+                                        text: modelData.label
+                                        color: Theme.textPrimary
+                                        elide: Text.ElideRight
+                                    }
+                                    SettingsText {
+                                        Layout.preferredWidth: 190
+                                        text: status ? status.shortcut : (root.hkCfg[modelData.key] || modelData.def)
+                                        font.bold: true
+                                        color: Theme.accent
+                                        horizontalAlignment: Text.AlignRight
+                                    }
+                                    SettingsText {
+                                        Layout.preferredWidth: 145
+                                        text: status ? status.note : (root.hkCfg.enabled === false ? "Disabled" : "Loading")
+                                        color: status && status.active ? Theme.positive : Theme.warning
+                                        horizontalAlignment: Text.AlignRight
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    StyledRect {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: localShortcuts.implicitHeight + 18
+                        radius: Theme.radiusSmall
+                        color: Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.86)
+                        ColumnLayout {
+                            id: localShortcuts
+                            anchors.fill: parent
+                            anchors.margins: 9
+                            spacing: 5
+                            SettingsText {
+                                text: "KEYBOARD NAVIGATION"
+                                level: SettingsText.Subheader
+                                font.bold: true
+                                color: Theme.textSecondary
+                            }
+                            Repeater {
+                                model: [
+                                    { keys: "↑ / ↓, Enter", feature: "Choose a desktop in the move-app picker" },
+                                    { keys: "↑ / ↓, Enter, Esc", feature: "Navigate, launch, or close Launcher" },
+                                    { keys: "/ + Space", feature: "Enter Everything file-search mode in Launcher" },
+                                    { keys: "Backspace", feature: "Exit Everything mode when its search field is empty" },
+                                    { keys: "Arrows, Tab / Shift+Tab, Enter, Esc", feature: "Navigate, launch, or close Launchpad" },
+                                    { keys: "↑ / ↓, Enter / Space", feature: "Navigate and activate focused Control Center controls" },
+                                    { keys: "Enter / Return", feature: "Submit a focused form or apply a hotkey" },
+                                    { keys: "Esc", feature: "Close a drawer or Settings, or cancel desktop rename" },
+                                    { keys: "Win / Win+A / Win+B / Win+N / Win+S", feature: "Mode 2 Win-key integration when enabled; Win+Shift+S remains available" }
+                                ]
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 25
+                                    SettingsText {
+                                        Layout.preferredWidth: 230
+                                        text: modelData.keys
+                                        font.bold: true
+                                        color: Theme.accent
+                                    }
+                                    SettingsText {
+                                        Layout.fillWidth: true
+                                        text: modelData.feature
+                                        color: Theme.textPrimary
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    StyledRect {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: windowsShortcuts.implicitHeight + 18
+                        radius: Theme.radiusSmall
+                        color: Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.86)
+                        ColumnLayout {
+                            id: windowsShortcuts
+                            anchors.fill: parent
+                            anchors.margins: 9
+                            spacing: 5
+                            SettingsText {
+                                text: "WINDOWS VIRTUAL DESKTOPS"
+                                level: SettingsText.Subheader
+                                font.bold: true
+                                color: Theme.textSecondary
+                            }
+                            Repeater {
+                                model: [
+                                    { keys: "Win+Ctrl+D", feature: "Create a new virtual desktop" },
+                                    { keys: "Win+Ctrl+← / →", feature: "Switch to the previous or next virtual desktop" },
+                                    { keys: "Win+Ctrl+F4", feature: "Close the current virtual desktop" },
+                                    { keys: "Win+D", feature: "Show or hide the desktop" },
+                                    { keys: "Win+Tab", feature: "Open Task View" }
+                                ]
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 25
+                                    SettingsText {
+                                        Layout.preferredWidth: 230
+                                        text: modelData.keys
+                                        font.bold: true
+                                        color: Theme.accent
+                                    }
+                                    SettingsText {
+                                        Layout.fillWidth: true
+                                        text: modelData.feature
+                                        color: Theme.textPrimary
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Loader {
+            id: cheatSheetLoader
+            objectName: "settingsCheatSheetLoader"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            active: root.currentTab === 11
+            visible: active
+            sourceComponent: cheatSheetComponent
         }
     }
 

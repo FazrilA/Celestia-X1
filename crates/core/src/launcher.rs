@@ -126,6 +126,9 @@ impl AppIndexer {
                 category: cat.to_string(),
                 is_calc: false,
                 is_file: false,
+                created: None,
+                modified: None,
+                file_size: None,
             });
         }
 
@@ -184,6 +187,9 @@ impl AppIndexer {
                 category: "Calculator".into(),
                 is_calc: true,
                 is_file: false,
+                created: None,
+                modified: None,
+                file_size: None,
             });
         }
 
@@ -280,14 +286,36 @@ fn search_file_results(
     backend
         .search(query, limit)
         .into_iter()
-        .map(|item| AppEntry {
-            name: item.name,
-            path: item.path,
-            category: if item.is_folder { "Folder" } else { "File" }.into(),
-            is_calc: false,
-            is_file: !item.is_folder,
+        .map(|item| {
+            let (created, modified, file_size) = file_details(&item.path, item.is_folder);
+            AppEntry {
+                name: item.name,
+                path: item.path,
+                category: if item.is_folder { "Folder" } else { "File" }.into(),
+                is_calc: false,
+                is_file: !item.is_folder,
+                created,
+                modified,
+                file_size,
+            }
         })
         .collect()
+}
+
+fn file_details(path: &str, is_folder: bool) -> (Option<String>, Option<String>, Option<u64>) {
+    let Ok(metadata) = fs::metadata(path) else {
+        return (None, None, None);
+    };
+    let format_time = |time| {
+        chrono::DateTime::<chrono::Local>::from(time)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    };
+    (
+        metadata.created().ok().map(format_time),
+        metadata.modified().ok().map(format_time),
+        (!is_folder).then_some(metadata.len()),
+    )
 }
 
 pub fn is_file_search_query(raw_query: &str) -> bool {
@@ -575,6 +603,9 @@ fn packaged_app(name: &str, id: &str, family: &str) -> Option<AppEntry> {
         category: "Application".into(),
         is_calc: false,
         is_file: false,
+        created: None,
+        modified: None,
+        file_size: None,
     })
 }
 
@@ -616,6 +647,9 @@ fn scan_dir(root: &Path, dir: &Path, visited: &mut HashSet<String>, out: &mut Ve
             category,
             is_calc: false,
             is_file: false,
+            created: None,
+            modified: None,
+            file_size: None,
         });
     }
 }
@@ -816,6 +850,25 @@ mod tests {
         ] {
             assert_eq!(Path::new(&launch_target(raw).unwrap().0), expected);
         }
+    }
+
+    #[test]
+    fn file_details_include_timestamps_and_file_size() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "celestia-file-details-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        fs::write(&path, b"details").unwrap();
+
+        let (created, modified, size) = file_details(path.to_str().unwrap(), false);
+        let _ = fs::remove_file(path);
+
+        assert!(created.is_some() && modified.is_some());
+        assert_eq!(size, Some(7));
     }
 
     #[test]

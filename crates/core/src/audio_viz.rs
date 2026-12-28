@@ -589,7 +589,9 @@ fn run_whitelisted_visualizer(
         struct ComGuard;
         impl Drop for ComGuard {
             fn drop(&mut self) {
-                unsafe { CoUninitialize(); }
+                unsafe {
+                    CoUninitialize();
+                }
             }
         }
         let _com = ComGuard;

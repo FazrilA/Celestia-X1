@@ -186,6 +186,12 @@ QtObject {
             topDrawer.expanded = false
             leftPopout.openDesktopMenu(desktopIndex, desktopName, anchorCoord)
         }
+        onMoveAppToDesktopRequested: function(groupKey, anchorCoord) {
+            bottomLauncher.closeLauncher()
+            launchpadWin.closePad()
+            topDrawer.expanded = false
+            leftPopout.openMoveApp(groupKey, anchorCoord)
+        }
         onToggleLauncherRequested: {
             leftPopout.close()
             launchpadWin.closePad()

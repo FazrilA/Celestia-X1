@@ -468,6 +468,32 @@ fn bar_drop_preserves_other_widgets() {
     assert!(widgets.bar_layout.iter().map(|s| &s.id).eq(ids.iter()));
 }
 
+#[cfg(test)]
+#[test]
+fn workspace_hotkey_defaults_migrate_older_defaults_and_keep_custom_shortcuts() {
+    let hotkeys = HotkeysConfig::default();
+    assert_eq!(hotkeys.move_window_to_2, "Win+Ctrl+2");
+    assert_eq!(hotkeys.move_window_to_9, "Win+Ctrl+9");
+
+    let mut legacy = toml::from_str::<HotkeysConfig>(
+        "enabled = true\ndesktop_previous = 'Ctrl+Alt+Left'\ndesktop_next = 'Ctrl+Alt+Right'\nmove_window_to_2 = 'Ctrl+Alt+Shift+2'",
+    )
+    .unwrap();
+    legacy.normalize_workspace_shortcuts();
+    assert_eq!(legacy.move_window_to_2, hotkeys.move_window_to_2);
+    assert_eq!(legacy.move_window_to_9, hotkeys.move_window_to_9);
+
+    let mut previous_default = HotkeysConfig::default();
+    previous_default.move_window_to_2 = "Win+Ctrl+Shift+2".into();
+    previous_default.normalize_workspace_shortcuts();
+    assert_eq!(previous_default.move_window_to_2, hotkeys.move_window_to_2);
+
+    let mut customized = HotkeysConfig::default();
+    customized.move_window_to_2 = "Alt+F2".into();
+    customized.normalize_workspace_shortcuts();
+    assert_eq!(customized.move_window_to_2, "Alt+F2");
+}
+
 impl WidgetsConfig {
     pub fn reorder_bar_widget(&mut self, id: &str, target: &str) -> bool {
         let mut rows = self.bar_layout.clone();
@@ -640,6 +666,15 @@ pub struct HotkeysConfig {
     pub tray: String,
     pub launchpad: String,
     pub home_drawer: String,
+    pub move_window_to_1: String,
+    pub move_window_to_2: String,
+    pub move_window_to_3: String,
+    pub move_window_to_4: String,
+    pub move_window_to_5: String,
+    pub move_window_to_6: String,
+    pub move_window_to_7: String,
+    pub move_window_to_8: String,
+    pub move_window_to_9: String,
     pub win_key_takeover_in_replacement: bool,
     #[serde(default = "default_win_key_action")]
     pub win_key_action: String, // "home" | "launchpad" | "launcher"
@@ -656,9 +691,44 @@ impl Default for HotkeysConfig {
             tray: "Alt+B".into(),
             launchpad: "Alt+L".into(),
             home_drawer: "Alt+D".into(),
+            move_window_to_1: "Win+Ctrl+1".into(),
+            move_window_to_2: "Win+Ctrl+2".into(),
+            move_window_to_3: "Win+Ctrl+3".into(),
+            move_window_to_4: "Win+Ctrl+4".into(),
+            move_window_to_5: "Win+Ctrl+5".into(),
+            move_window_to_6: "Win+Ctrl+6".into(),
+            move_window_to_7: "Win+Ctrl+7".into(),
+            move_window_to_8: "Win+Ctrl+8".into(),
+            move_window_to_9: "Win+Ctrl+9".into(),
             win_key_takeover_in_replacement: false,
             win_key_action: "home".into(),
             disable_in_games: true,
+        }
+    }
+}
+
+impl HotkeysConfig {
+    pub fn normalize_workspace_shortcuts(&mut self) {
+        for (index, shortcut) in [
+            &mut self.move_window_to_1,
+            &mut self.move_window_to_2,
+            &mut self.move_window_to_3,
+            &mut self.move_window_to_4,
+            &mut self.move_window_to_5,
+            &mut self.move_window_to_6,
+            &mut self.move_window_to_7,
+            &mut self.move_window_to_8,
+            &mut self.move_window_to_9,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let digit = char::from(b'1' + index as u8);
+            if shortcut.as_str() == format!("Ctrl+Alt+Shift+{digit}")
+                || shortcut.as_str() == format!("Win+Ctrl+Shift+{digit}")
+            {
+                *shortcut = format!("Win+Ctrl+{digit}");
+            }
         }
     }
 }
@@ -1019,6 +1089,7 @@ impl ShellConfig {
             Ok(mut cfg) => {
                 cfg.widgets.normalize_bar_layout();
                 cfg.presentation.normalize();
+                cfg.hotkeys.normalize_workspace_shortcuts();
                 Ok((cfg, None))
             }
             Err(err) => {

@@ -46,10 +46,7 @@ impl UiSupervisor {
 
     pub fn spawn_ui(&mut self, ui_exe: &Path, extra_args: &[&str]) -> Result<()> {
         if !ui_exe.exists() {
-            warn!(
-                "UI executable not found at {}",
-                ui_exe.display()
-            );
+            warn!("UI executable not found at {}", ui_exe.display());
             anyhow::bail!("UI executable not found at {}", ui_exe.display());
         }
 

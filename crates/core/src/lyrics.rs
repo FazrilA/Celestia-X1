@@ -465,16 +465,23 @@ impl LyricsManager {
             }
         }
         active_idx = active_idx.filter(|&i| info.lines[i].end_ms.is_none_or(|end| pos < end));
-        info.current_line = active_idx.map(|i| info.lines[i].text.clone()).unwrap_or_default();
-        info.next_line = info.lines.iter().find(|line| line.time_ms > pos)
-            .map(|line| line.text.clone()).unwrap_or_default();
+        info.current_line = active_idx
+            .map(|i| info.lines[i].text.clone())
+            .unwrap_or_default();
+        info.next_line = info
+            .lines
+            .iter()
+            .find(|line| line.time_ms > pos)
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
         info.active_index = active_idx.map(|i| i as i32).unwrap_or(-1);
         if let Some(i) = active_idx {
             let (start, end) = line_bounds(&info.lines, i, self.karaoke_max_line_ms as u64);
             info.line_start_ms = start;
             info.line_end_ms = end;
             info.line_progress = ((pos.saturating_sub(start)) as f32
-                / end.saturating_sub(start).max(1) as f32).clamp(0.0, 1.0);
+                / end.saturating_sub(start).max(1) as f32)
+                .clamp(0.0, 1.0);
         } else {
             info.line_start_ms = 0;
             info.line_end_ms = 0;

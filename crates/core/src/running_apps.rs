@@ -614,6 +614,46 @@ pub fn activate_window(raw_hwnd: u64) {
     activate_window_impl(raw_hwnd, false, unsafe { GetForegroundWindow() });
 }
 
+pub fn window_matches_identity(
+    raw_hwnd: u64,
+    expected_pid: u32,
+    expected_process_created: &str,
+) -> bool {
+    let Ok(expected_created) = expected_process_created.parse::<u64>() else {
+        return false;
+    };
+    if raw_hwnd == 0 || expected_pid == 0 || expected_created == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw_hwnd as usize as *mut c_void);
+    unsafe {
+        let mut observed_pid = 0;
+        if !IsWindow(hwnd).as_bool()
+            || GetWindowThreadProcessId(hwnd, Some(&mut observed_pid)) == 0
+            || observed_pid != expected_pid
+        {
+            return false;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, expected_pid) else {
+            return false;
+        };
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let matches = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user)
+            .is_ok()
+            && ((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+                == expected_created;
+        let _ = CloseHandle(handle);
+        let mut final_pid = 0;
+        matches
+            && IsWindow(hwnd).as_bool()
+            && GetWindowThreadProcessId(hwnd, Some(&mut final_pid)) != 0
+            && final_pid == expected_pid
+    }
+}
+
 fn activate_window_impl(raw_hwnd: u64, toggle: bool, fg: HWND) {
     if raw_hwnd == 0 {
         return;

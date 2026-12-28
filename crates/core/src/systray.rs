@@ -37,9 +37,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     FindWindowExW, GetCursorPos, GetIconInfo, GetMessageW, GetWindowThreadProcessId, IsWindow,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SendMessageW, SendNotifyMessageW, SetForegroundWindow, SetPropW, SetTimer, SetWindowPos,
-    TranslateMessage,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+    SendNotifyMessageW, SetForegroundWindow, SetPropW, SetTimer, SetWindowPos, TranslateMessage,
     HICON, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     WM_ACTIVATEAPP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,

@@ -728,8 +728,10 @@ private slots:
         auto view = engine.rootObjects().first();
         auto tab0 = view->findChild<QObject *>("settingsTab0Loader");
         auto tab4 = view->findChild<QObject *>("settingsTab4Loader");
+        auto cheatSheet = view->findChild<QObject *>("settingsCheatSheetLoader");
         QVERIFY(tab0);
         QVERIFY(tab4);
+        QVERIFY(cheatSheet);
         QTRY_VERIFY(tab0->property("item").value<QObject *>());
         QVERIFY(!tab4->property("item").value<QObject *>());
         const auto firstTabPage = tab0->property("item").value<QObject *>();
@@ -751,10 +753,27 @@ private slots:
         QCOMPARE(core.addedCoin, "solana");
         QCOMPARE(coinInput->property("text").toString(), "");
 
-        for (int tab = 0; tab <= 10; ++tab) {
+        for (int tab = 0; tab <= 11; ++tab) {
             QVERIFY(view->setProperty("currentTab", tab));
             QTRY_VERIFY(view->property("activeScrollTarget").value<QObject *>());
         }
+        QVERIFY(cheatSheet->property("item").value<QObject *>());
+        const auto cheatSheetItem = qobject_cast<QQuickItem *>(
+            cheatSheet->property("item").value<QObject *>());
+        QVERIFY(cheatSheetItem);
+        const auto showsText = [cheatSheetItem](const QString &text) {
+            QList<QQuickItem *> pending{cheatSheetItem};
+            while (!pending.isEmpty()) {
+                const auto item = pending.takeLast();
+                if (item->property("text").toString() == text) return true;
+                pending.append(item->childItems());
+            }
+            return false;
+        };
+        QVERIFY(showsText("Win+Ctrl+D"));
+        QVERIFY(showsText("Create a new virtual desktop"));
+        QVERIFY(showsText("Win+D"));
+        QVERIFY(showsText("Show or hide the desktop"));
     }
 
     void numericColumns() {
@@ -845,7 +864,7 @@ private slots:
         for (int cycle = 0; cycle < 3; ++cycle) {
             window->show();
             QVERIFY(QTest::qWaitForWindowExposed(window));
-            for (int tab = 0; tab <= 10; ++tab) {
+            for (int tab = 0; tab <= 11; ++tab) {
                 QVERIFY(window->setProperty("activeTab", tab));
                 QVERIFY(!window->grabWindow().isNull());
             }

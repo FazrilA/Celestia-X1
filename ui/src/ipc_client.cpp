@@ -896,6 +896,14 @@ void IpcClient::switchDesktop(int index) {
     sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
 }
 
+void IpcClient::moveRunningAppToDesktop(const QString &groupKey, int index) {
+    QJsonObject obj;
+    obj[QStringLiteral("type")] = QStringLiteral("move_running_app_to_desktop");
+    obj[QStringLiteral("group_key")] = groupKey;
+    obj[QStringLiteral("index")] = index;
+    sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
 void IpcClient::cycleDesktop(int delta) {
     QJsonObject obj;
     obj[QStringLiteral("type")] = QStringLiteral("cycle_desktop");

@@ -5,7 +5,7 @@
 //! to determine occupied desktops, with a graceful keyboard fallback (`Win+Ctrl+Left/Right`)
 //! if a future Windows Update alters internal COM GUIDs.
 
-use celestia_protocol::ipc::VirtualDesktopItem;
+use celestia_protocol::ipc::{RunningWindowItem, VirtualDesktopItem};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use tracing::{info, warn};
@@ -373,6 +373,109 @@ impl VirtualDesktopController {
             for entry in entries {
                 ((*(*entry.ptr).vtbl).release)(entry.ptr as *mut c_void);
             }
+        }
+    }
+
+    pub fn move_group_to_index(&self, windows: &[RunningWindowItem], index_1based: u32) -> usize {
+        let Some(mgr) = self.internal else {
+            return 0;
+        };
+        if index_1based == 0 {
+            return 0;
+        }
+        let target_idx = (index_1based - 1) as usize;
+        unsafe {
+            let entries = Self::enumerate_raw(mgr);
+            let Some(target) = entries.get(target_idx) else {
+                for entry in entries {
+                    ((*(*entry.ptr).vtbl).release)(entry.ptr as *mut c_void);
+                }
+                return 0;
+            };
+            let mut moved = 0;
+            for window in windows {
+                if !crate::running_apps::window_matches_identity(
+                    window.hwnd,
+                    window.pid,
+                    &window.process_created,
+                ) {
+                    continue;
+                }
+                let hwnd = HWND(window.hwnd as usize as *mut c_void);
+                let current_desktop = self
+                    .public_mgr
+                    .as_ref()
+                    .and_then(|public_mgr| public_mgr.GetWindowDesktopId(hwnd).ok());
+                if current_desktop == Some(target.id) {
+                    continue;
+                }
+
+                let public_result = self.public_mgr.as_ref().map(|public_mgr| {
+                    public_mgr
+                        .MoveWindowToDesktop(hwnd, &target.id)
+                        .map_err(|error| error.code())
+                });
+                let reached_target = || {
+                    self.public_mgr
+                        .as_ref()
+                        .and_then(|public_mgr| public_mgr.GetWindowDesktopId(hwnd).ok())
+                        == Some(target.id)
+                };
+                if public_result.as_ref().is_some_and(Result::is_ok) && reached_target() {
+                    moved += 1;
+                    continue;
+                }
+
+                let internal_result = self.view_collection.map(|view_collection| {
+                    let mut view_ptr: *mut c_void = std::ptr::null_mut();
+                    let view_hr = ((*(*view_collection).vtbl).get_view_for_hwnd)(
+                        view_collection as *mut c_void,
+                        hwnd,
+                        &mut view_ptr,
+                    );
+                    if view_hr.is_err() || view_ptr.is_null() {
+                        return Err(if view_hr.is_err() {
+                            view_hr
+                        } else {
+                            HRESULT(0x80004005u32 as i32)
+                        });
+                    }
+                    let view = IUnknown::from_raw(view_ptr);
+                    ((*(*mgr).vtbl).move_view_to_desktop)(
+                        mgr as *mut c_void,
+                        view.as_raw(),
+                        target.ptr as *mut c_void,
+                    )
+                    .ok()
+                    .map_err(|error| error.code())
+                });
+
+                if reached_target()
+                    || (self.public_mgr.is_none()
+                        && internal_result.as_ref().is_some_and(Result::is_ok))
+                {
+                    moved += 1;
+                } else {
+                    let observed_desktop = self
+                        .public_mgr
+                        .as_ref()
+                        .and_then(|public_mgr| public_mgr.GetWindowDesktopId(hwnd).ok());
+                    warn!(
+                        "Could not confirm moving window '{}' (hwnd={:#x}) to virtual desktop index={} target={:?} observed={:?} public_hr={:?} internal_hr={:?}",
+                        window.exe_name,
+                        window.hwnd,
+                        index_1based,
+                        target.id,
+                        observed_desktop,
+                        public_result,
+                        internal_result
+                    );
+                }
+            }
+            for entry in entries {
+                ((*(*entry.ptr).vtbl).release)(entry.ptr as *mut c_void);
+            }
+            moved
         }
     }
 

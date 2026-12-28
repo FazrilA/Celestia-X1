@@ -58,13 +58,22 @@ pub fn play_reminder_sound(sound_spec: &str) {
     unsafe {
         if !spec.is_empty() && !builtin && Path::new(spec).is_file() {
             let wide = to_wide(spec);
-            if PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT) != 0 {
+            if PlaySoundW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+            ) != 0
+            {
                 return;
             }
         }
         let alias = if builtin { spec } else { "SystemNotification" };
         let wide = to_wide(alias);
-        let _ = PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+        let _ = PlaySoundW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+        );
     }
 }
 

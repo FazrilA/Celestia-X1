@@ -1,6 +1,146 @@
 # Celestia-X1 | Status dan bukti
 
-## Status terbaru: 23 Desember 2026
+## 27 Desember 2026 — Crypto chart 1Y range
+
+- Widget Crypto menambahkan pilihan `1Y` sesudah `30D`. Tombol mengirim `days=365` melalui alur chart dan cache yang sudah ada.
+- Label sumbu tanggal untuk rentang 1Y juga menampilkan tahun.
+- `node --test scripts/test-improvements.cjs` lulus **29/29**. Review QML diff memakai `qt-qml-review` dan `qmllint` melaporkan **0 finding** pada baris QML yang berubah.
+- Build UI lewat Ninja berhasil, termasuk kompilasi `CryptoView.qml` dengan Qt Quick compiler. Core tidak memerlukan perubahan runtime.
+
+## 27 Desember 2026 — Readiness helper hotkey dan Cheat sheet
+
+### Perubahan
+
+- Jalur helper elevated sebelumnya menandai helper siap saat action pipe tersambung, sebelum konfigurasi hotkey pertama selesai diterima. Core dapat menghentikan fallback hook lokal terlalu dini. Sekarang helper mengirim handshake setelah konfigurasi pertama diproses; Core baru mengalihkan shortcut ke helper setelah handshake tersebut.
+- Tab Cheat sheet kini mencantumkan prefix `/ ` untuk Everything file search, navigasi launcher/Launchpad/Control Center, tindakan Enter/Escape, shortcut global yang dapat diedit, dan shortcut virtual desktop Windows.
+- `Win+Ctrl+D` adalah shortcut Windows untuk membuat desktop. `Win+D` menampilkan atau menyembunyikan desktop. Cheat sheet mencantumkan keduanya dengan fungsi masing-masing, juga `Win+Ctrl+Left/Right`, `Win+Ctrl+F4`, dan `Win+Tab`.
+- Tes Settings memeriksa teks create desktop dan show desktop agar keduanya tidak tertukar lagi.
+
+### Verifikasi
+
+- Tes Core lulus **75 passed, 2 ignored**, termasuk **6/6** tes hotkey. `cargo fmt --all -- --check` lulus.
+- Build Release Core berhasil dengan warning linker yang telah ada, `corrupt .drectve at end of def file`.
+- Build UI Release berhasil menggunakan Ninja serial dan PATH Qt MinGW. Percobaan pertama tanpa PATH MinGW yang lengkap menghasilkan dialog gagal startup `cc1plus.exe`; build ulang dengan PATH toolchain lengkap selesai tanpa error.
+- Tes Qt `settingsTabsLoadOnVisitAndRetainDraftPages` lulus **3/3** termasuk init dan cleanup. Peringatan font Qt tetap muncul karena SDK lokal tidak menyediakan direktori font.
+- Review QML menjalankan skill `qt-qml-review` pada diff. Python linter dan `qmllint` melaporkan **0 finding**. Pemeriksaan manual tidak menemukan masalah binding atau wiring baru pada Cheat sheet.
+- Pengguna kemudian menguji shortcut pindah aplikasi dan mengonfirmasi bahwa pemindahan window melalui key berhasil pada desktopnya.
+
+### Batas verifikasi
+
+- Shortcut pindah aplikasi telah dikonfirmasi bekerja oleh pengguna. Handshake dan pemetaan teks Cheat sheet juga lulus unit/fixture; aplikasi tertentu atau kondisi Windows lain belum diuji.
+- Tidak ada shell yang diluncurkan dan tidak ada DLL yang dipasang ke instalasi pengguna.
+
+## 27 Desember 2026 — Perbaikan perpindahan virtual desktop
+
+### Implementasi
+
+- Shortcut `desktop_previous` dan `desktop_next` dihapus dari schema config, registrasi Core, Settings, dan Cheat sheet. Navigasi desktop native `Win+Ctrl+Left/Right` dan kontrol widget workspace tetap ada.
+- Default pindah window kini `Win+Ctrl+1–9`. Saat config lama masih berisi default `Ctrl+Alt+Shift+1–9` atau default sebelumnya `Win+Ctrl+Shift+1–9`, Core menggantinya di memori saat load. Shortcut kustom pengguna tetap dipertahankan.
+- Shortcut pindah window dengan modifier Win memakai low-level keyboard hook agar Windows tidak lebih dulu mengambil kombinasi yang dicadangkan. Hook mencatat event tekan/lepas Ctrl, Shift dan Alt sendiri, mencocokkan modifier konfigurasi, menahan repeat, menghormati kebijakan game fullscreen, lalu mengirim aksi foreground ke Core. Cheat sheet serta Settings memakai default yang sama.
+- `move_group_to_index()` mencoba `IVirtualDesktopManager::MoveWindowToDesktop`, memverifikasi GUID desktop hasil, lalu mencoba jalur internal jika perlu. Log kegagalan membawa HWND, executable, target, desktop yang teramati, dan HRESULT kedua jalur.
+- Editor shortcut Settings menyegarkan nilai tersimpan saat field mendapat fokus, lalu mempertahankan draft lokal selama pengetikan agar snapshot Core tidak memulihkan teks lama.
+
+### Verifikasi
+
+- `cargo fmt --all -- --check` lulus. Tes protocol lulus 17/17. Tes Core terbaru lulus 74, 2 diabaikan, termasuk lima tes hotkey dengan satu tes baru untuk tracking modifier lewat event.
+- Enam suite Node lulus 76/76. Build Release Core terbaru memakai `--locked` dan lulus, dengan warning linker lama `corrupt .drectve at end of def file`.
+- Pemeriksaan Clippy ketat belum bersih karena tiga lint yang sudah ada di `crates/protocol/src/config.rs` dan `crates/protocol/src/ipc.rs` (`derivable_impls` dan `large_enum_variant`). Pemeriksaan Core-only juga tidak selesai setelah menunggu tanpa output. Tidak ada perubahan untuk lint di luar task.
+- QML Settings berhasil dikompilasi ke `ui/build/celestia_ui.dll`. Tes Qt `settingsTabsLoadOnVisitAndRetainDraftPages` dan `settingsWindowResourceLifecycle` lulus di `ui/tests/build-workspace-shortcuts`, masing-masing 3/3 termasuk init/cleanup.
+- Build UI memakai Ninja langsung karena database dependency build lama merujuk CMake 4.4 di `E:\Dev\Fazril\WinLibs\mingw64\bin`, yang aksesnya ditolak. Direktori tes baru menghindari cache lama itu. Tidak ada DLL yang disalin ke instalasi dan tidak ada shell produksi yang diluncurkan.
+
+### Batas verifikasi
+
+- Perpindahan window melalui COM dan konsumsi shortcut Win belum diuji interaktif terhadap desktop virtual Windows nyata. Tes unit memverifikasi parser, pemilihan hook, dan pencocokan modifier, bukan hasil runtime COM.
+- Windows dapat membatasi perpindahan window yang dipin ke semua desktop, ditolak aplikasi, atau berada di integrity level berbeda. Jika tetap gagal, log Core sekarang memberi HRESULT untuk diagnosis.
+
+## 27 Desember 2026 — Follow-up shortcut pindah window
+
+Pengguna melaporkan `Win+Ctrl+Shift+angka` masih belum memindahkan aplikasi setelah build sebelumnya.
+
+### Perubahan
+
+- Hook menormalisasi `VK_CONTROL`, `VK_SHIFT`, dan `VK_MENU` generik ke tombol kiri/kanan dari scan code dan flag extended. Matcher angka desktop juga menerima tombol numpad 1–9.
+- Saat hook mencocokkan shortcut, Core mencatat action. Core kini memberi warning dan toast jika action sampai tetapi jendela foreground tidak ditemukan, serta mencatat HWND dan nama aplikasi ketika aksi diterima atau gagal.
+
+### Verifikasi
+
+- `cargo fmt --all -- --check` dan `git diff --check` lulus.
+- Tes hotkey terarah lulus 5/5. Seluruh tes Core lulus **74**, **2 diabaikan**.
+- `cargo build --release --locked -p celestia-core --lib` lulus. SHA-256 `target/release/celestia_core.dll` adalah `F11189814CE2B9107EAD63F79A4664359C72D13C0AD3529FC712C683FC6DD8B4`.
+- Build `ui/build` dan ketiga target fixture native di `ui/tests/build` berhasil. Fixture tidak dijalankan.
+
+### Batas verifikasi
+
+- Shortcut fisik dan perpindahan pada desktop Windows nyata belum diuji ulang. Tidak ada shell yang diluncurkan dan DLL tidak dipasang ke instalasi pengguna.
+- Log `info` untuk event yang tertangkap hanya terlihat bila filter tracing mengizinkan level info. Kegagalan mencari atau memindahkan jendela tetap memberi warning dan toast.
+
+### Pemeriksaan ulang routing helper
+
+- Pengguna mengonfirmasi tidak ada reaksi/toast saat menekan shortcut, sementara Settings menampilkan `Active (keyboard hook)`. Ini menunjukkan status tersebut hanya membuktikan hook lokal utama terpasang, belum bahwa hook elevated yang mengambil alih routing sudah siap.
+- Sebelumnya pipe aksi menandai helper terhubung sebelum hasil `SetWindowsHookExW` di thread helper diketahui. Kini helper memasang hook dan menyiapkan message queue dahulu, lalu baru membuka sesi pipe. Jika pemasangan gagal, Core tetap memakai hook lokal; retry helper diberi jeda lima detik agar log tidak banjir.
+- `cargo fmt --all -- --check`, `git diff --check`, dan tes Core lulus (**74 passed, 2 ignored**). `cargo build --release --locked -p celestia-core --lib` lulus dengan warning linker (`corrupt .drectve at end of def file`). SHA-256 `target/release/celestia_core.dll`: `3C0366FC6C7CA6F13C7F95A3F33E07DDC108DE38E91123AF8DAD900354618D65`.
+- Ini diagnosis dari alur source dan perbaikan pencegahan, belum konfirmasi runtime. Shortcut fisik dan perpindahan desktop nyata tetap perlu diuji; tidak ada shell yang diluncurkan atau DLL yang dipasang ke instalasi pengguna.
+
+### Perubahan combo dan draft editor
+
+- Setelah helper readiness patch masih tidak memberi reaksi pada desktop pengguna, default shortcut diganti menjadi `Win+Ctrl+1–9`. Config yang masih memakai salah satu dua default sebelumnya otomatis menggunakan default baru; shortcut kustom lain tidak disentuh.
+- Pengguna juga melaporkan nilai di tab Hotkeys kembali saat diedit. Field sebelumnya terikat langsung ke `Core.hotkeysConfig`, yang diperbarui setiap snapshot. Saat mulai diedit, field kini mengambil satu salinan nilai tersimpan dan tidak mengikat ulang selama pengetikan; perubahan dikirim saat Enter.
+- Uji migrasi Rust mencakup kedua default lama dan shortcut kustom. Suite protocol lulus **17/17**, suite Core **74 lulus, 2 diabaikan**, tes hotkey terarah **5/5**, dan suite Node terkait **28/28**. `cargo fmt --all -- --check` dan `git diff --check` lulus.
+- Build Release Core dan build UI lulus. SHA-256 Core `1F14AF191E69557B13BA897CDD0F6572B58B53C2AD77F91919FB77E2AD70DC84`; UI `DEC9F0A246A207050C3CF76E3C628B68C50CCFB6325DCDFF70CC254664081423`. Build UI memakai Ninja dari `E:\Dev\Tools\Celestia-Build\ninja` karena CMake pada path handoff tidak dapat diakses. Warning linker Core `corrupt .drectve at end of def file` tetap muncul.
+- Shortcut fisik belum diverifikasi.
+
+## 27 Desember 2026 — Detail Everything dan pemindahan app antar desktop
+
+### Implementasi
+
+- Mode Launcher `/` melebar ke kanan dengan panel detail. Hasil file menampilkan path, waktu dibuat, waktu terakhir diubah dan ukuran file. Hasil folder menampilkan nama, path dan kedua waktu. Daftar kiri juga menampilkan path ringkas dan ukuran file.
+- Drag ikon app pada taskbar ke widget workspace membuka drawer pilihan virtual desktop. Memilih desktop mengirim perintah IPC baru, lalu Core memindahkan jendela app yang tampil di desktop asal dan masih cocok dengan HWND, PID serta waktu pembuatan proses.
+- Shortcut pindah desktop mengikuti default YASB `Ctrl+Alt+Left/Right` dan `Ctrl+Alt+Shift+1–9`; semuanya bisa diedit lewat Settings. Tab **Cheat sheet** mencantumkan shortcut global dan navigasi lokal shell.
+- Pemindahan jendela memerlukan backend `Win11 Native COM`. Build Core memakai `IVirtualDesktopManager::MoveWindowToDesktop`. Backend keyboard fallback hanya bisa mengganti desktop.
+- Metadata yang tidak tersedia ditampilkan sebagai `Unavailable`. Aplikasi yang dipin ke semua desktop atau ditolak Windows mungkin tidak berpindah. Jika Windows menolak sebagian jendela grup, perpindahan bisa parsial.
+
+### Perbaikan input lanjutan
+
+- Kartu detail Everything sekarang punya jarak 8 px dari daftar hasil dan sudut 12 px. Backspace saat input `/` sudah kosong keluar dari mode Everything dan menjadwalkan ulang pencarian aplikasi.
+- Deteksi drop tetap membandingkan pointer dan rect workspace dalam koordinat `barRoot`. Anchor drawer sekarang memakai pusat rect itu, tanpa mengambil ID dari komponen workspace yang berbeda.
+- Shortcut global `Ctrl+Alt+Shift+1–9` memindahkan window foreground langsung ke desktop tujuan, mengikuti konfigurasi YASB dan bisa diedit di Settings. Bar memakai `WS_EX_NOACTIVATE`, jadi shortcut lokal `Shift+F10` di ikon taskbar tidak dapat diandalkan; jalur itu dihapus. Pemilih yang dibuka lewat drag mendukung panah atas/bawah dan Enter.
+
+### Verifikasi
+
+- Build Release Core dan build UI CMake berhasil. Core menampilkan warning linker `corrupt .drectve at end of def file`, tetapi keluar dengan kode 0.
+- Enam suite Node lulus, total 76 tes. Tes Rust terarah lulus 2 pemeriksaan parser/action hotkey dan 1 pemeriksaan default konfigurasi. Dua tes Qt Settings lulus, total 4 termasuk init/cleanup.
+- Tes Qt awal memakai `ui/build-codex/celestia_ui.dll` dari 25 Desember dan gagal menemukan loader Cheat sheet. Fixture diarahkan ke `ui/build/celestia_ui.dll` terbaru, dibangun ulang, lalu `settingsTabsLoadOnVisitAndRetainDraftPages` serta `settingsWindowResourceLifecycle` lulus. Ini kegagalan konfigurasi fixture, bukan kegagalan sumber QML.
+- `qt-qml-review`, pemeriksaan C++ Qt, dan `qmllint` sebelumnya tidak melaporkan temuan pada perubahan terkait. `git diff --check` lulus.
+- Full suite `surface_test.exe` tidak dijalankan ulang. Shell dev tidak diluncurkan dan DLL tidak dipasang ke instalasi pengguna. Drag/drop dan shortcut workspace belum diverifikasi secara interaktif di shell; Windows tetap dapat menolak perpindahan window tertentu.
+
+## 25 Desember 2026 — Perbaikan lag Mode 2 dan rilis v0.5.0
+
+Catatan ini menyatukan hasil sesi *Optimalkan kode, fitur, dan tampilan* dan *Fix Mode 2 desktop lag*. Detail penting disimpan di sini agar tetap tersedia setelah sesi asal dihapus. Checkout yang diperiksa berada di branch lokal `Perf-test` dengan commit `a4ffc4b` (*Improve shell responsiveness in Soft Replacement mode*). Saat dicek, `main` berada di `fdc2044`, working tree hanya memuat perubahan dokumen ini, dan status remote belum diverifikasi.
+
+### Gejala dan perbaikan yang dikonfirmasi
+
+- Build awal `E:\Dev\Celestia-X1-perf-release` mengurangi sebagian kerja rutin Core dan UI. Pengguna masih merasakan lag desktop pada **Mode 2 (Hide Taskbar / Soft Replacement)**, meski drawer dan popout ditutup serta visualizer mati. Beralih ke **Mode 1 (Safe Companion)** membuat desktop lancar seperti setelah Exit Shell. Kembali ke Mode 2 memunculkan lag lagi. Keluhan awal juga mencakup stutter game windowed, jeda audio, serta delay di Explorer, Settings dan Task Manager.
+- `crates/core/src/taskbar.rs` memutus siklus WinEvent. Operasi menyembunyikan taskbar mengirim `EVENT_OBJECT_LOCATIONCHANGE`, yang ditangkap kembali oleh hook Mode 2 dan memicu operasi yang sama. Fungsi kini langsung berhenti bila HWND sudah tersembunyi. Hook hanya mendengarkan `EVENT_OBJECT_SHOW` dari PID Explorer yang valid. Watchdog dan pemulihan taskbar tetap ada.
+- Regresi di desktop Windows terisolasi memakai jendela uji. Sebelum patch, 100 panggilan sembunyikan ulang menghasilkan 100 event lokasi tambahan. Sesudah patch hasilnya 0. Tes juga memeriksa jendela yang muncul kembali bisa disembunyikan dan dipulihkan. Tes WinEvent final lulus 10 kali berturut-turut. `running_apps.rs` hanya berubah untuk berbagi fixture tes Windows.
+- Pengguna mencoba build khusus Mode 2 dan mengonfirmasi desktop kembali lancar. Dari 151 berkas yang dibandingkan antara build awal dan build khusus Mode 2, hanya `celestia_core.dll` yang berubah. Installer kemudian dikemas dari build yang sudah diuji pengguna.
+
+### Optimasi awal dan bukti profiling
+
+- Optimasi yang ikut dalam commit mencakup pembatasan resolusi lirik, pemisahan scan daftar window berbasis event dari fallback virtual desktop dan tray, pengurangan kerja layanan sistem dan notifikasi, serta pembatasan perhitungan posisi OSD saat tertutup. Perbaikan shutdown menjaga pembaca IPC tetap aktif sampai pesan akhir dikirim ke UI. Smoke test Release dengan profil Safe Companion selesai lewat IPC dan keluar dengan kode 0.
+- Trace QML awal berhasil direkam dan dianalisis setelah percobaan sebelumnya gagal. File lokalnya `E:\Dev\Celestia-X1-perf-run\profiler\traces\qmlprofiler-trace-Celestia-X1-2026-12-25-191243.qtd`. Rekaman interaksi popout menonjolkan binding `TaskbarPeekWindow.qml`, setup AppBar pada `LeftBarWindow.qml`, dan pembukaan section `LeftPopoutWindow.qml`. Pengukuran Core tanpa UI atau media mencatat 0,78% dari satu prosesor logis selama 12 detik. Angka ini tidak memiliki pembanding yang setara dan trace QML tersebut mendahului patch Mode 2.
+- Riwayat pengujian build awal mencatat 67 tes Rust lulus, 2 dilewati, 73 tes JavaScript lulus, 3 tes CTest lulus, dan linter Qt QML/C++ tanpa temuan. Setelah patch Mode 2, 68 tes Core lulus, 2 dilewati, dan 73 tes JavaScript lulus. Pada tahap rilis, 9 tes installer lulus dan instalasi sandbox berhasil.
+
+### Artefak dan status pemasangan
+
+| Artefak | Status |
+| --- | --- |
+| [Installer v0.5.0 Windows x64](../../release/Celestia-X1-Setup-v0.5.0-Windows-x64.exe) dan [ZIP v0.5.0](../../release/Celestia-X1-v0.5.0-Windows-x64.zip) | Keduanya tersedia di checkout. Installer tidak bertanda tangan digital dan bisa memicu peringatan SmartScreen. |
+| `E:\Dev\Celestia-X1-mode2-release` dan `E:\Dev\Celestia-X1-mode2-test.cmd` | Build uji dengan profil terpisah. Hash Core, UI, dan launcher dalam folder bundle rilis cocok dengan ketiga biner pada build uji ini. SHA-256 Core `3D4A502DC8FBCAEBC9EA81631889B27CAB8BF41EE4A2856E6D68B345EB6A851A`. |
+| `E:\Apps\Celestia-X1` | Setelah pemasangan oleh pengguna, sesi Mode 2 berhasil mencocokkan 142/142 berkas, Core dengan build uji, serta status Auto-start. Pada pengecekan konsolidasi, launcher dapat dicocokkan ulang, sedangkan akses baca ke kedua DLL terpasang ditolak. |
+
+Lag Mode 2 dianggap selesai berdasarkan tes regresi dan laporan pengguna. Belum ada pengukuran sebelum/sesudah untuk frame pacing game, jeda audio, atau trace CPU stack Core/DWM. Jika gejala kembali, mulai dari perbandingan Mode 1 dan Mode 2 pada build serta beban kerja yang sama. Pertahankan instalasi aktif dan profil pengguna saat mengambil bukti.
+
+## Riwayat 23 Desember 2026
 
 Bagian ini menggantikan klaim status terkini dalam audit 13 Desember di bawah. Root Git aktif adalah `E:\Project\Windows 11 themes shell`, branch `main`, object format `sha1`; remote memakai `sha256`. Handoff awal disusun dari source/laporan yang ada. Saat persiapan publikasi 23 Desember, enam suite JS dan target Rust lyrics dijalankan ulang: 70 dan 18 tes lulus. Tes GPU di bawah berasal dari run patch sebelumnya, bukan run ulang publikasi.
 

@@ -19,6 +19,7 @@ Window {
     property string section: "clock"
     property int desktopMenuIndex: 1
     property string desktopMenuName: "Desktop 1"
+    property string moveAppGroupKey: ""
     property var taskMenu: ({})
     property string taskPage: ""
     readonly property int taskRows: taskPage ? taskMenu[taskPage].length : (taskMenu.recent && taskMenu.recent.length ? 3 : 2)
@@ -56,6 +57,7 @@ Window {
         case "tray": return 304
         case "power": return 286
         case "desktop_menu": return 280
+        case "move_app": return 300
         case "task_menu":
         case "bar_menu": return 280
         default: return 352
@@ -83,6 +85,7 @@ Window {
         }
         case "power": return 268
         case "desktop_menu": return 178
+        case "move_app": return Math.min(monitorHeight - topEdge - bottomEdge, 88 + Math.min(Core.desktops ? Core.desktops.length : 0, 8) * 42)
         default: return 368
         }
     }
@@ -94,6 +97,7 @@ Window {
         case "settings": return "\uE713"
         case "power": return "\uE7E8"
         case "desktop_menu": return "\uE7C4"
+        case "move_app": return "\uE7C4"
         case "bar_menu": return "\uE700"
         case "task_menu": return taskPage ? "\uE72B" : "\uE737"
         case "widgets": return "\uF0E2"
@@ -114,6 +118,7 @@ Window {
         case "settings": return "Celestia-X1 Settings"
         case "power": return "Power Menu"
         case "desktop_menu": return "Virtual Desktop"
+        case "move_app": return "Move App to Desktop"
         case "bar_menu": return "Shell Menu"
         case "task_menu": return taskPage === "windows" ? "Close Window" : taskPage === "processes" ? "End Task"
                                  : taskPage === "recent" ? "Recent" : taskMenu.name || "Running App"
@@ -187,6 +192,11 @@ Window {
         desktopMenuIndex = idx
         desktopMenuName = name
         openOrToggle("desktop_menu", anchorY)
+    }
+
+    function openMoveApp(groupKey, anchorY) {
+        moveAppGroupKey = groupKey
+        openOrToggle("move_app", anchorY)
     }
 
     function openTaskMenu(menu, anchorCoord) {
@@ -476,6 +486,7 @@ Window {
                     }
                     Text {
                         Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
                         text: popoutWin.sectionTitle(popoutWin.section)
                         textFormat: Text.PlainText
                         elide: Text.ElideRight
@@ -483,6 +494,7 @@ Window {
                         font.pixelSize: 13
                         font.bold: true
                         color: Theme.textPrimary
+                        verticalAlignment: Text.AlignVCenter
                         wrapMode: Text.NoWrap
                     }
 
@@ -533,6 +545,7 @@ Window {
                         case "notifs": return notifsComp
                         case "power": return powerComp
                         case "desktop_menu": return desktopMenuComp
+                        case "move_app": return moveAppComp
                         case "bar_menu": return barMenuComp
                         case "task_menu": return taskMenuComp
                         case "settings": return settingsComp
@@ -561,6 +574,96 @@ Window {
             desktopIndex: popoutWin.desktopMenuIndex
             desktopName: popoutWin.desktopMenuName
             onCloseRequested: popoutWin.close()
+        }
+    }
+    Component {
+        id: moveAppComp
+        ColumnLayout {
+            id: moveDesktopPanel
+            spacing: 8
+            readonly property bool supported: Core.virtualDesktopBackend === "Win11 Native COM"
+
+            function moveSelection(delta) {
+                const count = moveDesktopList.count
+                if (count === 0) return
+                const current = moveDesktopList.currentIndex < 0 ? (delta > 0 ? -1 : 0) : moveDesktopList.currentIndex
+                moveDesktopList.currentIndex = (current + delta + count) % count
+                moveDesktopList.positionViewAtIndex(moveDesktopList.currentIndex, ListView.Contain)
+            }
+
+            function chooseDesktop(index) {
+                if (!supported || index < 0 || index >= moveDesktopList.count) return
+                Core.moveRunningAppToDesktop(popoutWin.moveAppGroupKey, moveDesktopList.model[index].index)
+                popoutWin.close()
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: parent.supported
+                      ? "Keyboard shortcuts move the foreground window. Use ↑/↓ and Enter to choose this app's desktop."
+                      : "Moving windows is unavailable with the current desktop backend."
+                font.pixelSize: 10
+                color: Theme.textSecondary
+                wrapMode: Text.WordWrap
+            }
+
+            ListView {
+                id: moveDesktopList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 4
+                model: Core.desktops || []
+                Keys.onDownPressed: moveDesktopPanel.moveSelection(1)
+                Keys.onUpPressed: moveDesktopPanel.moveSelection(-1)
+                Keys.onReturnPressed: moveDesktopPanel.chooseDesktop(currentIndex)
+                Keys.onEnterPressed: moveDesktopPanel.chooseDesktop(currentIndex)
+                Component.onCompleted: {
+                    if (count > 0) currentIndex = 0
+                    forceActiveFocus()
+                }
+                delegate: StyledRect {
+                    required property var modelData
+                    required property int index
+                    width: ListView.view.width
+                    height: 36
+                    radius: 8
+                    opacity: moveDesktopPanel.supported ? 1 : 0.45
+                    color: moveDesktopMouse.containsMouse || index === moveDesktopList.currentIndex
+                           ? Theme.accent : Theme.surfaceContainer
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        Text {
+                            Layout.fillWidth: true
+                            text: modelData.name
+                            font.pixelSize: 11
+                            font.bold: modelData.active
+                            color: moveDesktopMouse.containsMouse || index === moveDesktopList.currentIndex
+                                   ? Theme.textOnAccent : Theme.textPrimary
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            text: modelData.active ? "Current" : ""
+                            font.pixelSize: 9
+                            color: moveDesktopMouse.containsMouse || index === moveDesktopList.currentIndex
+                                   ? Theme.textOnAccent : Theme.textSecondary
+                        }
+                    }
+                    MouseArea {
+                        id: moveDesktopMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        enabled: moveDesktopPanel.supported
+                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: {
+                            moveDesktopPanel.chooseDesktop(index)
+                        }
+                    }
+                }
+            }
         }
     }
     Component {

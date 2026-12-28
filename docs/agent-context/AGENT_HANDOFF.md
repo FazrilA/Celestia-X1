@@ -1,6 +1,6 @@
 # Celestia-X1 | Panduan awal untuk agent
 
-Diperbarui 23 Desember 2026. Dokumen ini adalah titik masuk sesi baru, bukan perintah untuk melanjutkan pekerjaan lama tanpa permintaan pengguna. Tautan relatif berangkat dari `docs/agent-context/`; command dijalankan dari root proyek.
+Diperbarui 27 Desember 2026. Dokumen ini adalah titik masuk sesi baru, bukan perintah untuk melanjutkan pekerjaan lama tanpa permintaan pengguna. Tautan relatif berangkat dari `docs/agent-context/`; command dijalankan dari root proyek.
 
 ## Baca pertama
 
@@ -13,7 +13,7 @@ Diperbarui 23 Desember 2026. Dokumen ini adalah titik masuk sesi baru, bukan per
 
 | Lokasi | Perlakuan |
 | --- | --- |
-| `E:\Project\Windows 11 themes shell` | Checkout kerja ini. Ada `.git`, branch `main`, object format lokal `sha1` saat dicek 23 Desember. Workspace editor `E:\` bukan root proyek. |
+| `E:\Project\Windows 11 themes shell` | Checkout kerja ini. Ada `.git`, branch lokal `Perf-test` pada commit `a4ffc4b`, object format lokal `sha1` saat dicek 25 Desember. Workspace editor `E:\` bukan root proyek. |
 | `E:\Apps\Celestia-X1` | Instalasi pengguna. Jangan timpa DLL, restart, stop proses atau deploy tanpa instruksi eksplisit baru. |
 | `E:\Project\Celestia-X1` | Checkout lain; jangan dipakai sebagai pengganti atau diubah diam-diam. |
 | `C:\Users\Fazril\.config\Celestia-X1\config.toml` | Konfigurasi pengguna; jangan ubah untuk membuat tes lulus atau salin isinya ke laporan/commit. |
@@ -40,9 +40,11 @@ Versi workspace `0.1.0` tidak mengidentifikasi revisi DLL secara unik. Gunakan s
 - Lyrics tetap terlihat dengan teks kosong pada jeda bertimestamp; panel panjang mengikuti baris kosong, termasuk backward seek. Parser hanya menambahkan jeda dari akhir baris nyata, bukan durasi perkiraan.
 - Dashboard, shared popout widget, Search, Launchpad mode drawer, OSD dan notifikasi memiliki fill lokal di window kontennya. Frame memasok liquid shoulders; overlap alpha dikompensasi berdasarkan urutan native layer.
 - Perbaikan terakhir menyamakan fill notifikasi dengan drawer dan mengoreksi RGB premultiplied Qt yang sebelumnya terkena alpha dua kali saat opacity diturunkan. Jangan kembalikan pola `fillColor.rgb * alpha` tanpa memperhitungkan premultiplication.
-- Build terbaru tersedia di `ui/build/celestia_ui.dll` dan `target/release/celestia_core.dll`. Patch warna terakhir hanya memerlukan DLL UI; core dari build jeda lyrics sebelumnya tidak berubah.
-- Pengguna melaporkan mencoba kedua DLL build sebelumnya; agent tidak memverifikasi ulang modul instalasi aktif. Publikasi source terpisah dari deployment/package; tidak ada penggantian instalasi atau restart shell dalam alur publikasi ini. Periksa Git log/remote untuk hasil publikasi, bukan versi DLL.
-- Hasil terakhir: full surface D3D11/threaded 39 lulus, target OpenGL/basic 7 lulus, enam suite JS 70 lulus. Core sebelumnya 66 lulus, 2 ignored; tes lyrics terarah 18 lulus. Detail dan batas ada di [CURRENT_STATE.md](CURRENT_STATE.md).
+- Patch terbaru khusus performa Soft Replacement tercatat di [CURRENT_STATE.md](CURRENT_STATE.md), termasuk tes WinEvent, konfirmasi Mode 2 dari pengguna, build uji dan paket v0.5.0. Detail tanggal itu adalah bukti historis, periksa ulang artefak sebelum menyatakan isinya berlaku untuk build baru.
+- Catatan implementasi 27 Desember mencakup detail file Launcher, pemindahan app antar desktop, editor shortcut Settings, dan Cheat sheet. Default pemindahan window sekarang `Win+Ctrl+1–9`, draft editor tidak lagi mengikuti snapshot saat mengetik, dan Core tetap memakai hook lokal sampai helper elevated mengirim konfirmasi bahwa konfigurasi hotkey pertamanya sudah diterapkan. Cheat sheet membedakan `Win+Ctrl+D` untuk membuat desktop dari `Win+D` untuk menampilkan desktop. Pengguna telah mengonfirmasi shortcut pindah aplikasi bekerja pada desktopnya. Verifikasi dan batas lengkap tercatat di [CURRENT_STATE.md](CURRENT_STATE.md).
+- Widget Crypto mendukung rentang chart `1D`, `7D`, `30D`, dan `1Y` (`365` hari). Sumbu 1Y menyertakan tahun pada label tanggal.
+- Perubahan visual dan timing lyrics terdahulu berada pada leluhur commit `a4ffc4b`. Jangan anggap salinan DLL di `ui/build`, `target/release` atau instalasi pengguna otomatis cocok dengan source saat ini. Hak baca DLL instalasi ditolak pada pengecekan 25 Desember.
+- Snapshot suite penuh 23 Desember: surface D3D11/threaded 39 lulus, target OpenGL/basic 7 lulus, enam suite JS 70 lulus. Verifikasi patch terbaru 27 Desember hanya mencakup 76 tes JS, tes Rust terarah dan 2 tes Settings Qt. Jangan menganggap suite penuh telah dijalankan ulang; detail ada di [CURRENT_STATE.md](CURRENT_STATE.md).
 
 ## Peta proyek
 

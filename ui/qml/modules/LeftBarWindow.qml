@@ -22,6 +22,7 @@ Window {
     signal openLeftPopoutRequested(string section, real anchorCoord)
     signal hoverOpenPopoutRequested(string section, real anchorCoord)
     signal openDesktopMenuRequested(int desktopIndex, string desktopName, real anchorCoord)
+    signal moveAppToDesktopRequested(string groupKey, real anchorCoord)
     signal openTaskMenuRequested(var targets, real anchorCoord, string groupKey)
     signal toggleLauncherRequested()
     signal toggleLaunchpadRequested()
@@ -368,6 +369,23 @@ Window {
     // YASB-Style Grouped Running Windows ListModel (preserves stable order + zero scroll reset!)
     ListModel { id: runningModel }
     property string pressedRunningKey: ""
+    property Item workspaceDropItem: null
+    property bool workspaceDropTarget: false
+
+    function isWorkspaceDrop(point) {
+        if (!workspaceDropItem) return false
+        const origin = workspaceDropItem.mapToGlobal(Qt.point(0, 0))
+        return point.x >= origin.x && point.y >= origin.y
+                && point.x <= origin.x + workspaceDropItem.width
+                && point.y <= origin.y + workspaceDropItem.height
+    }
+
+    function workspaceAnchorCoord() {
+        if (!workspaceDropItem) return 0
+        const origin = workspaceDropItem.mapToItem(barRoot, 0, 0)
+        return isHorizontal ? origin.x + workspaceDropItem.width * 0.5
+                            : origin.y + workspaceDropItem.height * 0.5
+    }
 
     property string pendingPeekJson: ""
     property real pendingPeekCoord: 200
@@ -889,14 +907,20 @@ Window {
     Component {
         id: compWorkspaces
         StyledRect {
+            id: workspacePill
             width: barWin.isHorizontal ? Math.max(barWin.pillSize, wsRow.implicitWidth + 14) : barWin.pillSize
             height: barWin.isHorizontal ? barWin.pillSize : Math.max(barWin.pillSize, wsCol.implicitHeight + 14)
             implicitWidth: width
             implicitHeight: height
             radius: barWin.pillRadius(width, height)
-            color: barWin.pillBg(false, false, false)
-            border.width: barWin.pillBorderW(false)
-            border.color: barWin.pillBorderCol()
+            color: barWin.workspaceDropTarget
+                   ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.25)
+                   : barWin.pillBg(false, false, false)
+            border.width: barWin.workspaceDropTarget ? 2 : barWin.pillBorderW(false)
+            border.color: barWin.workspaceDropTarget ? Theme.accent : barWin.pillBorderCol()
+
+            Component.onCompleted: barWin.workspaceDropItem = workspacePill
+            Component.onDestruction: if (barWin.workspaceDropItem === workspacePill) barWin.workspaceDropItem = null
 
             MouseArea {
                 anchors.fill: parent
@@ -1036,6 +1060,9 @@ Window {
 
                 delegate: Item {
                     id: taskItem
+                    Accessible.role: Accessible.Button
+                    Accessible.name: model.title || model.exe_name || "Running app"
+                    Accessible.description: "Use the configured workspace shortcut to move the foreground window to another desktop."
                     opacity: taskMa.dragged && taskMa.pressed ? 0.45 : 1
                     Rectangle {
                         anchors.fill: parent
@@ -1134,10 +1161,12 @@ Window {
                         preventStealing: true
                         property point startPoint
                         property point pointer
+                        property point barPointer
                         property bool dragged: false
                         function updateDrop() {
                             const p = taskMa.pointer
                             const list = taskbarList
+                            barWin.workspaceDropTarget = barWin.isWorkspaceDrop(taskMa.barPointer)
                             if (p.x < 0 || p.y < 0 || p.x >= list.width || p.y >= list.height) {
                                 list.dropIndex = -1
                                 return
@@ -1150,6 +1179,7 @@ Window {
                             taskbarList.reordering = false
                             taskbarList.dropIndex = -1
                             barWin.pressedRunningKey = ""
+                            barWin.workspaceDropTarget = false
                             Qt.callLater(barWin.syncRunningModel)
                         }
                         onPressed: function(mouse) {
@@ -1163,6 +1193,7 @@ Window {
                         onPositionChanged: function(mouse) {
                             if (!pressed || !(mouse.buttons & Qt.LeftButton)) return
                             pointer = mapToItem(taskbarList, mouse.x, mouse.y)
+                            barPointer = mapToGlobal(Qt.point(mouse.x, mouse.y))
                             if (!dragged && Math.abs(pointer.x - startPoint.x) + Math.abs(pointer.y - startPoint.y) < Math.max(8, Qt.styleHints.startDragDistance)) return
                             dragged = true
                             taskbarList.reordering = true
@@ -1192,10 +1223,14 @@ Window {
                             if (mouse.button !== Qt.LeftButton) return
                             if (dragged) {
                                 pointer = mapToItem(taskbarList, mouse.x, mouse.y)
+                                barPointer = mapToGlobal(Qt.point(mouse.x, mouse.y))
                                 updateDrop()
                                 const to = taskbarList.dropIndex
-                                if (to >= 0 && to !== index)
+                                if (barWin.workspaceDropTarget) {
+                                    barWin.moveAppToDesktopRequested(barWin.pressedRunningKey, barWin.workspaceAnchorCoord())
+                                } else if (to >= 0 && to !== index) {
                                     Core.moveRunningApp(barWin.pressedRunningKey, runningModel.get(to).group_key)
+                                }
                             }
                             endGesture()
                         }

@@ -283,7 +283,9 @@ impl MediaSession {
             Err(_) => {
                 // No active session returns Err routinely when idle; only drop the manager if
                 // GetSessions() itself fails (broken WinRT proxy after Explorer restart).
-                if mgr.GetSessions().is_err() && self.last_mgr_reset.elapsed() >= Duration::from_secs(4) {
+                if mgr.GetSessions().is_err()
+                    && self.last_mgr_reset.elapsed() >= Duration::from_secs(4)
+                {
                     self.manager = None;
                 }
                 self.cached_app_raw.clear();

@@ -11,7 +11,7 @@ use celestia_protocol::config::HotkeysConfig;
 use celestia_protocol::ipc::HotkeyStatusItem;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -34,25 +34,33 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
-    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+    RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, ASFW_ANY, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SW_HIDE,
-    WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    AllowSetForegroundWindow, CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, ASFW_ANY, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_INJECTED, MSG, PM_NOREMOVE, SW_HIDE, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const KEYHOOK_ACTION_PIPE: &str = r"\\.\pipe\CelestiaX1KeyHook";
 const KEYHOOK_CONFIG_PIPE: &str = r"\\.\pipe\CelestiaX1KeyHookCfg";
+const KEYHOOK_READY_ACTION: &str = "__keyhook_ready__";
 
 struct HookRuntime {
     tx: Mutex<Option<Sender<String>>>,
     win_key_action: Mutex<String>,
+    move_hotkeys: Mutex<Vec<(u32, u32, String)>>,
+    fallback_key_down: AtomicU32,
+    fallback_win_keys: AtomicU32,
+    fallback_modifiers: AtomicU32,
+    fallback_win_combo: AtomicBool,
     win_takeover_enabled: AtomicBool,
     disable_in_games: AtomicBool,
     fullscreen_game_active: AtomicBool,
@@ -66,6 +74,11 @@ fn hook_rt() -> &'static HookRuntime {
     HOOK_RT.get_or_init(|| HookRuntime {
         tx: Mutex::new(None),
         win_key_action: Mutex::new("home".into()),
+        move_hotkeys: Mutex::new(Vec::new()),
+        fallback_key_down: AtomicU32::new(0),
+        fallback_win_keys: AtomicU32::new(0),
+        fallback_modifiers: AtomicU32::new(0),
+        fallback_win_combo: AtomicBool::new(false),
         win_takeover_enabled: AtomicBool::new(false),
         disable_in_games: AtomicBool::new(true),
         fullscreen_game_active: AtomicBool::new(false),
@@ -109,11 +122,13 @@ fn is_process_elevated() -> bool {
 fn helper_config_line() -> String {
     let rt = hook_rt();
     let action = rt.win_key_action.lock().unwrap().clone();
+    let move_hotkeys = rt.move_hotkeys.lock().unwrap().clone();
     let mut line = serde_json::json!({
         "action": action,
         "enabled": rt.win_takeover_enabled.load(Ordering::Relaxed),
         "disable_in_games": rt.disable_in_games.load(Ordering::Relaxed),
         "fullscreen": rt.fullscreen_game_active.load(Ordering::Relaxed),
+        "move_hotkeys": move_hotkeys,
     })
     .to_string();
     line.push('\n');
@@ -174,7 +189,7 @@ fn ensure_helper_servers(on_trigger: Sender<String>) {
                     thread::sleep(Duration::from_millis(100));
                     continue;
                 }
-                HELPER_CONNECTED.store(true, Ordering::SeqCst);
+                HELPER_CONNECTED.store(false, Ordering::SeqCst);
                 send_helper_config();
                 let mut acc = Vec::new();
                 let mut chunk = [0u8; 512];
@@ -190,6 +205,11 @@ fn ensure_helper_servers(on_trigger: Sender<String>) {
                         let line_bytes: Vec<u8> = acc.drain(..=pos).collect();
                         let action = String::from_utf8_lossy(&line_bytes).trim().to_string();
                         if !action.is_empty() {
+                            if is_keyhook_ready_action(&action) {
+                                HELPER_CONNECTED.store(true, Ordering::SeqCst);
+                                info!("Elevated keyboard hook helper is configured and ready");
+                                continue;
+                            }
                             let _ = on_trigger.send(action);
                         }
                     }
@@ -402,6 +422,11 @@ fn run_elevated_keyhook_session() {
     rt.win_takeover_enabled.store(false, Ordering::SeqCst);
     rt.disable_in_games.store(true, Ordering::SeqCst);
     rt.fullscreen_game_active.store(false, Ordering::SeqCst);
+    rt.move_hotkeys.lock().unwrap().clear();
+    rt.fallback_key_down.store(0, Ordering::SeqCst);
+    rt.fallback_win_keys.store(0, Ordering::SeqCst);
+    rt.fallback_modifiers.store(0, Ordering::SeqCst);
+    rt.fallback_win_combo.store(false, Ordering::SeqCst);
     let (act_tx, act_rx) = mpsc::channel::<String>();
     *rt.tx.lock().unwrap() = Some(act_tx);
 
@@ -422,6 +447,7 @@ fn run_elevated_keyhook_session() {
         }
     });
 
+    let mut helper_ready = false;
     let mut acc = Vec::new();
     let mut chunk = [0u8; 512];
     loop {
@@ -452,9 +478,36 @@ fn run_elevated_keyhook_session() {
             if let Some(b) = v.get("fullscreen").and_then(|x| x.as_bool()) {
                 rt.fullscreen_game_active.store(b, Ordering::SeqCst);
             }
+            if let Some(shortcuts) = v.get("move_hotkeys").and_then(|x| x.as_array()) {
+                *rt.move_hotkeys.lock().unwrap() = shortcuts
+                    .iter()
+                    .filter_map(|shortcut| {
+                        let shortcut = shortcut.as_array()?;
+                        let modifiers = u32::try_from(shortcut.first()?.as_u64()?).ok()?;
+                        let vk = u32::try_from(shortcut.get(1)?.as_u64()?).ok()?;
+                        let action = shortcut.get(2)?.as_str()?;
+                        move_window_target_index(action)?;
+                        Some((modifiers, vk, action.to_owned()))
+                    })
+                    .collect();
+                rt.fallback_key_down.store(0, Ordering::SeqCst);
+                rt.fallback_win_keys.store(0, Ordering::SeqCst);
+                rt.fallback_modifiers.store(0, Ordering::SeqCst);
+                rt.fallback_win_combo.store(false, Ordering::SeqCst);
+            }
+            if !helper_ready {
+                if let Some(tx) = rt.tx.lock().unwrap().as_ref() {
+                    let _ = tx.send(KEYHOOK_READY_ACTION.to_owned());
+                    helper_ready = true;
+                }
+            }
         }
     }
     rt.win_takeover_enabled.store(false, Ordering::SeqCst);
+    rt.move_hotkeys.lock().unwrap().clear();
+    rt.fallback_key_down.store(0, Ordering::SeqCst);
+    rt.fallback_modifiers.store(0, Ordering::SeqCst);
+    rt.fallback_win_combo.store(false, Ordering::SeqCst);
     *rt.tx.lock().unwrap() = None;
     drop(writer);
     unsafe {
@@ -465,15 +518,38 @@ fn run_elevated_keyhook_session() {
 
 pub fn run_elevated_keyhook() {
     HELPER_IS_HELPER.store(true, Ordering::SeqCst);
-    thread::spawn(|| unsafe {
-        if let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_takeover_hook_proc), None, 0) {
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-            let _ = UnhookWindowsHookEx(h);
-        }
-    });
     loop {
-        run_elevated_keyhook_session();
+        let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
+        let hook_thread = thread::spawn(move || unsafe {
+            let hook =
+                match SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_takeover_hook_proc), None, 0) {
+                    Ok(hook) => hook,
+                    Err(error) => {
+                        warn!("Elevated keyboard hook installation failed: {error}");
+                        let _ = ready_tx.send(None);
+                        return;
+                    }
+                };
+            let thread_id = GetCurrentThreadId();
+            let mut message = MSG::default();
+            let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+            let _ = ready_tx.send(Some(thread_id));
+            while GetMessageW(&mut message, None, 0, 0).as_bool() {}
+            let _ = UnhookWindowsHookEx(hook);
+        });
+
+        match ready_rx.recv() {
+            Ok(Some(thread_id)) => {
+                // The action pipe also tells Core that the helper is ready, so only connect after
+                // Windows has confirmed that this process owns a live low-level hook.
+                run_elevated_keyhook_session();
+                unsafe {
+                    let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+            Ok(None) | Err(_) => thread::sleep(Duration::from_secs(5)),
+        }
+        let _ = hook_thread.join();
         thread::sleep(Duration::from_millis(400));
     }
 }
@@ -567,6 +643,11 @@ impl HotkeyGuard {
             .store(cfg.disable_in_games, Ordering::SeqCst);
         rt.win_down.store(false, Ordering::SeqCst);
         rt.win_combo_used.store(false, Ordering::SeqCst);
+        rt.fallback_key_down.store(0, Ordering::SeqCst);
+        rt.fallback_win_keys.store(0, Ordering::SeqCst);
+        rt.fallback_modifiers.store(0, Ordering::SeqCst);
+        rt.fallback_win_combo.store(false, Ordering::SeqCst);
+        rt.move_hotkeys.lock().unwrap().clear();
 
         if enable_win_hook && !is_process_elevated() {
             ensure_helper_servers(self.on_trigger.clone());
@@ -591,17 +672,27 @@ impl HotkeyGuard {
         std::thread::spawn(move || unsafe {
             let tid = GetCurrentThreadId();
 
-            let specs: [(&str, i32, String); 6] = [
+            let specs = [
                 ("launcher", 101, cfg.launcher.clone()),
                 ("controls", 102, cfg.control_center.clone()),
                 ("notifs", 103, cfg.notifications.clone()),
                 ("tray", 106, cfg.tray.clone()),
                 ("launchpad", 104, cfg.launchpad.clone()),
                 ("home", 105, cfg.home_drawer.clone()),
+                ("move_window_to_1", 110, cfg.move_window_to_1.clone()),
+                ("move_window_to_2", 111, cfg.move_window_to_2.clone()),
+                ("move_window_to_3", 112, cfg.move_window_to_3.clone()),
+                ("move_window_to_4", 113, cfg.move_window_to_4.clone()),
+                ("move_window_to_5", 114, cfg.move_window_to_5.clone()),
+                ("move_window_to_6", 115, cfg.move_window_to_6.clone()),
+                ("move_window_to_7", 116, cfg.move_window_to_7.clone()),
+                ("move_window_to_8", 117, cfg.move_window_to_8.clone()),
+                ("move_window_to_9", 118, cfg.move_window_to_9.clone()),
             ];
 
             let mut registered_ids = Vec::new();
             let mut results = Vec::new();
+            let mut hook_move_hotkeys = Vec::new();
 
             for (action, id, shortcut_str) in specs {
                 let trimmed = shortcut_str.trim();
@@ -623,6 +714,16 @@ impl HotkeyGuard {
                     });
                     continue;
                 };
+                if move_hotkey_uses_keyboard_hook(action, mods) {
+                    hook_move_hotkeys.push((mods, vk, action.to_string()));
+                    results.push(HotkeyStatusItem {
+                        action: action.into(),
+                        shortcut: trimmed.into(),
+                        active: false,
+                        note: "Keyboard hook pending".into(),
+                    });
+                    continue;
+                }
                 if RegisterHotKey(None, id, HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0), vk).is_ok() {
                     info!("Global hotkey registered: {trimmed} -> {action}");
                     registered_ids.push((id, action.to_string()));
@@ -660,22 +761,43 @@ impl HotkeyGuard {
                 }
             }
 
-            // Optional Mode-2 Win-Key Takeover hook (Win+A, Win+N, Win+S, bare Win)
+            *hook_rt().move_hotkeys.lock().unwrap() = hook_move_hotkeys.clone();
+            send_helper_config();
+            // A low-level hook is needed for Win shortcuts reserved by Windows.
             let mut ll_hook: Option<HHOOK> = None;
-            if enable_win_hook {
+            if enable_win_hook || !hook_move_hotkeys.is_empty() {
                 match SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_takeover_hook_proc), None, 0) {
                     Ok(h) => {
                         ll_hook = Some(h);
-                        info!("Mode-2 Win-Key Takeover hook enabled (Win+A / Win+B / Win+N / Win+S / Win)");
-                        results.push(HotkeyStatusItem {
-                            action: "win_takeover".into(),
-                            shortcut: "Win / Win+A / Win+B / Win+N / Win+S".into(),
-                            active: true,
-                            note: "Active (Mode 2)".into(),
-                        });
+                        if enable_win_hook {
+                            info!("Mode-2 Win-Key Takeover hook enabled (Win+A / Win+B / Win+N / Win+S / Win)");
+                            results.push(HotkeyStatusItem {
+                                action: "win_takeover".into(),
+                                shortcut: "Win / Win+A / Win+B / Win+N / Win+S".into(),
+                                active: true,
+                                note: "Active (Mode 2)".into(),
+                            });
+                        }
+                        for status in &mut results {
+                            if hook_move_hotkeys
+                                .iter()
+                                .any(|(_, _, action)| action == &status.action)
+                            {
+                                status.active = true;
+                                status.note = "Active (keyboard hook)".into();
+                            }
+                        }
                     }
                     Err(e) => {
                         warn!("Failed to install Win-Key Takeover hook: {e}");
+                        for status in &mut results {
+                            if hook_move_hotkeys
+                                .iter()
+                                .any(|(_, _, action)| action == &status.action)
+                            {
+                                status.note = "Unavailable (keyboard hook failed)".into();
+                            }
+                        }
                     }
                 }
             }
@@ -726,10 +848,86 @@ unsafe extern "system" fn win_takeover_hook_proc(
     if code < 0 {
         return CallNextHookEx(None, code, wparam, lparam);
     }
-    if HELPER_CONNECTED.load(Ordering::Relaxed) && !HELPER_IS_HELPER.load(Ordering::Relaxed) {
+    let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+    if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
         return CallNextHookEx(None, code, wparam, lparam);
     }
     let rt = hook_rt();
+    let vk = kb.vkCode;
+    let msg = wparam.0 as u32;
+    let is_win = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
+    let is_key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    if is_win {
+        let win_bit = if vk == VK_LWIN.0 as u32 { 1 } else { 2 };
+        if is_key_down {
+            rt.fallback_win_keys.fetch_or(win_bit, Ordering::Relaxed);
+        } else if is_key_up {
+            rt.fallback_win_keys.fetch_and(!win_bit, Ordering::Relaxed);
+        }
+    }
+    if is_key_down || is_key_up {
+        update_hook_modifier_state(
+            &rt.fallback_modifiers,
+            normalize_hook_modifier(vk, kb.scanCode, kb.flags.0 & LLKHF_EXTENDED.0 != 0),
+            is_key_down,
+        );
+    }
+    let use_local_move_hook =
+        !HELPER_CONNECTED.load(Ordering::Relaxed) || HELPER_IS_HELPER.load(Ordering::Relaxed);
+    if use_local_move_hook {
+        if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+            if rt.fallback_key_down.load(Ordering::Relaxed) == vk && vk != 0 {
+                rt.fallback_key_down.store(0, Ordering::Relaxed);
+                return LRESULT(1);
+            }
+        } else if !(rt.disable_in_games.load(Ordering::Relaxed)
+            && rt.fullscreen_game_active.load(Ordering::Relaxed))
+            && is_key_down
+            && rt.fallback_win_keys.load(Ordering::Relaxed) != 0
+        {
+            let modifiers =
+                hook_modifier_mask(rt.fallback_modifiers.load(Ordering::Relaxed)) | MOD_WIN.0;
+            let action = {
+                let shortcuts = rt.move_hotkeys.lock().unwrap();
+                move_hook_action(&shortcuts, modifiers, vk).map(str::to_owned)
+            };
+            if let Some(action) = action {
+                info!(
+                    "Workspace move shortcut captured: action={action}, vk={vk:#x}, modifiers={modifiers:#x}, helper={}",
+                    HELPER_IS_HELPER.load(Ordering::Relaxed)
+                );
+                match rt.fallback_key_down.compare_exchange(
+                    0,
+                    vk,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        if modifiers & MOD_WIN.0 != 0 {
+                            rt.fallback_win_combo.store(true, Ordering::Relaxed);
+                            rt.win_combo_used.store(true, Ordering::Relaxed);
+                        }
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                        if let Some(tx) = rt.tx.lock().unwrap().as_ref() {
+                            let _ = tx.send(action);
+                        }
+                    }
+                    Err(current) if current == vk => {}
+                    Err(_) => return CallNextHookEx(None, code, wparam, lparam),
+                }
+                return LRESULT(1);
+            }
+        }
+    }
+    if is_win && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+        if rt.fallback_win_combo.swap(false, Ordering::SeqCst) {
+            inject_win_mask_key();
+        }
+    }
+    if HELPER_CONNECTED.load(Ordering::Relaxed) && !HELPER_IS_HELPER.load(Ordering::Relaxed) {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
     if !rt.win_takeover_enabled.load(Ordering::Relaxed) {
         return CallNextHookEx(None, code, wparam, lparam);
     }
@@ -739,16 +937,6 @@ unsafe extern "system" fn win_takeover_hook_proc(
     {
         return CallNextHookEx(None, code, wparam, lparam);
     }
-
-    let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-    // Ignore injected events (such as our own 0xE8 Start-Menu mask key!)
-    if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-
-    let vk = kb.vkCode;
-    let msg = wparam.0 as u32;
-    let is_win = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
 
     if is_win {
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
@@ -773,17 +961,17 @@ unsafe extern "system" fn win_takeover_hook_proc(
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
-    let win_held = rt.win_down.load(Ordering::Relaxed)
-        || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
-        || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+    let win_held =
+        rt.win_down.load(Ordering::Relaxed) || rt.fallback_win_keys.load(Ordering::Relaxed) != 0;
 
     if win_held && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         rt.win_combo_used.store(true, Ordering::SeqCst);
         // Never hijack combos when Shift / Ctrl / Alt are held!
         // Preserves Win+Shift+S (Snipping Tool), Win+Ctrl+D/Left/Right (Virtual Desktops), etc.
-        let shift_held = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-        let ctrl_held = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-        let alt_held = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+        let modifiers = hook_modifier_mask(rt.fallback_modifiers.load(Ordering::Relaxed));
+        let shift_held = modifiers & MOD_SHIFT.0 != 0;
+        let ctrl_held = modifiers & MOD_CONTROL.0 != 0;
+        let alt_held = modifiers & MOD_ALT.0 != 0;
         if !shift_held && !ctrl_held && !alt_held {
             let mapped: Option<&str> = match vk {
                 0x41 => Some("controls"),          // Win+A -> Control Center
@@ -807,6 +995,91 @@ unsafe extern "system" fn win_takeover_hook_proc(
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+const HOOK_LCONTROL: u32 = 1 << 0;
+const HOOK_RCONTROL: u32 = 1 << 1;
+const HOOK_LSHIFT: u32 = 1 << 2;
+const HOOK_RSHIFT: u32 = 1 << 3;
+const HOOK_LMENU: u32 = 1 << 4;
+const HOOK_RMENU: u32 = 1 << 5;
+
+fn normalize_hook_modifier(vk: u32, scan_code: u32, extended: bool) -> u32 {
+    match vk {
+        key if key == VK_CONTROL.0 as u32 => {
+            if extended {
+                VK_RCONTROL.0 as u32
+            } else {
+                VK_LCONTROL.0 as u32
+            }
+        }
+        key if key == VK_SHIFT.0 as u32 => {
+            if scan_code == 0x36 {
+                VK_RSHIFT.0 as u32
+            } else {
+                VK_LSHIFT.0 as u32
+            }
+        }
+        key if key == VK_MENU.0 as u32 => {
+            if extended {
+                VK_RMENU.0 as u32
+            } else {
+                VK_LMENU.0 as u32
+            }
+        }
+        _ => vk,
+    }
+}
+
+fn update_hook_modifier_state(state: &AtomicU32, vk: u32, is_down: bool) {
+    let bit = match vk {
+        key if key == VK_LCONTROL.0 as u32 => HOOK_LCONTROL,
+        key if key == VK_RCONTROL.0 as u32 => HOOK_RCONTROL,
+        key if key == VK_LSHIFT.0 as u32 => HOOK_LSHIFT,
+        key if key == VK_RSHIFT.0 as u32 => HOOK_RSHIFT,
+        key if key == VK_LMENU.0 as u32 => HOOK_LMENU,
+        key if key == VK_RMENU.0 as u32 => HOOK_RMENU,
+        _ => 0,
+    };
+    if bit != 0 {
+        if is_down {
+            state.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            state.fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+}
+
+fn hook_modifier_mask(state: u32) -> u32 {
+    let mut modifiers = 0;
+    if state & (HOOK_LCONTROL | HOOK_RCONTROL) != 0 {
+        modifiers |= MOD_CONTROL.0;
+    }
+    if state & (HOOK_LSHIFT | HOOK_RSHIFT) != 0 {
+        modifiers |= MOD_SHIFT.0;
+    }
+    if state & (HOOK_LMENU | HOOK_RMENU) != 0 {
+        modifiers |= MOD_ALT.0;
+    }
+    modifiers
+}
+
+fn move_hook_action(hotkeys: &[(u32, u32, String)], modifiers: u32, vk: u32) -> Option<&str> {
+    hotkeys
+        .iter()
+        .find(|(required_modifiers, key, _)| {
+            *required_modifiers == modifiers
+                && (*key == vk || (0x31..=0x39).contains(key) && vk == 0x60 + (*key - 0x30))
+        })
+        .map(|(_, _, action)| action.as_str())
+}
+
+fn move_hotkey_uses_keyboard_hook(action: &str, modifiers: u32) -> bool {
+    action.starts_with("move_window_to_") && modifiers & MOD_WIN.0 != 0
+}
+
+fn is_keyhook_ready_action(action: &str) -> bool {
+    action == KEYHOOK_READY_ACTION
+}
+
 fn parse_shortcut(spec: &str) -> Option<(u32, u32)> {
     let mut mods = 0u32;
     let mut vk: Option<u32> = None;
@@ -818,6 +1091,10 @@ fn parse_shortcut(spec: &str) -> Option<(u32, u32)> {
             "shift" => mods |= MOD_SHIFT.0,
             "win" | "super" | "meta" => mods |= MOD_WIN.0,
             "space" => vk = Some(VK_SPACE.0 as u32),
+            "left" => vk = Some(VK_LEFT.0 as u32),
+            "right" => vk = Some(VK_RIGHT.0 as u32),
+            "up" => vk = Some(VK_UP.0 as u32),
+            "down" => vk = Some(VK_DOWN.0 as u32),
             "tab" => vk = Some(0x09),
             "enter" | "return" => vk = Some(0x0D),
             "esc" | "escape" => vk = Some(0x1B),
@@ -841,4 +1118,144 @@ fn parse_shortcut(spec: &str) -> Option<(u32, u32)> {
         return None;
     }
     vk.map(|k| (mods, k))
+}
+
+pub fn move_window_target_index(action: &str) -> Option<u32> {
+    let index = action
+        .strip_prefix("move_window_to_")?
+        .parse::<u32>()
+        .ok()?;
+    (1..=9).contains(&index).then_some(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        hook_modifier_mask, is_keyhook_ready_action, move_hook_action,
+        move_hotkey_uses_keyboard_hook, move_window_target_index, normalize_hook_modifier,
+        parse_shortcut, update_hook_modifier_state,
+    };
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::Ordering;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LEFT, VK_MENU, VK_RCONTROL,
+        VK_RIGHT, VK_RMENU, VK_SHIFT,
+    };
+
+    #[test]
+    fn workspace_shortcuts_parse_modifiers_and_keys() {
+        assert_eq!(
+            parse_shortcut("Ctrl+Alt+Left"),
+            Some((MOD_CONTROL.0 | MOD_ALT.0, VK_LEFT.0 as u32))
+        );
+        assert_eq!(
+            parse_shortcut("Ctrl+Alt+Right"),
+            Some((MOD_CONTROL.0 | MOD_ALT.0, VK_RIGHT.0 as u32))
+        );
+        assert_eq!(
+            parse_shortcut("Ctrl+Alt+Shift+9"),
+            Some((MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0, b'9' as u32))
+        );
+        assert_eq!(
+            parse_shortcut("Win+Ctrl+Shift+2"),
+            Some((MOD_WIN.0 | MOD_CONTROL.0 | MOD_SHIFT.0, b'2' as u32))
+        );
+        assert_eq!(
+            parse_shortcut("Win+Ctrl+2"),
+            Some((MOD_WIN.0 | MOD_CONTROL.0, b'2' as u32))
+        );
+    }
+
+    #[test]
+    fn move_window_hotkey_action_accepts_only_desktops_one_through_nine() {
+        assert_eq!(move_window_target_index("move_window_to_1"), Some(1));
+        assert_eq!(move_window_target_index("move_window_to_9"), Some(9));
+        assert_eq!(move_window_target_index("move_window_to_0"), None);
+        assert_eq!(move_window_target_index("move_window_to_10"), None);
+        assert_eq!(move_window_target_index("move_window_to_x"), None);
+    }
+
+    #[test]
+    fn keyboard_hook_matches_only_the_configured_modifier_set() {
+        let hotkeys = [(
+            MOD_WIN.0 | MOD_CONTROL.0,
+            b'2' as u32,
+            "move_window_to_2".into(),
+        )];
+        assert_eq!(
+            move_hook_action(&hotkeys, MOD_WIN.0 | MOD_CONTROL.0, b'2' as u32),
+            Some("move_window_to_2")
+        );
+        assert_eq!(
+            move_hook_action(&hotkeys, MOD_WIN.0 | MOD_CONTROL.0, 0x62),
+            Some("move_window_to_2")
+        );
+        assert_eq!(
+            move_hook_action(
+                &hotkeys,
+                MOD_WIN.0 | MOD_CONTROL.0 | MOD_SHIFT.0,
+                b'2' as u32
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn win_modifier_move_hotkeys_use_keyboard_hook() {
+        assert!(move_hotkey_uses_keyboard_hook(
+            "move_window_to_2",
+            MOD_WIN.0 | MOD_CONTROL.0
+        ));
+        assert!(!move_hotkey_uses_keyboard_hook(
+            "launcher",
+            MOD_WIN.0 | MOD_CONTROL.0 | MOD_SHIFT.0
+        ));
+        assert!(!move_hotkey_uses_keyboard_hook(
+            "move_window_to_2",
+            MOD_CONTROL.0 | MOD_SHIFT.0
+        ));
+    }
+
+    #[test]
+    fn helper_ready_handshake_is_not_dispatched_as_a_hotkey() {
+        assert!(is_keyhook_ready_action("__keyhook_ready__"));
+        assert!(!is_keyhook_ready_action("move_window_to_2"));
+    }
+
+    #[test]
+    fn keyboard_hook_tracks_modifier_events_without_async_key_state() {
+        let state = AtomicU32::new(0);
+        assert_eq!(
+            normalize_hook_modifier(VK_CONTROL.0 as u32, 0x1d, true),
+            VK_RCONTROL.0 as u32
+        );
+        assert_eq!(
+            normalize_hook_modifier(VK_MENU.0 as u32, 0x38, true),
+            VK_RMENU.0 as u32
+        );
+        update_hook_modifier_state(
+            &state,
+            normalize_hook_modifier(VK_CONTROL.0 as u32, 0x1d, false),
+            true,
+        );
+        update_hook_modifier_state(
+            &state,
+            normalize_hook_modifier(VK_SHIFT.0 as u32, 0x36, false),
+            true,
+        );
+        assert_eq!(
+            hook_modifier_mask(state.load(Ordering::Relaxed)),
+            MOD_CONTROL.0 | MOD_SHIFT.0
+        );
+
+        update_hook_modifier_state(
+            &state,
+            normalize_hook_modifier(VK_CONTROL.0 as u32, 0x1d, false),
+            false,
+        );
+        assert_eq!(
+            hook_modifier_mask(state.load(Ordering::Relaxed)),
+            MOD_SHIFT.0
+        );
+    }
 }

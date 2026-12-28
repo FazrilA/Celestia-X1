@@ -401,8 +401,45 @@ fn run_core_main() -> Result<()> {
             dirty = true;
         }
 
-        // 0a. Global Hotkeys -> Immediately reveal shell if fullscreen, flush snapshot FIRST, then open UI!
+        // Workspace shortcuts stay native; other hotkeys reveal the shell before opening UI.
         while let Ok(action) = hk_rx.try_recv() {
+            if let Some(index) = hotkey::move_window_target_index(&action) {
+                let windows = running_apps::list_running_windows();
+                if let Some(window) = windows.iter().find(|window| window.active) {
+                    info!(
+                        "Workspace move action received: target=desktop {index}, window='{}', hwnd={:#x}",
+                        window.exe_name,
+                        window.hwnd
+                    );
+                    if vd_ctrl.move_group_to_index(std::slice::from_ref(window), index) > 0 {
+                        running_apps::mark_windows_dirty();
+                        state.lock().unwrap().desktops = vd_ctrl.list_desktops();
+                        dirty = true;
+                    } else {
+                        warn!(
+                            "Workspace move action could not move active window '{}' (hwnd={:#x}) to desktop {index}",
+                            window.exe_name,
+                            window.hwnd
+                        );
+                        ipc.broadcast(&CoreToUi::Toast {
+                            level: "warning".into(),
+                            message: format!(
+                                "Windows could not move the active window to desktop {index}."
+                            ),
+                        });
+                    }
+                } else {
+                    warn!(
+                        "Workspace move action for desktop {index} had no eligible foreground window"
+                    );
+                    ipc.broadcast(&CoreToUi::Toast {
+                        level: "warning".into(),
+                        message: "No eligible foreground window was found for this shortcut."
+                            .into(),
+                    });
+                }
+                continue;
+            }
             sys_providers.trigger_shell_reveal(2800);
             let was_fs = {
                 let mut st = state.lock().unwrap();
@@ -784,6 +821,22 @@ fn run_core_main() -> Result<()> {
                     running_apps::mark_windows_dirty();
                     state.lock().unwrap().desktops = vd_ctrl.list_desktops();
                     dirty = true;
+                }
+                UiToCore::MoveRunningAppToDesktop { group_key, index } => {
+                    let windows: Vec<_> = running_apps::list_running_windows()
+                        .into_iter()
+                        .filter(|window| !group_key.is_empty() && window.group_key == group_key)
+                        .collect();
+                    if !windows.is_empty() && vd_ctrl.move_group_to_index(&windows, index) > 0 {
+                        running_apps::mark_windows_dirty();
+                        state.lock().unwrap().desktops = vd_ctrl.list_desktops();
+                        dirty = true;
+                    } else {
+                        ipc.broadcast(&CoreToUi::Toast {
+                            level: "warning".into(),
+                            message: "Windows could not move this app to that desktop.".into(),
+                        });
+                    }
                 }
                 UiToCore::CycleDesktop { delta } => {
                     vd_ctrl.cycle(delta);
@@ -2112,7 +2165,9 @@ fn run_core_main() -> Result<()> {
             let lyrics_info = if refresh_lyrics {
                 last_lyrics_content_tick = std::time::Instant::now();
                 Some(lyrics_mgr.resolve(&media_info))
-            } else { None };
+            } else {
+                None
+            };
 
             let (media_changed, progress_changed, content_changed, lyrics_progress) = {
                 let mut st = state.lock().unwrap();
@@ -2139,7 +2194,12 @@ fn run_core_main() -> Result<()> {
                 st.media = media_info.clone();
                 let lyrics_progress = LyricsProgress::from(&st.lyrics);
                 let progress_changed = previous_progress != lyrics_progress;
-                (media_changed, progress_changed, content_changed, lyrics_progress)
+                (
+                    media_changed,
+                    progress_changed,
+                    content_changed,
+                    lyrics_progress,
+                )
             };
 
             if content_changed {

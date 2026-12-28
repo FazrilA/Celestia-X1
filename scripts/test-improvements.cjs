@@ -71,6 +71,54 @@ test('launcher exposes Everything file mode and file actions', () => {
     assert.match(client, /if \(query != m_latestLauncherQuery\) return/);
 });
 
+test('Everything detail card is spaced and Backspace exits empty file mode', () => {
+    const launcher = read('ui/qml/modules/BottomLauncherWindow.qml');
+    assert.match(launcher, /spacing: launcherWin\.fileSearchMode \? 8 : 0/);
+    assert.match(launcher, /visible: launcherWin\.fileSearchMode\s+Layout\.fillWidth: true\s+Layout\.fillHeight: true\s+radius: 12/);
+    assert.match(launcher, /event\.key === Qt\.Key_Backspace && launcherWin\.fileSearchMode && text\.length === 0/);
+});
+
+test('running apps can open the move-to-desktop picker by drag and navigate it with keys', () => {
+    const bar = read('ui/qml/modules/LeftBarWindow.qml');
+    const main = read('ui/qml/Main.qml');
+    const popout = read('ui/qml/modules/LeftPopoutWindow.qml');
+    assert.match(bar, /barWin\.isWorkspaceDrop\(taskMa\.barPointer\)/);
+    assert.match(bar, /workspaceDropItem\.mapToGlobal\(Qt\.point\(0, 0\)\)/);
+    assert.match(bar, /barPointer = mapToGlobal\(Qt\.point\(mouse\.x, mouse\.y\)\)/);
+    assert.match(bar, /barWin\.moveAppToDesktopRequested\(barWin\.pressedRunningKey, barWin\.workspaceAnchorCoord\(\)\)/);
+    assert.match(main, /onMoveAppToDesktopRequested:[\s\S]*leftPopout\.openMoveApp\(groupKey, anchorCoord\)/);
+    assert.match(popout, /Keys\.onDownPressed: moveDesktopPanel\.moveSelection\(1\)/);
+    assert.match(popout, /Keys\.onReturnPressed: moveDesktopPanel\.chooseDesktop\(currentIndex\)/);
+});
+
+test('workspace hotkeys are configurable and listed in the Settings cheat sheet', () => {
+    const config = read('crates/protocol/src/config.rs');
+    const hotkey = read('crates/core/src/hotkey.rs');
+    const core = read('crates/core/src/lib.rs');
+    const settings = read('ui/qml/components/SettingsView.qml');
+    const settingsWindow = read('ui/qml/modules/SettingsWindow.qml');
+    const virtualDesktop = read('crates/core/src/virtual_desktop.rs');
+    assert.doesNotMatch(config, /pub desktop_(previous|next): String/);
+    assert.match(config, /move_window_to_9: "Win\+Ctrl\+9"/);
+    assert.match(config, /normalize_workspace_shortcuts/);
+    assert.match(hotkey, /"left" => vk = Some\(VK_LEFT\.0 as u32\)/);
+    assert.match(hotkey, /"right" => vk = Some\(VK_RIGHT\.0 as u32\)/);
+    assert.match(hotkey, /MOD_WIN\.0/);
+    assert.match(hotkey, /move_hook_action/);
+    assert.doesNotMatch(hotkey, /"desktop_(previous|next)",\s*\d+/);
+    assert.match(hotkey, /pub fn move_window_target_index\(action: &str\)/);
+    assert.match(core, /if let Some\(index\) = hotkey::move_window_target_index\(&action\)/);
+    assert.match(core, /vd_ctrl\.move_group_to_index\(std::slice::from_ref\(window\), index\)/);
+    assert.match(virtualDesktop, /MoveWindowToDesktop\(hwnd, &target\.id\)/);
+    assert.match(virtualDesktop, /Could not confirm moving window/);
+    assert.match(settings, /model: root\.globalShortcutItems/);
+    assert.match(settings, /onActiveFocusChanged:\s*\{\s*if \(activeFocus\)\s*text = root\.hkCfg\[modelData\.key\] \|\| modelData\.def/);
+    assert.doesNotMatch(settings, /action: "desktop_(previous|next)"/);
+    assert.match(settings, /"Win\+Ctrl\+2"/);
+    assert.match(settings, /id: cheatSheetLoader[\s\S]*?active: root\.currentTab === 11/);
+    assert.match(settingsWindow, /tab: 11, title: "Cheat sheet"/);
+});
+
 test('dashboard media timelines all commit seek positions', () => {
     const drawer = read('ui/qml/modules/TopDrawerWindow.qml');
     assert.equal((drawer.match(/MediaSeekArea \{/g) || []).length, 4);
@@ -209,6 +257,26 @@ test('crypto charts repaint only when crypto data changes', () => {
     assert.match(client, /Q_PROPERTY\(QVariantMap crypto READ crypto NOTIFY cryptoChanged\)/);
     assert.doesNotMatch(widget, /function onStateChanged\(\)\s*\{[^}]*repaintCanvases/);
     assert.doesNotMatch(main, /EmptyWorkingSet/);
+});
+
+test('crypto chart includes a one-year range with year labels', () => {
+    const view = read('ui/qml/components/CryptoView.qml');
+    assert.match(view, /\{ days: 365, label: "1Y" \}/);
+    assert.match(view, /days >= 365 \? " " \+ d\.getFullYear\(\)/);
+    assert.match(view, /Core\.requestCryptoChart\(root\.activeCoin\.id, modelData\.days\)/);
+});
+
+test('popout titles and the active coin name align vertically with their icons', () => {
+    const popout = read('ui/qml/modules/LeftPopoutWindow.qml');
+    const crypto = read('ui/qml/components/CryptoView.qml');
+    assert.match(popout, /Layout\.alignment: Qt\.AlignVCenter\s+text: popoutWin\.sectionTitle\(popoutWin\.section\)[\s\S]*?verticalAlignment: Text\.AlignVCenter/);
+    assert.match(crypto, /text: root\.activeCoin \? root\.activeCoin\.name : "Loading\.\.\."[\s\S]*?verticalAlignment: Text\.AlignVCenter/);
+});
+
+test('rounded image layers are disabled while their image source is inactive', () => {
+    const image = read('ui/qml/components/RoundedImage.qml');
+    assert.match(image, /source: root\.visible && \(!root\.Window\.window \|\| root\.Window\.window\.visible\) \? root\.source : ""/);
+    assert.match(image, /layer\.enabled: root\.visible && \(!root\.Window\.window \|\| root\.Window\.window\.visible\)/);
 });
 
 test('notification activation does not toggle foreground apps', () => {

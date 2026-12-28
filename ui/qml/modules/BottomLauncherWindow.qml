@@ -24,9 +24,11 @@ Window {
     readonly property bool allApps: searchInput.text.trim().length === 0
     property bool fileSearchMode: false
     property bool letterPickerOpen: false
+    readonly property var selectedEntry: Core.launcherResults && Core.launcherResults.length > selectedIndex
+                                          ? Core.launcherResults[selectedIndex] : null
 
-    readonly property int expandedWidth: 520
-    readonly property int expandedHeight: 376
+    readonly property int expandedWidth: fileSearchMode ? 720 : 520
+    readonly property int expandedHeight: fileSearchMode ? 430 : 376
     readonly property var presentation: Core.presentationConfig || ({})
     readonly property string launcherPosition: presentation.launcher_position === "dashboard" || presentation.launcher_position === "widget"
                                                ? presentation.launcher_position : "bottom"
@@ -105,6 +107,8 @@ Window {
     onScreenNameChanged: if (componentReady) syncPosition()
     onScreenWidthChanged: if (componentReady) syncPosition()
     onScreenHeightChanged: if (componentReady) syncPosition()
+    onExpandedWidthChanged: if (componentReady) syncPosition()
+    onExpandedHeightChanged: if (componentReady) syncPosition()
     onBarTriggerHoveredChanged: updateHoverAutoClose()
     onHoverAutoCloseEnabledChanged: updateHoverAutoClose()
 
@@ -212,6 +216,15 @@ Window {
         if (!count) return
         selectedIndex = (selectedIndex + step + count) % count
         resultsList.positionViewAtIndex(selectedIndex, ListView.Contain)
+    }
+
+    function formatFileSize(bytes) {
+        if (bytes < 1024) return bytes + " B"
+        const units = ["KB", "MB", "GB", "TB"]
+        let size = bytes
+        let unit = -1
+        do { size /= 1024; unit++ } while (size >= 1024 && unit < units.length - 1)
+        return size.toFixed(1) + " " + units[unit]
     }
 
     function showApp(index) {
@@ -495,6 +508,13 @@ Window {
                                 if (launcherWin.letterPickerOpen) launcherWin.letterPickerOpen = false
                                 else launcherWin.closeLauncher()
                             }
+                            Keys.onPressed: function(event) {
+                                if (event.key === Qt.Key_Backspace && launcherWin.fileSearchMode && text.length === 0) {
+                                    launcherWin.fileSearchMode = false
+                                    searchDebounceTimer.restart()
+                                    event.accepted = true
+                                }
+                            }
                             Keys.onReturnPressed: launcherWin.launchSelected()
                             Keys.onEnterPressed: launcherWin.launchSelected()
                             Keys.onDownPressed: launcherWin.moveSelection(1)
@@ -551,99 +571,208 @@ Window {
                 }
 
                 // Results List
-                ListView {
-                    id: resultsList
-                    objectName: "launcherResults"
-                    readonly property int rowHeight: 42
-                    visible: !launcherWin.letterPickerOpen
+                RowLayout {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    clip: true
-                    spacing: 4
-                    model: Core.launcherResults
-                    currentIndex: launcherWin.selectedIndex
+                    spacing: launcherWin.fileSearchMode ? 8 : 0
 
-                    delegate: StyledRect {
-                        required property var modelData
-                        required property int index
+                    ListView {
+                        id: resultsList
+                        objectName: "launcherResults"
+                        readonly property int rowHeight: 42
+                        visible: !launcherWin.letterPickerOpen
+                        Layout.fillWidth: !launcherWin.fileSearchMode
+                        Layout.fillHeight: true
+                        Layout.preferredWidth: launcherWin.fileSearchMode ? parent.width * 0.59 : -1
+                        clip: true
+                        spacing: 4
+                        model: Core.launcherResults
+                        currentIndex: launcherWin.selectedIndex
 
-                        width: resultsList.width
-                        height: resultsList.rowHeight
-                        radius: 10
-                        color: index === launcherWin.selectedIndex
-                               ? Theme.accent
-                               : (rowArea.containsMouse
-                                  ? Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.85)
-                                  : Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.55))
+                        delegate: StyledRect {
+                            required property var modelData
+                            required property int index
 
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 12
-                            spacing: 10
+                            width: resultsList.width
+                            height: resultsList.rowHeight
+                            radius: 10
+                            color: index === launcherWin.selectedIndex
+                                   ? Theme.accent
+                                   : (rowArea.containsMouse
+                                      ? Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.85)
+                                      : Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.55))
 
-                            // Real Native Windows App Icon via `image://appicon/` with graceful FluentIcon fallback
-                            Item {
-                                Layout.preferredWidth: 28
-                                Layout.preferredHeight: 28
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 12
+                                spacing: 10
 
-                                Image {
-                                    id: nativeIcon
-                                    anchors.centerIn: parent
-                                    width: 24
-                                    height: 24
-                                    smooth: true
-                                    asynchronous: true
-                                    fillMode: Image.PreserveAspectFit
-                                    source: (!modelData.is_calc && modelData.path && modelData.path.length > 0)
-                                            ? ("image://appicon/" + encodeURIComponent(modelData.path))
-                                            : ""
-                                    visible: status === Image.Ready
+                                // Real Native Windows App Icon via `image://appicon/` with graceful FluentIcon fallback
+                                Item {
+                                    Layout.preferredWidth: 28
+                                    Layout.preferredHeight: 28
+
+                                    Image {
+                                        id: nativeIcon
+                                        anchors.centerIn: parent
+                                        width: 24
+                                        height: 24
+                                        smooth: true
+                                        asynchronous: true
+                                        fillMode: Image.PreserveAspectFit
+                                        source: (!modelData.is_calc && modelData.path && modelData.path.length > 0)
+                                                ? ("image://appicon/" + encodeURIComponent(modelData.path))
+                                                : ""
+                                        visible: status === Image.Ready
+                                    }
+
+                                    FluentIcon {
+                                        anchors.centerIn: parent
+                                        visible: nativeIcon.status !== Image.Ready
+                                        glyph: modelData.is_calc ? "\uE8EF" : "\uE71D"
+                                        size: 14
+                                        color: index === launcherWin.selectedIndex ? Theme.textOnAccent : Theme.accentSecondary
+                                    }
                                 }
 
-                                FluentIcon {
-                                    anchors.centerIn: parent
-                                    visible: nativeIcon.status !== Image.Ready
-                                    glyph: modelData.is_calc ? "\uE8EF" : "\uE71D"
-                                    size: 14
-                                    color: index === launcherWin.selectedIndex ? Theme.textOnAccent : Theme.accentSecondary
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 0
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: modelData.name
+                                        textFormat: Text.PlainText
+                                        font.pixelSize: 13
+                                        font.bold: index === launcherWin.selectedIndex || modelData.is_calc
+                                        color: index === launcherWin.selectedIndex ? Theme.textOnAccent : Theme.textPrimary
+                                        elide: Text.ElideRight
+                                    }
+                                    Text {
+                                        visible: launcherWin.fileSearchMode
+                                        Layout.fillWidth: true
+                                        text: (modelData.is_file && modelData.file_size !== undefined && modelData.file_size !== null
+                                               ? launcherWin.formatFileSize(modelData.file_size) + " · " : "") + (modelData.path || "")
+                                        textFormat: Text.PlainText
+                                        font.pixelSize: 9
+                                        color: index === launcherWin.selectedIndex
+                                               ? Qt.rgba(Theme.textOnAccent.r, Theme.textOnAccent.g, Theme.textOnAccent.b, 0.76)
+                                               : Theme.textSecondary
+                                        elide: Text.ElideMiddle
+                                    }
+                                }
+
+                                Text {
+                                    visible: !launcherWin.fileSearchMode
+                                    Layout.maximumWidth: resultsList.width * 0.4
+                                    text: modelData.category
+                                    elide: Text.ElideRight
+                                    font.pixelSize: 11
+                                    color: index === launcherWin.selectedIndex ? Theme.textOnAccent : Theme.textSecondary
+                                    opacity: 0.85
                                 }
                             }
+
+                            MouseArea {
+                                id: rowArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: function(mouse) {
+                                    launcherWin.selectedIndex = index
+                                    if (mouse.button === Qt.RightButton) {
+                                        if (!modelData.is_calc) {
+                                            launcherWin.contextApp = modelData
+                                        }
+                                    } else {
+                                        launcherWin.contextApp = null
+                                        launcherWin.launchSelected()
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    StyledRect {
+                        visible: launcherWin.fileSearchMode
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        radius: 12
+                        color: Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.22)
+
+                        ColumnLayout {
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                Image {
+                                    id: detailIcon
+                                    anchors.centerIn: parent
+                                    width: 60
+                                    height: 60
+                                    asynchronous: true
+                                    fillMode: Image.PreserveAspectFit
+                                    source: selectedEntry && selectedEntry.path
+                                            ? "image://appicon/" + encodeURIComponent(selectedEntry.path) : ""
+                                    visible: status === Image.Ready
+                                }
+                                FluentIcon {
+                                    anchors.centerIn: parent
+                                    glyph: selectedEntry && selectedEntry.category === "Folder" ? "\uE8B7" : "\uE8A5"
+                                    size: 54
+                                    color: Theme.accent
+                                    visible: selectedEntry && detailIcon.status !== Image.Ready
+                                }
+                            }
+
+                            Rectangle { Layout.fillWidth: true; height: 1; color: Qt.rgba(Theme.outline.r, Theme.outline.g, Theme.outline.b, 0.25) }
 
                             Text {
                                 Layout.fillWidth: true
-                                text: modelData.name
-                                font.pixelSize: 13
-                                font.bold: index === launcherWin.selectedIndex || modelData.is_calc
-                                color: index === launcherWin.selectedIndex ? Theme.textOnAccent : Theme.textPrimary
+                                text: selectedEntry ? selectedEntry.name : "Select a result"
+                                textFormat: Text.PlainText
+                                font.pixelSize: 12
+                                font.bold: true
+                                color: Theme.textPrimary
                                 elide: Text.ElideRight
                             }
-
                             Text {
-                                Layout.maximumWidth: resultsList.width * 0.4
-                                text: modelData.category
-                                elide: Text.ElideRight
-                                font.pixelSize: 11
-                                color: index === launcherWin.selectedIndex ? Theme.textOnAccent : Theme.textSecondary
-                                opacity: 0.85
+                                Layout.fillWidth: true
+                                text: selectedEntry ? selectedEntry.path : ""
+                                textFormat: Text.PlainText
+                                font.pixelSize: 10
+                                color: Theme.textSecondary
+                                wrapMode: Text.WrapAnywhere
+                                maximumLineCount: 2
+                                elide: Text.ElideMiddle
                             }
-                        }
-
-                        MouseArea {
-                            id: rowArea
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            acceptedButtons: Qt.LeftButton | Qt.RightButton
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: function(mouse) {
-                                launcherWin.selectedIndex = index
-                                if (mouse.button === Qt.RightButton) {
-                                    if (!modelData.is_calc) {
-                                        launcherWin.contextApp = modelData
-                                    }
-                                } else {
-                                    launcherWin.contextApp = null
-                                    launcherWin.launchSelected()
+                            RowLayout {
+                                visible: !!selectedEntry
+                                Layout.fillWidth: true
+                                Text { text: "Created"; font.pixelSize: 10; color: Theme.textSecondary }
+                                Text { Layout.fillWidth: true; text: selectedEntry && selectedEntry.created ? selectedEntry.created : "Unavailable"; horizontalAlignment: Text.AlignRight; font.pixelSize: 10; color: Theme.textPrimary }
+                            }
+                            RowLayout {
+                                visible: !!selectedEntry
+                                Layout.fillWidth: true
+                                Text { text: "Last Modified"; font.pixelSize: 10; color: Theme.textSecondary }
+                                Text { Layout.fillWidth: true; text: selectedEntry && selectedEntry.modified ? selectedEntry.modified : "Unavailable"; horizontalAlignment: Text.AlignRight; font.pixelSize: 10; color: Theme.textPrimary }
+                            }
+                            RowLayout {
+                                visible: selectedEntry && selectedEntry.is_file
+                                Layout.fillWidth: true
+                                Text { text: "File Size"; font.pixelSize: 10; color: Theme.textSecondary }
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: selectedEntry && selectedEntry.file_size !== undefined && selectedEntry.file_size !== null
+                                          ? launcherWin.formatFileSize(selectedEntry.file_size) : "Unavailable"
+                                    horizontalAlignment: Text.AlignRight
+                                    font.pixelSize: 10
+                                    color: Theme.textPrimary
                                 }
                             }
                         }

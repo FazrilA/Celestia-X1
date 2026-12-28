@@ -2,7 +2,7 @@
 //!
 //! - Single batched CoinGecko request for all coins in both IDR & USD + 24h change
 //! - Supports adding/removing ANY coin live by name, symbol, or CoinGecko ID (persisted in config.toml)
-//! - On-demand CoinGecko market_chart (1D / 7D / 30D) with in-memory caching
+//! - On-demand CoinGecko market_chart (1D / 7D / 30D / 1Y) with in-memory caching
 
 use crate::http_client::{http_get_string, url_encode};
 use celestia_protocol::ipc::{CryptoCoinItem, CryptoInfo};

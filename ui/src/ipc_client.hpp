@@ -380,6 +380,7 @@ public:
     Q_INVOKABLE void setDarkMode(bool dark);
     Q_INVOKABLE void setSurfaceOpacity(double opacity);
     Q_INVOKABLE void switchDesktop(int index);
+    Q_INVOKABLE void moveRunningAppToDesktop(const QString &groupKey, int index);
     Q_INVOKABLE void cycleDesktop(int delta);
     Q_INVOKABLE void renameDesktop(int index, const QString &name);
     Q_INVOKABLE void deleteDesktop(int index);
