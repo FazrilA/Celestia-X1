@@ -43,7 +43,7 @@ use connectivity::ConnectivityManager;
 use control_center::ControlCenter;
 use crypto::CryptoManager;
 use hotkey::HotkeyGuard;
-use ipc_server::IpcHub;
+use ipc_server::{encode_line, IpcHub};
 use launcher::{is_file_search_query, AppIndexer};
 use launchpad::LaunchpadManager;
 use lyrics::LyricsManager;
@@ -52,6 +52,7 @@ use notifications::WindowsNotificationManager;
 use perf_monitor::PerfMonitor;
 use running_apps::{activate_or_toggle_window, close_window};
 use state::CoreState;
+use std::borrow::Cow;
 use std::env;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -79,6 +80,27 @@ use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, WaitForSingl
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn cmp_ascii_lowercase(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+#[test]
+fn ascii_sort_keeps_case_ties_and_non_ascii_order() {
+    let labels = [
+        "abc", "ABC", "ab", "App 10", "app 2", "\u{c9}", "\u{e9}", "",
+    ];
+    for a in labels {
+        for b in labels {
+            assert_eq!(
+                cmp_ascii_lowercase(a, b),
+                a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+            );
+        }
+    }
 }
 
 struct SingleInstanceGuard(HANDLE);
@@ -124,6 +146,14 @@ pub extern "C" fn celestia_run_core() -> i32 {
             1
         }
     }
+}
+
+fn apply_scan<T: PartialEq>(current: &mut Vec<T>, next: Vec<T>) -> bool {
+    if *current == next {
+        return false;
+    }
+    *current = next;
+    true
 }
 
 fn run_core_main() -> Result<()> {
@@ -222,7 +252,7 @@ fn run_core_main() -> Result<()> {
         st.media = media_ctrl.sample();
         st.lyrics = lyrics_mgr.resolve(&st.media);
         st.perf = perf_mon.latest();
-        st.controls = controls.sample_state(false, &conn_mgr.latest());
+        st.controls = controls.sample_state(false, conn_mgr.latest());
         st.calendar_events = cal_store.list();
         st.tray_apps = systray_mgr.list_icons(&st.config.widgets.pinned_tray_apps);
         st.weather = weather_mgr.latest();
@@ -235,7 +265,9 @@ fn run_core_main() -> Result<()> {
         st.wallpapers = wallpaper_mgr.state();
         st.widgets_dir = widgets_mgr.widgets_dir_string();
         st.desktop_widgets = widgets_mgr.build_states(&st.config.widgets);
-        st.fullscreen_active = sys_providers.is_fullscreen_active();
+        if sys_providers.fullscreen_ready() {
+            st.fullscreen_active = sys_providers.sample_window_modes(true).0;
+        }
     }
 
     let running = Arc::new(AtomicBool::new(true));
@@ -281,7 +313,6 @@ fn run_core_main() -> Result<()> {
     let (cfg_tx, cfg_rx) = mpsc::channel::<(ShellConfig, Option<String>)>();
     let (pal_tx, pal_rx) = mpsc::channel::<WallpaperResult>();
     let (hk_tx, hk_rx) = mpsc::channel::<String>();
-    let (viz_tx, viz_rx) = mpsc::channel::<Vec<f32>>();
 
     let mut hotkey_guard = HotkeyGuard::start(
         initial_cfg.hotkeys.clone(),
@@ -316,6 +347,7 @@ fn run_core_main() -> Result<()> {
     ipc.start_accept_loop(Arc::clone(&ipc_running), cmd_tx.clone());
 
     let mut ui_supervisor = UiSupervisor::new(initial_cfg.low_memory_render_loop)?;
+    drop(initial_cfg);
     if !no_ui {
         let launch_result = if let Some(custom_ui) = custom_ui_path {
             ui_supervisor.spawn_ui(&custom_ui, &[])
@@ -352,7 +384,23 @@ fn run_core_main() -> Result<()> {
     let mut last_perf_tick = std::time::Instant::now();
     let mut last_slow_tick = std::time::Instant::now();
     let mut last_calendar_tick = std::time::Instant::now();
-    let mut last_sent_snap_json = String::new();
+    let mut update_line = Vec::new();
+    let mut last_sent_snap_json = Vec::new();
+    let mut send_snapshot = |force: bool| {
+        // Leave room for small changes without retaining a second full snapshot between ticks.
+        let mut line = Vec::with_capacity(last_sent_snap_json.len() + 128);
+        let encoded = {
+            let st = state.lock().unwrap();
+            let msg = CoreToUi::StateSnapshot {
+                state: st.snapshot(),
+            };
+            encode_line(&mut line, &msg)
+        };
+        if encoded.is_ok() && (force || line != last_sent_snap_json) {
+            ipc.broadcast_raw(&line);
+            last_sent_snap_json = line;
+        }
+    };
     let mut gaming_mode_active = false;
     let mut restart_requested = false;
 
@@ -367,16 +415,13 @@ fn run_core_main() -> Result<()> {
         let controls_visible = popout_open && popout_section == "controls";
 
         while let Ok(windows) = window_scan_rx.try_recv() {
-            let mut st = state.lock().unwrap();
-            if st.running_windows != windows {
-                st.running_windows = windows;
-                dirty = true;
-            }
+            dirty |= apply_scan(&mut state.lock().unwrap().running_windows, windows);
         }
 
         while let Ok(drives) = disk_scan_rx.try_recv() {
-            state.lock().unwrap().disks = drives;
-            dirty = true;
+            dirty |= apply_scan(&mut state.lock().unwrap().disks, drives);
+            // The Tools tab also samples the foreground title, including unlisted windows.
+            dirty |= dashboard_open && dashboard_tab == 2;
         }
 
         while let Ok((query, items)) = launcher_results_rx.try_recv() {
@@ -384,18 +429,26 @@ fn run_core_main() -> Result<()> {
         }
 
         // 0. Connectivity worker updates (Wi-Fi / Bluetooth)
-        while let Ok(maybe_toast) = conn_rx.try_recv() {
-            state.lock().unwrap().controls =
-                controls.sample_state(controls_visible, &conn_mgr.latest());
+        let mut connectivity_updated = false;
+        for maybe_toast in conn_rx.try_iter() {
+            connectivity_updated = true;
             if let Some((level, message)) = maybe_toast {
                 ipc.broadcast(&CoreToUi::Toast { level, message });
             }
+        }
+        if connectivity_updated {
+            state.lock().unwrap().controls =
+                controls.sample_state(controls_visible, conn_mgr.latest());
             dirty = true;
         }
 
         // 0a2. Tier-2 Custom Widget out-of-process data provider results
-        while let Ok((wid, payload)) = wprov_rx.try_recv() {
+        let mut widgets_updated = false;
+        for (wid, payload) in wprov_rx.try_iter() {
             widgets_mgr.apply_provider_result(wid, payload);
+            widgets_updated = true;
+        }
+        if widgets_updated {
             let mut st = state.lock().unwrap();
             st.desktop_widgets = widgets_mgr.build_states(&st.config.widgets);
             dirty = true;
@@ -450,14 +503,7 @@ fn run_core_main() -> Result<()> {
                 prev
             };
             if was_fs {
-                let snap = state.lock().unwrap().snapshot();
-                if let Ok(mut line) =
-                    serde_json::to_string(&CoreToUi::StateSnapshot { state: snap })
-                {
-                    line.push('\n');
-                    ipc.broadcast_raw(&line);
-                    last_sent_snap_json = line;
-                }
+                send_snapshot(true);
             }
             if action == "launcher" {
                 ipc.broadcast(&CoreToUi::ToggleLauncher);
@@ -466,20 +512,17 @@ fn run_core_main() -> Result<()> {
         }
 
         // 0b. Stream on-demand WASAPI audio visualizer bars (only on Home tab when open)
-        let mut latest_bars: Option<Vec<f32>> = None;
-        while let Ok(bars) = viz_rx.try_recv() {
-            latest_bars = Some(bars);
-        }
-        if let Some(bars) = latest_bars {
-            ipc.broadcast(&CoreToUi::AudioSpectrum { bars });
+        if let Some(bars) = audio_viz.take_spectrum() {
+            let msg = CoreToUi::AudioSpectrum {
+                bars: Cow::Borrowed(&bars),
+            };
+            if encode_line(&mut update_line, &msg).is_ok() {
+                ipc.broadcast_raw(&update_line);
+            }
         }
 
         // 0a3. Async Weather / Crypto / Lyrics background worker refreshes
-        let mut async_updated = false;
-        while async_dirty_rx.try_recv().is_ok() {
-            async_updated = true;
-        }
-        if async_updated {
+        if async_dirty_rx.try_iter().last().is_some() {
             let (n_allowed, n_items) = notif_mgr.snapshot();
             let mut st = state.lock().unwrap();
             st.weather = weather_mgr.latest();
@@ -911,14 +954,12 @@ fn run_core_main() -> Result<()> {
                 }
                 UiToCore::SetAppVolume { pid, percent } => {
                     controls.set_app_volume(pid, percent);
-                    state.lock().unwrap().controls =
-                        controls.sample_state(true, &conn_mgr.latest());
+                    state.lock().unwrap().controls = controls.sample_state(true, conn_mgr.latest());
                     dirty = true;
                 }
                 UiToCore::ToggleAppMute { pid } => {
                     controls.toggle_app_mute(pid);
-                    state.lock().unwrap().controls =
-                        controls.sample_state(true, &conn_mgr.latest());
+                    state.lock().unwrap().controls = controls.sample_state(true, conn_mgr.latest());
                     dirty = true;
                 }
                 UiToCore::SetBrightness { percent } => {
@@ -997,7 +1038,7 @@ fn run_core_main() -> Result<()> {
                 UiToCore::SetPowerPlan { guid } => {
                     if controls.set_power_plan(&guid) {
                         state.lock().unwrap().controls =
-                            controls.sample_state(true, &conn_mgr.latest());
+                            controls.sample_state(true, conn_mgr.latest());
                         dirty = true;
                     }
                 }
@@ -1657,7 +1698,7 @@ fn run_core_main() -> Result<()> {
                     {
                         let mut st = state.lock().unwrap();
                         st.system = sys;
-                        st.controls = controls.sample_state(true, &conn_mgr.latest());
+                        st.controls = controls.sample_state(true, conn_mgr.latest());
                     }
                     dirty = true;
                 }
@@ -1915,7 +1956,7 @@ fn run_core_main() -> Result<()> {
                 }
                 UiToCore::SetDashboardOpen { open } => {
                     dashboard_open = open;
-                    audio_viz.set_enabled(dashboard_open && dashboard_tab == 0, viz_tx.clone());
+                    audio_viz.set_enabled(dashboard_open && dashboard_tab == 0);
                     if dashboard_open {
                         let mut st = state.lock().unwrap();
                         if dashboard_tab == 0 {
@@ -1928,7 +1969,7 @@ fn run_core_main() -> Result<()> {
                 }
                 UiToCore::SetDashboardTab { tab } => {
                     dashboard_tab = tab;
-                    audio_viz.set_enabled(dashboard_open && dashboard_tab == 0, viz_tx.clone());
+                    audio_viz.set_enabled(dashboard_open && dashboard_tab == 0);
                     if dashboard_open {
                         let mut st = state.lock().unwrap();
                         if dashboard_tab == 0 {
@@ -1945,7 +1986,7 @@ fn run_core_main() -> Result<()> {
                     if popout_open && popout_section == "controls" {
                         conn_mgr.request_refresh();
                         state.lock().unwrap().controls =
-                            controls.sample_state(true, &conn_mgr.latest());
+                            controls.sample_state(true, conn_mgr.latest());
                         dirty = true;
                     } else if popout_open && popout_section == "tray" {
                         let mut st = state.lock().unwrap();
@@ -1968,10 +2009,10 @@ fn run_core_main() -> Result<()> {
                         state.lock().unwrap().wallpapers = wallpaper_mgr.state();
                         dirty = true;
                     } else if popout_open && popout_section == "settings" {
-                        audio_viz.set_enabled(true, viz_tx.clone());
+                        audio_viz.set_enabled(true);
                     }
                     if !popout_open && !(dashboard_open && dashboard_tab == 0) {
-                        audio_viz.set_enabled(false, viz_tx.clone());
+                        audio_viz.set_enabled(false);
                     }
                 }
                 UiToCore::RefreshWallpaperTheme => {
@@ -2109,14 +2150,10 @@ fn run_core_main() -> Result<()> {
         let fs_poll_ms = if gaming_mode_active { 140 } else { 250 };
         if fs_event || last_fs_tick.elapsed() >= Duration::from_millis(fs_poll_ms) {
             last_fs_tick = std::time::Instant::now();
-            let raw_fs_active = if dashboard_open || popout_open {
-                false
-            } else {
-                sys_providers.is_fullscreen_active()
-            };
-            let max_active = raw_fs_active || sys_providers.is_maximized_active();
+            let (raw_fs_active, max_active, exclusive) =
+                sys_providers.sample_window_modes(!dashboard_open && !popout_open);
             // Only bypass Win-key takeover for true exclusive D3D games (NEVER fullscreen browser videos!)
-            hotkey_guard.set_fullscreen_game(sys_providers.is_exclusive_d3d_game());
+            hotkey_guard.set_fullscreen_game(exclusive);
             systray_mgr.set_notification_context(raw_fs_active, controls.dnd_enabled());
             let mut st = state.lock().unwrap();
             let next_gaming =
@@ -2169,13 +2206,13 @@ fn run_core_main() -> Result<()> {
                 None
             };
 
-            let (media_changed, progress_changed, content_changed, lyrics_progress) = {
+            let send_update = {
                 let mut st = state.lock().unwrap();
-                let media_changed = st.media != media_info;
-                let previous_progress = LyricsProgress::from(&st.lyrics);
-                let content_changed = if let Some(lyrics_info) = lyrics_info {
+                let mut changed = st.media != media_info;
+                if let Some(lyrics_info) = lyrics_info {
                     let old = &st.lyrics;
-                    let changed = old.has_lyrics != lyrics_info.has_lyrics
+                    changed |= LyricsProgress::from(old) != LyricsProgress::from(&lyrics_info);
+                    dirty |= old.has_lyrics != lyrics_info.has_lyrics
                         || old.source_id != lyrics_info.source_id
                         || old.source != lyrics_info.source
                         || old.origin != lyrics_info.origin
@@ -2186,30 +2223,22 @@ fn run_core_main() -> Result<()> {
                         || old.available_sources != lyrics_info.available_sources
                         || old.lines != lyrics_info.lines;
                     st.lyrics = lyrics_info;
-                    changed
-                } else {
+                } else if changed {
                     lyrics_mgr.update_progress(&media_info, &mut st.lyrics);
+                }
+                if changed {
+                    st.media = media_info;
+                    let msg = CoreToUi::MediaLyricsUpdate {
+                        media: Cow::Borrowed(&st.media),
+                        lyrics: LyricsProgress::from(&st.lyrics),
+                    };
+                    encode_line(&mut update_line, &msg).is_ok()
+                } else {
                     false
-                };
-                st.media = media_info.clone();
-                let lyrics_progress = LyricsProgress::from(&st.lyrics);
-                let progress_changed = previous_progress != lyrics_progress;
-                (
-                    media_changed,
-                    progress_changed,
-                    content_changed,
-                    lyrics_progress,
-                )
+                }
             };
-
-            if content_changed {
-                dirty = true;
-            }
-            if media_changed || progress_changed {
-                ipc.broadcast(&CoreToUi::MediaLyricsUpdate {
-                    media: media_info,
-                    lyrics: lyrics_progress,
-                });
+            if send_update {
+                ipc.broadcast_raw(&update_line);
             }
         }
 
@@ -2275,70 +2304,61 @@ fn run_core_main() -> Result<()> {
             let _ = window_scan_tx.try_send(());
             let tray_due = last_tray_sync.elapsed() >= Duration::from_secs(4);
             let mut st = state.lock().unwrap();
-            let mut changed = false;
-            if st.desktops != desktops {
-                st.desktops = desktops;
-                changed = true;
-            }
+            dirty |= apply_scan(&mut st.desktops, desktops);
             if tray_due {
                 last_tray_sync = std::time::Instant::now();
                 let icons = systray_mgr.list_icons(&st.config.widgets.pinned_tray_apps);
-                if st.tray_apps != icons {
-                    st.tray_apps = icons;
-                    changed = true;
-                }
-            }
-            if changed {
-                dirty = true;
+                dirty |= apply_scan(&mut st.tray_apps, icons);
             }
         }
 
         // 3b. On-demand 1.5s Perf/Traffic tick (automatically PAUSED while in Gaming Low-Usage Mode!)
         // Sends a tiny ~300-byte `CoreToUi::PerfUpdate` instead of a 28 KB full `StateSnapshot` so
         // non-perf shell windows NEVER re-evaluate bindings or repaint on a CPU/RAM tick!
-        let (sys_widget_on, traffic_on) = {
-            let st = state.lock().unwrap();
-            (
-                widgets_mgr.is_system_widget_enabled(&st.config.widgets),
-                st.config.widgets.visibility.show_traffic
-                    || (popout_open && popout_section == "traffic"),
-            )
-        };
-        if !gaming_mode_active
-            && (dashboard_open || controls_visible || sys_widget_on || traffic_on)
-            && last_perf_tick.elapsed() >= Duration::from_millis(1500)
-        {
-            last_perf_tick = std::time::Instant::now();
-            if dashboard_open && dashboard_tab == 0 {
-                state.lock().unwrap().running_audio_apps = list_all_running_audio_apps();
-                dirty = true;
+        if !gaming_mode_active && last_perf_tick.elapsed() >= Duration::from_millis(1500) {
+            let (sys_widget_on, traffic_on) = {
+                let st = state.lock().unwrap();
+                (
+                    widgets_mgr.is_system_widget_enabled(&st.config.widgets),
+                    st.config.widgets.visibility.show_traffic
+                        || (popout_open && popout_section == "traffic"),
+                )
+            };
+            if dashboard_open || controls_visible || sys_widget_on || traffic_on {
+                last_perf_tick = std::time::Instant::now();
             }
-            if (dashboard_open && dashboard_tab == 1) || sys_widget_on {
-                let p = perf_mon.sample();
-                let t = perf_mon.latest_traffic();
-                {
-                    let mut st = state.lock().unwrap();
-                    st.perf = p.clone();
-                    st.traffic = t.clone();
-                }
-                ipc.broadcast(&CoreToUi::PerfUpdate {
-                    perf: p,
-                    traffic: t,
-                });
-            } else if traffic_on {
-                let t = perf_mon.sample_traffic();
-                let p = {
-                    let mut st = state.lock().unwrap();
-                    st.traffic = t.clone();
-                    st.perf.clone()
+            if dashboard_open && dashboard_tab == 0 {
+                let apps = list_all_running_audio_apps();
+                dirty |= apply_scan(&mut state.lock().unwrap().running_audio_apps, apps);
+            }
+            let perf_on = (dashboard_open && dashboard_tab == 1) || sys_widget_on;
+            if perf_on || traffic_on {
+                let perf = perf_on.then(|| perf_mon.sample());
+                let traffic = if perf_on {
+                    perf_mon.latest_traffic()
+                } else {
+                    perf_mon.sample_traffic()
                 };
-                ipc.broadcast(&CoreToUi::PerfUpdate {
-                    perf: p,
-                    traffic: t,
-                });
+                let encoded = {
+                    let mut st = state.lock().unwrap();
+                    if let Some(perf) = perf {
+                        st.perf = perf;
+                    }
+                    st.traffic = traffic;
+                    encode_line(
+                        &mut update_line,
+                        &CoreToUi::PerfUpdate {
+                            perf: Cow::Borrowed(&st.perf),
+                            traffic: Cow::Borrowed(&st.traffic),
+                        },
+                    )
+                };
+                if encoded.is_ok() {
+                    ipc.broadcast_raw(&update_line);
+                }
             }
             if controls_visible {
-                state.lock().unwrap().controls = controls.sample_state(true, &conn_mgr.latest());
+                state.lock().unwrap().controls = controls.sample_state(true, conn_mgr.latest());
                 dirty = true;
             }
         }
@@ -2376,15 +2396,10 @@ fn run_core_main() -> Result<()> {
         // 4. Slow 3s tick (auto-paused during Gaming Low-Usage Mode so games get 100% CPU/GPU)
         if !gaming_mode_active && last_slow_tick.elapsed() >= Duration::from_secs(3) {
             last_slow_tick = std::time::Instant::now();
-            let (theme_cfg, widgets_cfg, wp_interval) = {
-                let st = state.lock().unwrap();
-                (
-                    st.config.theme.clone(),
-                    st.config.widgets.clone(),
-                    st.config.wallpaper.auto_interval_mins,
-                )
-            };
-            if let Some(applied) = wallpaper_mgr.tick_auto_rotate(wp_interval) {
+            let wp_interval = state.lock().unwrap().config.wallpaper.auto_interval_mins;
+            let rotated = wallpaper_mgr.tick_auto_rotate(wp_interval);
+            let force_palette = rotated.is_some();
+            if let Some(applied) = rotated {
                 let cfg_to_save = {
                     let mut st = state.lock().unwrap();
                     st.config.wallpaper.current_path = applied;
@@ -2392,26 +2407,18 @@ fn run_core_main() -> Result<()> {
                     st.config.clone()
                 };
                 let _ = cfg_to_save.save_atomic(&cfg_path);
-                trigger_palette_async(&mut wp_theme, &theme_cfg, true, &pal_tx);
                 dirty = true;
-            } else {
-                trigger_palette_async(&mut wp_theme, &theme_cfg, false, &pal_tx);
             }
-            widgets_mgr.poll_providers(&widgets_cfg);
-            if widgets_cfg.visibility.show_disk {
+            let st = state.lock().unwrap();
+            trigger_palette_async(&mut wp_theme, &st.config.theme, force_palette, &pal_tx);
+            widgets_mgr.poll_providers(&st.config.widgets);
+            if st.config.widgets.visibility.show_disk {
                 let _ = disk_scan_tx.try_send(());
             }
         }
 
         if dirty {
-            let snap = state.lock().unwrap().snapshot();
-            if let Ok(mut line) = serde_json::to_string(&CoreToUi::StateSnapshot { state: snap }) {
-                line.push('\n');
-                if force_snapshot || line != last_sent_snap_json {
-                    ipc.broadcast_raw(&line);
-                    last_sent_snap_json = line;
-                }
-            }
+            send_snapshot(force_snapshot);
         }
 
         // Wait on IPC command channel with bounded timeout so UI clicks react in 0ms
@@ -2427,7 +2434,7 @@ fn run_core_main() -> Result<()> {
     }
 
     info!("Shutting down {APP_NAME} cleanly...");
-    audio_viz.set_enabled(false, viz_tx);
+    audio_viz.set_enabled(false);
     ipc.broadcast(&CoreToUi::Shutdown);
     std::thread::sleep(Duration::from_millis(120));
     ipc_running.store(false, Ordering::SeqCst);

@@ -195,26 +195,29 @@ impl AppIndexer {
 
         let ql = q.to_ascii_lowercase();
         let mut scored: Vec<(i32, &AppEntry)> = Vec::new();
+        let mut normalized = String::new();
 
         for app in self.shortcuts.iter().chain(&self.builtins) {
-            let nl = app.name.to_ascii_lowercase();
-            let cl = app.category.to_ascii_lowercase();
-            let freq_bonus = (self.launch_counts.get(&app.path).copied().unwrap_or(0) as i32) * 15;
-
-            let score = if nl == ql {
-                1000 + freq_bonus
-            } else if nl.starts_with(&ql) {
-                750 + freq_bonus - (nl.len() as i32)
-            } else if nl.contains(&ql) {
-                500 + freq_bonus - (nl.len() as i32)
-            } else if let Some(fuzzy) = fuzzy_subsequence_score(&nl, &ql) {
-                250 + fuzzy + freq_bonus
-            } else if cl.contains(&ql) {
-                120 + freq_bonus
+            normalized.clone_from(&app.name);
+            normalized.make_ascii_lowercase();
+            let score = if normalized == ql {
+                1000
+            } else if normalized.starts_with(&ql) {
+                750 - normalized.len() as i32
+            } else if normalized.contains(&ql) {
+                500 - normalized.len() as i32
+            } else if let Some(fuzzy) = fuzzy_subsequence_score(&normalized, &ql) {
+                250 + fuzzy
             } else {
-                continue;
+                normalized.clone_from(&app.category);
+                normalized.make_ascii_lowercase();
+                if !normalized.contains(&ql) {
+                    continue;
+                }
+                120
             };
-            scored.push((score, app));
+            let freq_bonus = (self.launch_counts.get(&app.path).copied().unwrap_or(0) as i32) * 15;
+            scored.push((score + freq_bonus, app));
         }
 
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
@@ -932,6 +935,10 @@ mod tests {
         assert_eq!(index.search("App", 8).len(), 8);
         assert_eq!(index.search("Editor", 8)[0].path, editor);
         assert_eq!(index.search("Editor", 8)[1].category, "Vendor");
+        assert!(index
+            .search("vEnDoR", 8)
+            .iter()
+            .any(|entry| entry.category == "Vendor"));
         assert_eq!(index.search("qhlp", 8)[0].name, "Quick Help");
         assert_eq!(index.search("zebra", 8)[0].path, paths[3].to_string_lossy());
     }

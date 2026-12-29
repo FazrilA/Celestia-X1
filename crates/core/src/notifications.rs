@@ -17,7 +17,7 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use std::collections::HashMap;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -629,6 +629,7 @@ fn refresh_into(
     }
 
     let mut items = Vec::with_capacity(raw_entries.len());
+    let mut web_images = HashMap::new();
     for (id, created_100ns, aumid, app_name, pkg_family, texts) in raw_entries {
         let parsed = xml_history
             .get_mut(&aumid)
@@ -660,10 +661,15 @@ fn refresh_into(
             reply_action_label,
             actions,
         ) = if let Some(p) = parsed {
-            let logo = resolve_toast_image(&p.logo_src, &aumid, &pkg_family);
-            let hero = resolve_toast_image(&p.hero_src, &aumid, &pkg_family);
-            let inline = resolve_toast_image(&p.inline_src, &aumid, &pkg_family);
-            let img = if !hero.is_empty() { hero } else { inline };
+            let mut resolve =
+                |src: &str| resolve_toast_image(src, &aumid, &pkg_family, &mut web_images);
+            let logo = resolve(&p.logo_src);
+            let hero = resolve(&p.hero_src);
+            let img = if hero.is_empty() {
+                resolve(&p.inline_src)
+            } else {
+                hero
+            };
             (
                 p.launch,
                 p.activation_type,
@@ -966,7 +972,12 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn resolve_toast_image(src: &str, aumid: &str, pkg_family: &str) -> String {
+fn resolve_toast_image(
+    src: &str,
+    aumid: &str,
+    pkg_family: &str,
+    web_images: &mut HashMap<String, String>,
+) -> String {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -1003,7 +1014,7 @@ fn resolve_toast_image(src: &str, aumid: &str, pkg_family: &str) -> String {
                 .join(percent_decode(rel))
         })
     } else if lower.starts_with("http://") || lower.starts_with("https://") {
-        lookup_wpnidm_cached_image(trimmed).map(PathBuf::from)
+        return resolve_web_image(trimmed, web_images, lookup_wpnidm_cached_image);
     } else {
         None
     };
@@ -1014,6 +1025,23 @@ fn resolve_toast_image(src: &str, aumid: &str, pkg_family: &str) -> String {
         }
     }
     String::new()
+}
+
+fn resolve_web_image(
+    url: &str,
+    cache: &mut HashMap<String, String>,
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> String {
+    let valid = |path: &String| Path::new(path).is_absolute() && Path::new(path).is_file();
+    if let Some(path) = cache.get(url).filter(|p| valid(p)) {
+        return path.clone();
+    }
+    // Windows can finish downloading an image during the same notification refresh.
+    let Some(path) = lookup(url).filter(valid) else {
+        return String::new();
+    };
+    cache.insert(url.to_owned(), path.clone());
+    path
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1439,6 +1467,30 @@ fn friendly_aumid_name(aumid: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::is_vscode_identity;
+
+    #[test]
+    fn web_images_retry_misses_and_reuse_only_existing_absolute_files() {
+        let url = "https://example.invalid/icon";
+        let exe = std::env::current_exe().unwrap();
+        let mut cache = std::collections::HashMap::new();
+        for result in [
+            None,
+            Some("relative.png".into()),
+            Some(exe.join("missing").display().to_string()),
+        ] {
+            assert!(super::resolve_web_image(url, &mut cache, |_| result).is_empty());
+            assert!(cache.is_empty());
+        }
+        let path = exe.display().to_string();
+        assert_eq!(
+            super::resolve_web_image(url, &mut cache, |_| Some(path.clone())),
+            path
+        );
+        assert_eq!(
+            super::resolve_toast_image(&format!(" {url} "), "", "", &mut cache),
+            path
+        );
+    }
 
     #[test]
     fn vscode_notification_matches_only_vscode_processes() {

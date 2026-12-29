@@ -59,6 +59,17 @@ test('notification dodges flush along the nearest available axis', () => {
     }
 });
 
+test('avoidance clamps before testing clearance and preserves tie order on a rail', () => {
+    const bounds = { x: 10, y: 20, width: 100, height: 100 };
+    const card = { x: -8, y: 60, width: 20, height: 20 };
+    const panel = { x: 35, y: 60, width: 20, height: 20 };
+    assert.deepEqual({ ...layout.avoid(card, [null, panel], bounds, 5) }, { x: 10, y: 60 });
+    assert.deepEqual({ ...layout.avoid(card, [panel], bounds, 6) }, { x: 10, y: 34 });
+    const rail = { ...bounds, width: card.width };
+    assert.deepEqual({ ...layout.avoid(card, [{ ...card, x: 10 }], rail, 4) }, { x: 10, y: 36 });
+    assert.deepEqual({ ...layout.avoid(card, [rail], rail, 0) }, { x: 10, y: 60, blocked: true });
+});
+
 test('a fully obstructed work area defers the popup until free space returns', () => {
     const bounds = { x: 52, y: 0, width: 440, height: 360 };
     const card = { x: 136, y: 0, width: 356, height: 120 };

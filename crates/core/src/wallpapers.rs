@@ -72,8 +72,7 @@ impl WallpaperManager {
                 self.items.push(p.to_string_lossy().to_string());
             }
         }
-        self.items
-            .sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        self.items.sort_by(|a, b| crate::cmp_ascii_lowercase(a, b));
     }
 
     pub fn set_folder(&mut self, folder: String) {

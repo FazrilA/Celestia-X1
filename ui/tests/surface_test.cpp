@@ -412,7 +412,9 @@ private slots:
     }
 
     void flipTile() {
+        IpcClient core;
         QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("Core", &core);
         engine.loadFromModule("CelestiaUI", "FlipTile");
         QCOMPARE(engine.rootObjects().size(), 1);
         auto tile = engine.rootObjects().first();
@@ -434,10 +436,13 @@ private slots:
         view->setSize({320, 400});
         auto feed = view->findChild<QQuickItem *>("notificationFeed");
         QVERIFY(feed);
+        const auto notice = [](int id) {
+            return QVariantMap{{"id", id}, {"body", ""}, {"logo_path", ""}, {"image_path", ""}};
+        };
         for (QString effect : {"slide", "fade", "scale", "off"}) {
             core.config["notification_dismiss_animation"] = effect;
             emit core.presentationConfigChanged();
-            core.notices = {QVariantMap{{"id", 7}}, QVariantMap{{"id", 8}}};
+            core.notices = {notice(7), notice(8)};
             emit core.notificationsChanged();
             QCOMPARE(feed->property("count").toInt(), 2);
             core.dismissed = 0;

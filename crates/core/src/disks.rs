@@ -163,16 +163,21 @@ mod tests {
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].label, "Fake snapshot");
         assert_eq!(snapshot[0].used_percent, 25);
+        let mut drives = Vec::new();
+        assert!(crate::apply_scan(&mut drives, snapshot.clone()));
+        assert!(!crate::apply_scan(&mut drives, snapshot.clone()));
+        drives[0].label.clear();
+        assert!(crate::apply_scan(&mut drives, snapshot));
+        assert_eq!(drives[0].label, "Fake snapshot");
         assert_eq!(
             entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             worker
         );
         drop(requests);
         release_tx.send(Vec::new()).unwrap();
-        assert!(results
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .is_empty());
+        let empty = results.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(crate::apply_scan(&mut drives, empty));
+        assert!(drives.is_empty());
         assert!(matches!(
             results.recv_timeout(Duration::from_secs(2)),
             Err(mpsc::RecvTimeoutError::Disconnected)

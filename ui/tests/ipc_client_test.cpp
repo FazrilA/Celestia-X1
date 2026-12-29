@@ -3,6 +3,7 @@
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaProperty>
 #include <QSignalSpy>
 #include <QTest>
 #include <QUuid>
@@ -91,6 +92,11 @@ private:
 QJsonObject object(const QByteArray &line) {
     return QJsonDocument::fromJson(line).object();
 }
+
+QMetaMethod notifySignal(const char *property) {
+    const auto &meta = IpcClient::staticMetaObject;
+    return meta.property(meta.indexOfProperty(property)).notifySignal();
+}
 }
 
 class IpcClientTest : public QObject {
@@ -120,6 +126,98 @@ private slots:
         QVERIFY(!client.m_workerThread);
         QVERIFY(!client.connected());
         client.stop();
+    }
+
+    void splitSnapshotsAndBatchedLinesStayInOrder() {
+        const auto name = uniquePipeName();
+        TestPipe server(name);
+        IpcClient client(name, nullptr);
+        QSignalSpy states(&client, &IpcClient::stateChanged);
+        QSignalSpy content(&client, &IpcClient::lyricsContentChanged);
+        QSignalSpy toasts(&client, &IpcClient::toastReceived);
+        client.start();
+        QVERIFY(server.accept());
+        QTRY_VERIFY_WITH_TIMEOUT(client.connected(), 3000);
+        QCOMPARE(object(server.readLine()).value("type").toString(), "hello");
+
+        QByteArray snapshot = "{\"type\":\"state_snapshot\",\"state\":{\"lyrics\":{\"lines\":[{\"text\":\"";
+        const QByteArray text = QByteArray(8191 - snapshot.size(), 'a') + "\xc3\xa9";
+        snapshot += text + "\"}]}}}";
+        QVERIFY(server.writeLine(snapshot + "\r\n\nnot-json\n" + snapshot +
+            "\n{\"type\":\"toast\",\"message\":\"one\"}\n{\"type\":\"toast\",\"message\":\"two\"}"));
+        QTRY_COMPARE_WITH_TIMEOUT(toasts.size(), 2, 3000);
+        QCOMPARE(toasts.at(0).at(1).toString(), QStringLiteral("one"));
+        QCOMPARE(toasts.at(1).at(1).toString(), QStringLiteral("two"));
+        QCOMPARE(states.size(), 2);
+        QCOMPARE(content.size(), 1);
+        QCOMPARE(client.lyricsLines().size(), 1);
+        QCOMPARE(client.lyricsLines().first().toMap().value("text").toString(), QString::fromUtf8(text));
+    }
+
+    void playbackTicksDoNotInvalidateMediaDetails() {
+        IpcClient client(uniquePipeName(), nullptr);
+        QSignalSpy title(&client, notifySignal("mediaTitle"));
+        QSignalSpy cover(&client, notifySignal("mediaThumbnailUrl"));
+        QSignalSpy position(&client, notifySignal("mediaPositionMs"));
+        QSignalSpy sync(&client, &IpcClient::mediaChanged);
+        QVariantMap media{{"has_media", true}, {"title", "Track"}, {"is_playing", true},
+                          {"thumbnail_path", "C:/artwork/cover.png"}, {"duration_ms", 30000}};
+        client.applySnapshot({{"media", media}});
+        QCOMPARE(client.mediaThumbnailUrl(), QStringLiteral("file:///C:/artwork/cover.png"));
+        for (int i = 1; i <= 100; ++i) {
+            media["position_ms"] = i * 100;
+            client.applyMediaLyricsUpdate(media, {});
+        }
+        media["position_ms"] = 500;
+        client.applySnapshot({{"media", media}});
+        client.applyMediaLyricsUpdate(media, {});
+        QCOMPARE(client.mediaPositionMs(), 500);
+        QCOMPARE(position.size(), 102);
+        QCOMPARE(sync.size(), 102);
+        QCOMPARE(title.size(), 1);
+        QCOMPARE(cover.size(), 1);
+
+        media["is_playing"] = false;
+        client.applyMediaLyricsUpdate(media, {});
+        QVERIFY(!client.mediaPlaying());
+        QCOMPARE(sync.size(), 103);
+        media["title"] = "Next";
+        media.remove("thumbnail_path");
+        client.applySnapshot({{"media", media}});
+        QCOMPARE(client.mediaTitle(), QStringLiteral("Next"));
+        QVERIFY(client.mediaThumbnailUrl().isEmpty());
+        QCOMPARE(sync.size(), 104);
+        QCOMPARE(title.size(), 3);
+        QCOMPARE(cover.size(), 3);
+    }
+
+    void trafficAndMetricsInvalidateOnlyTheirOwnBindings() {
+        IpcClient client(uniquePipeName(), nullptr);
+        QSignalSpy cpu(&client, notifySignal("cpuHistory"));
+        QSignalSpy ram(&client, notifySignal("ramHistory"));
+        QSignalSpy traffic(&client, notifySignal("traffic"));
+        QSignalSpy combined(&client, &IpcClient::perfChanged);
+        QVariantMap perf{{"cpu_percent", 25}, {"cpu_history", QVariantList{0.25}},
+                         {"ram_history", QVariantList{0.5}}};
+        QVariantMap rates{{"down_kbps", 0}};
+        client.applySnapshot({{"perf", perf}, {"traffic", rates}});
+        for (int i = 1; i <= 100; ++i) {
+            rates["down_kbps"] = i;
+            client.applyPerfUpdate(perf, rates);
+        }
+        QCOMPARE(combined.size(), 101);
+        QCOMPARE(traffic.size(), 101);
+        QCOMPARE(cpu.size(), 1);
+        QCOMPARE(ram.size(), 1);
+
+        perf["cpu_percent"] = 42;
+        perf["cpu_history"] = QVariantList{0.42};
+        client.applyPerfUpdate(perf, rates);
+        client.applySnapshot({{"perf", perf}, {"traffic", rates}});
+        QCOMPARE(client.cpuPercent(), 42);
+        QCOMPARE(cpu.size(), 2);
+        QCOMPARE(traffic.size(), 101);
+        QCOMPARE(combined.size(), 102);
     }
 
     void nonReadingServerKeepsGuiResponsiveAndQueueBounded() {
