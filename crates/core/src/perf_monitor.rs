@@ -2,6 +2,7 @@
 //! Only samples when the user opens the Performance tab (0% CPU idle when closed).
 
 use celestia_protocol::ipc::{PerfMetrics, TrafficInfo};
+use std::collections::VecDeque;
 use std::time::Instant;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -11,24 +12,7 @@ use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
-fn record(history: &mut [f32], value: f32) {
-    history.rotate_left(1);
-    *history.last_mut().unwrap() = value;
-}
-
-#[test]
-fn rolling_history_reuses_the_protocol_buffer_in_chronological_order() {
-    let mut perf = PerfMetrics::default();
-    let ptr = perf.cpu_history.as_ptr();
-    for i in 0..50 {
-        record(&mut perf.cpu_history, i as f32);
-    }
-    assert_eq!(perf.cpu_history.as_ptr(), ptr);
-    assert_eq!(
-        perf.cpu_history,
-        (26..50).map(|n| n as f32).collect::<Vec<_>>()
-    );
-}
+const HISTORY_LEN: usize = 24;
 
 pub struct PerfMonitor {
     prev_idle: u64,
@@ -39,6 +23,12 @@ pub struct PerfMonitor {
     prev_net_time: Instant,
     session_down_bytes: u64,
     session_up_bytes: u64,
+    peak_down_kbps: f32,
+    peak_up_kbps: f32,
+    down_hist: VecDeque<f32>,
+    up_hist: VecDeque<f32>,
+    cpu_hist: VecDeque<f32>,
+    ram_hist: VecDeque<f32>,
     latest: PerfMetrics,
     latest_traffic: TrafficInfo,
 }
@@ -56,11 +46,15 @@ impl PerfMonitor {
             prev_net_time: Instant::now(),
             session_down_bytes: 0,
             session_up_bytes: 0,
+            peak_down_kbps: 0.0,
+            peak_up_kbps: 0.0,
+            down_hist: VecDeque::from(vec![0.0; HISTORY_LEN]),
+            up_hist: VecDeque::from(vec![0.0; HISTORY_LEN]),
+            cpu_hist: VecDeque::from(vec![0.05; HISTORY_LEN]),
+            ram_hist: VecDeque::from(vec![0.05; HISTORY_LEN]),
             latest: PerfMetrics::default(),
             latest_traffic: TrafficInfo::default(),
         };
-        mon.latest.cpu_history.fill(0.05);
-        mon.latest.ram_history.fill(0.05);
         mon.sample();
         mon
     }
@@ -76,20 +70,19 @@ impl PerfMonitor {
     pub fn reset_traffic_session(&mut self) {
         self.session_down_bytes = 0;
         self.session_up_bytes = 0;
+        self.peak_down_kbps = 0.0;
+        self.peak_up_kbps = 0.0;
+        self.down_hist = VecDeque::from(vec![0.0; HISTORY_LEN]);
+        self.up_hist = VecDeque::from(vec![0.0; HISTORY_LEN]);
         self.latest_traffic = TrafficInfo::default();
     }
 
     /// Fast (<0.2ms) network traffic sampler for the Left Bar Traffic widget & Popout.
     pub fn sample_traffic(&mut self) -> TrafficInfo {
-        self.update_traffic();
-        self.latest_traffic()
-    }
-
-    fn update_traffic(&mut self) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.prev_net_time).as_secs_f64();
         if elapsed < 0.25 {
-            return;
+            return self.latest_traffic.clone();
         }
         let (net_in, net_out) = read_network_octets();
         let d_in = net_in.saturating_sub(self.prev_net_in);
@@ -108,17 +101,38 @@ impl PerfMonitor {
         let down_kbps = ((d_in_safe as f64 / 1024.0 / elapsed) * 10.0).round() as f32 / 10.0;
         let up_kbps = ((d_out_safe as f64 / 1024.0 / elapsed) * 10.0).round() as f32 / 10.0;
 
-        let traffic = &mut self.latest_traffic;
-        traffic.down_kbps = down_kbps;
-        traffic.up_kbps = up_kbps;
-        traffic.peak_down_kbps = traffic.peak_down_kbps.max(down_kbps);
-        traffic.peak_up_kbps = traffic.peak_up_kbps.max(up_kbps);
-        traffic.session_down_mb =
-            ((self.session_down_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() as f32 / 10.0;
-        traffic.session_up_mb =
-            ((self.session_up_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() as f32 / 10.0;
-        record(&mut traffic.down_history, down_kbps);
-        record(&mut traffic.up_history, up_kbps);
+        if down_kbps > self.peak_down_kbps {
+            self.peak_down_kbps = down_kbps;
+        }
+        if up_kbps > self.peak_up_kbps {
+            self.peak_up_kbps = up_kbps;
+        }
+
+        if self.down_hist.len() >= HISTORY_LEN {
+            self.down_hist.pop_front();
+        }
+        self.down_hist.push_back(down_kbps);
+
+        if self.up_hist.len() >= HISTORY_LEN {
+            self.up_hist.pop_front();
+        }
+        self.up_hist.push_back(up_kbps);
+
+        self.latest_traffic = TrafficInfo {
+            down_kbps,
+            up_kbps,
+            peak_down_kbps: self.peak_down_kbps,
+            peak_up_kbps: self.peak_up_kbps,
+            session_down_mb: ((self.session_down_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round()
+                as f32
+                / 10.0,
+            session_up_mb: ((self.session_up_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round()
+                as f32
+                / 10.0,
+            down_history: self.down_hist.iter().copied().collect(),
+            up_history: self.up_hist.iter().copied().collect(),
+        };
+        self.latest_traffic.clone()
     }
 
     pub fn sample(&mut self) -> PerfMetrics {
@@ -144,21 +158,31 @@ impl PerfMonitor {
         let (ram_used_gb, ram_total_gb, ram_pct) = read_memory();
 
         // 3. Network Down / Up KB/s (reuses shared traffic sampler without double-counting!)
-        self.update_traffic();
-        self.latest.cpu_percent = cpu_pct;
-        self.latest.ram_used_gb = ram_used_gb;
-        self.latest.ram_total_gb = ram_total_gb;
-        self.latest.ram_percent = ram_pct;
-        self.latest.net_down_kbps = self.latest_traffic.down_kbps;
-        self.latest.net_up_kbps = self.latest_traffic.up_kbps;
-        record(
-            &mut self.latest.cpu_history,
-            (cpu_pct as f32 / 100.0).clamp(0.04, 1.0),
-        );
-        record(
-            &mut self.latest.ram_history,
-            (ram_pct as f32 / 100.0).clamp(0.04, 1.0),
-        );
+        let traffic = self.sample_traffic();
+
+        // Push sparkline history
+        if self.cpu_hist.len() >= HISTORY_LEN {
+            self.cpu_hist.pop_front();
+        }
+        self.cpu_hist
+            .push_back((cpu_pct as f32 / 100.0).clamp(0.04, 1.0));
+
+        if self.ram_hist.len() >= HISTORY_LEN {
+            self.ram_hist.pop_front();
+        }
+        self.ram_hist
+            .push_back((ram_pct as f32 / 100.0).clamp(0.04, 1.0));
+
+        self.latest = PerfMetrics {
+            cpu_percent: cpu_pct,
+            ram_used_gb,
+            ram_total_gb,
+            ram_percent: ram_pct,
+            net_down_kbps: traffic.down_kbps,
+            net_up_kbps: traffic.up_kbps,
+            cpu_history: self.cpu_hist.iter().copied().collect(),
+            ram_history: self.ram_hist.iter().copied().collect(),
+        };
         self.latest.clone()
     }
 }

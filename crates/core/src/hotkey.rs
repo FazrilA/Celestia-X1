@@ -88,10 +88,11 @@ fn hook_rt() -> &'static HookRuntime {
 }
 
 static HELPER_ACTION_SERVER_STARTED: AtomicBool = AtomicBool::new(false);
+static HELPER_CONFIG_SERVER_STARTED: AtomicBool = AtomicBool::new(false);
 static HELPER_CONNECTED: AtomicBool = AtomicBool::new(false);
 static HELPER_SPAWNED: AtomicBool = AtomicBool::new(false);
 static HELPER_IS_HELPER: AtomicBool = AtomicBool::new(false);
-static HELPER_CONFIG_TX: OnceLock<Sender<String>> = OnceLock::new();
+static HELPER_CONFIG_TX: OnceLock<Mutex<Option<Sender<String>>>> = OnceLock::new();
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -135,22 +136,10 @@ fn helper_config_line() -> String {
 }
 
 fn send_helper_config() {
-    if let Some(tx) = HELPER_CONFIG_TX.get() {
-        let _ = tx.send(helper_config_line());
-    }
-}
-
-fn stream_helper_config(rx: &mpsc::Receiver<String>, mut write: impl FnMut(&str) -> bool) {
-    let mut latest = helper_config_line();
-    loop {
-        while let Ok(line) = rx.try_recv() {
-            latest = line;
-        }
-        if !write(&latest) {
-            break;
-        }
-        let Ok(line) = rx.recv() else { break };
-        latest = line;
+    let line = helper_config_line();
+    let slot = HELPER_CONFIG_TX.get_or_init(|| Mutex::new(None));
+    if let Some(tx) = slot.lock().unwrap().as_ref() {
+        let _ = tx.send(line);
     }
 }
 
@@ -238,8 +227,10 @@ fn ensure_helper_servers(on_trigger: Sender<String>) {
         });
     }
 
-    HELPER_CONFIG_TX.get_or_init(|| {
+    if !HELPER_CONFIG_SERVER_STARTED.swap(true, Ordering::SeqCst) {
         let (cfg_tx, cfg_rx) = mpsc::channel::<String>();
+        let slot = HELPER_CONFIG_TX.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some(cfg_tx);
         thread::spawn(move || {
             let name = to_wide(KEYHOOK_CONFIG_PIPE);
             loop {
@@ -276,15 +267,33 @@ fn ensure_helper_servers(on_trigger: Sender<String>) {
                     thread::sleep(Duration::from_millis(100));
                     continue;
                 }
-                stream_helper_config(&cfg_rx, |line| write_helper_config(handle, line));
+                let mut latest = helper_config_line();
+                while let Ok(line) = cfg_rx.try_recv() {
+                    latest = line;
+                }
+                let mut alive = write_helper_config(handle, &latest);
+                while alive {
+                    match cfg_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(line) => {
+                            latest = line;
+                            while let Ok(newer) = cfg_rx.try_recv() {
+                                latest = newer;
+                            }
+                            alive = write_helper_config(handle, &latest);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            alive = false;
+                        }
+                    }
+                }
                 unsafe {
                     let _ = DisconnectNamedPipe(handle);
                     let _ = CloseHandle(handle);
                 }
             }
         });
-        cfg_tx
-    });
+    }
 }
 
 fn start_scheduled_keyhook() -> bool {
@@ -1132,22 +1141,6 @@ mod tests {
         MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LEFT, VK_MENU, VK_RCONTROL,
         VK_RIGHT, VK_RMENU, VK_SHIFT,
     };
-
-    #[test]
-    fn helper_sends_initial_config_then_latest_until_disconnect() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut sender = Some(tx);
-        let mut received = Vec::new();
-        super::stream_helper_config(&rx, |line| {
-            received.push(line.to_owned());
-            if let Some(tx) = sender.take() {
-                tx.send("first".into()).unwrap();
-                tx.send("latest".into()).unwrap();
-            }
-            true
-        });
-        assert_eq!(received, [super::helper_config_line(), "latest".into()]);
-    }
 
     #[test]
     fn workspace_shortcuts_parse_modifiers_and_keys() {

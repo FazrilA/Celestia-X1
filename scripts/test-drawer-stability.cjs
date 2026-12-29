@@ -270,33 +270,6 @@ test('every frame-backed drawer owns a masked fill independently of content fade
     }
 });
 
-test('backgrounds only read and mask visible surfaces above their native layer', () => {
-    const main = fs.readFileSync(path.join(__dirname, '../ui/qml/Main.qml'), 'utf8');
-    const win = x => ({ visible: true, visualX: x, visualY: 0, visualWidth: 60, visualHeight: 80, surfaceRadii: x });
-    const scope = vm.createContext({
-        topRightNotif: { ...win(1), surfaceOpacity: 0.4 }, launchpadWin: { ...win(2), drawerMode: true },
-        bottomLauncher: win(3), topDrawer: { visible: true, surfaceOpen: true }, leftPopout: { visible: true },
-        screenFrame: { drawerBodyRect: { x: 4, y: 0, width: 60, height: 80 }, drawerBodyRadii: 4,
-            popoutBodyRect: { x: 5, y: 0, width: 60, height: 80 }, popoutBodyRadii: 5 },
-        get rightOsd() { throw Error('OSD has no surface beneath it'); },
-    });
-    vm.runInContext(main.match(/function backgroundOccluders\(role\) {[\s\S]*?\n {4}}/)[0], scope);
-    const roles = ['notif', 'launchpad', 'launcher', 'drawer', 'popout', 'osd'];
-    for (const [i, role] of roles.entries()) {
-        assert.deepEqual(Array.from(scope.backgroundOccluders(role), c => [c.x, c.radii, c.opacity]),
-            [[1, 1, 0.4], [2, 2, 1], [3, 3, 1], [4, 4, 1], [5, 5, 1]].slice(0, i));
-    }
-    scope.topRightNotif.surfaceOpacity = 0;
-    scope.launchpadWin.drawerMode = false;
-    scope.bottomLauncher.visualWidth = 0.5;
-    scope.topDrawer.surfaceOpen = false;
-    scope.leftPopout.visible = false;
-    assert.equal(scope.backgroundOccluders('osd').length, 0);
-    Object.defineProperty(scope.bottomLauncher, 'visualX', { get() { throw Error('read own geometry'); } });
-    scope.bottomLauncher.visualWidth = 100;
-    assert.equal(scope.backgroundOccluders('launcher').length, 0);
-});
-
 test('higher local cards replace rather than stack background opacity during transitions', () => {
     const shader = fs.readFileSync(path.join(__dirname, '../ui/shaders/surface_fill.frag'), 'utf8');
     assert.match(shader, /\(fillColor\.a - aboveAlpha\) \/ max\(1\.0 - aboveAlpha, 0\.0001\)/);

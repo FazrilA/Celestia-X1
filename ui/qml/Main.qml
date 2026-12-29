@@ -61,26 +61,28 @@ QtObject {
     }
 
     function backgroundOccluders(role) {
-        const out = []
-        function add(win, opacity, rect, radii) {
-            if (!win?.visible || !(opacity > 0)) return
-            const w = rect ? rect.width : win.visualWidth
-            const h = rect ? rect.height : win.visualHeight
-            if (w > 0.5 && h > 0.5)
-                out.push({x: rect ? rect.x : win.visualX, y: rect ? rect.y : win.visualY,
-                    width: w, height: h, radii: rect ? radii : win.surfaceRadii, opacity: opacity})
+        if (!screenFrame) return []
+        // Match WinSurface's front-to-back native band, not the most recently opened window.
+        const cards = [
+            ["notif", topRightNotif, {x: topRightNotif?.visualX, y: topRightNotif?.visualY,
+                width: topRightNotif?.visualWidth, height: topRightNotif?.visualHeight}, topRightNotif?.surfaceRadii, topRightNotif?.surfaceOpacity],
+            ["launchpad", launchpadWin, {x: launchpadWin?.visualX, y: launchpadWin?.visualY,
+                width: launchpadWin?.visualWidth, height: launchpadWin?.visualHeight}, launchpadWin?.surfaceRadii, launchpadWin?.drawerMode ? 1 : 0],
+            ["launcher", bottomLauncher, {x: bottomLauncher?.visualX, y: bottomLauncher?.visualY,
+                width: bottomLauncher?.visualWidth, height: bottomLauncher?.visualHeight}, bottomLauncher?.surfaceRadii, 1],
+            ["drawer", topDrawer, screenFrame.drawerBodyRect, screenFrame.drawerBodyRadii, topDrawer?.surfaceOpen ? 1 : 0],
+            ["popout", leftPopout, screenFrame.popoutBodyRect, screenFrame.popoutBodyRadii, 1],
+            ["osd", rightOsd, {x: rightOsd?.visualX, y: rightOsd?.visualY,
+                width: rightOsd?.visualWidth, height: rightOsd?.visualHeight}, rightOsd?.surfaceRadii, 1]
+        ]
+        let out = []
+        for (const card of cards) {
+            if (card[0] === role) break
+            const rect = card[2]
+            if (card[1]?.visible && card[4] > 0 && rect.width > 0.5 && rect.height > 0.5)
+                out.push({x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                    radii: card[3], opacity: card[4]})
         }
-        // Read only surfaces above this one in WinSurface's native band.
-        if (!screenFrame || role === "notif") return out
-        add(topRightNotif, topRightNotif?.surfaceOpacity)
-        if (role === "launchpad") return out
-        if (launchpadWin?.drawerMode) add(launchpadWin, 1)
-        if (role === "launcher") return out
-        add(bottomLauncher, 1)
-        if (role === "drawer") return out
-        if (topDrawer?.surfaceOpen) add(topDrawer, 1, screenFrame.drawerBodyRect, screenFrame.drawerBodyRadii)
-        if (role === "popout") return out
-        if (leftPopout?.visible) add(leftPopout, 1, screenFrame.popoutBodyRect, screenFrame.popoutBodyRadii)
         return out
     }
 

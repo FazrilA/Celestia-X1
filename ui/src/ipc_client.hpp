@@ -81,22 +81,22 @@ class IpcClient : public QObject {
     Q_PROPERTY(bool networkConnected READ networkConnected NOTIFY stateChanged)
     Q_PROPERTY(QString networkLabel READ networkLabel NOTIFY stateChanged)
     Q_PROPERTY(QString networkType READ networkType NOTIFY stateChanged)
-    Q_PROPERTY(bool hasMedia READ hasMedia NOTIFY mediaDetailsChanged)
-    Q_PROPERTY(QString mediaTitle READ mediaTitle NOTIFY mediaDetailsChanged)
-    Q_PROPERTY(QString mediaArtist READ mediaArtist NOTIFY mediaDetailsChanged)
-    Q_PROPERTY(QString mediaApp READ mediaApp NOTIFY mediaDetailsChanged)
-    Q_PROPERTY(bool mediaPlaying READ mediaPlaying NOTIFY mediaDetailsChanged)
-    Q_PROPERTY(QString mediaThumbnailUrl READ mediaThumbnailUrl NOTIFY mediaDetailsChanged)
+    Q_PROPERTY(bool hasMedia READ hasMedia NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaTitle READ mediaTitle NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaArtist READ mediaArtist NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaApp READ mediaApp NOTIFY mediaChanged)
+    Q_PROPERTY(bool mediaPlaying READ mediaPlaying NOTIFY mediaChanged)
+    Q_PROPERTY(QString mediaThumbnailUrl READ mediaThumbnailUrl NOTIFY mediaChanged)
     Q_PROPERTY(qint64 mediaPositionMs READ mediaPositionMs NOTIFY mediaChanged)
-    Q_PROPERTY(qint64 mediaDurationMs READ mediaDurationMs NOTIFY mediaDetailsChanged)
-    Q_PROPERTY(int cpuPercent READ cpuPercent NOTIFY metricsChanged)
-    Q_PROPERTY(double ramUsedGb READ ramUsedGb NOTIFY metricsChanged)
-    Q_PROPERTY(double ramTotalGb READ ramTotalGb NOTIFY metricsChanged)
-    Q_PROPERTY(int ramPercent READ ramPercent NOTIFY metricsChanged)
-    Q_PROPERTY(double netDownKbps READ netDownKbps NOTIFY metricsChanged)
-    Q_PROPERTY(double netUpKbps READ netUpKbps NOTIFY metricsChanged)
-    Q_PROPERTY(QVariantList cpuHistory READ cpuHistory NOTIFY metricsChanged)
-    Q_PROPERTY(QVariantList ramHistory READ ramHistory NOTIFY metricsChanged)
+    Q_PROPERTY(qint64 mediaDurationMs READ mediaDurationMs NOTIFY mediaChanged)
+    Q_PROPERTY(int cpuPercent READ cpuPercent NOTIFY perfChanged)
+    Q_PROPERTY(double ramUsedGb READ ramUsedGb NOTIFY perfChanged)
+    Q_PROPERTY(double ramTotalGb READ ramTotalGb NOTIFY perfChanged)
+    Q_PROPERTY(int ramPercent READ ramPercent NOTIFY perfChanged)
+    Q_PROPERTY(double netDownKbps READ netDownKbps NOTIFY perfChanged)
+    Q_PROPERTY(double netUpKbps READ netUpKbps NOTIFY perfChanged)
+    Q_PROPERTY(QVariantList cpuHistory READ cpuHistory NOTIFY perfChanged)
+    Q_PROPERTY(QVariantList ramHistory READ ramHistory NOTIFY perfChanged)
     Q_PROPERTY(int brightnessPercent READ brightnessPercent NOTIFY stateChanged)
     Q_PROPERTY(bool brightnessSupported READ brightnessSupported NOTIFY stateChanged)
     Q_PROPERTY(bool dndEnabled READ dndEnabled NOTIFY stateChanged)
@@ -178,7 +178,7 @@ class IpcClient : public QObject {
     Q_PROPERTY(QVariantMap crypto READ crypto NOTIFY cryptoChanged)
     Q_PROPERTY(QVariantList disks READ disks NOTIFY stateChanged)
     Q_PROPERTY(QString primaryDiskDrive READ primaryDiskDrive NOTIFY stateChanged)
-    Q_PROPERTY(QVariantMap traffic READ traffic NOTIFY trafficChanged)
+    Q_PROPERTY(QVariantMap traffic READ traffic NOTIFY perfChanged)
     Q_PROPERTY(QVariantList launcherResults READ launcherResults NOTIFY launcherResultsChanged)
     Q_PROPERTY(QVariantList spectrumBars READ spectrumBars NOTIFY spectrumChanged)
     Q_PROPERTY(QString lastToast READ lastToast NOTIFY toastReceived)
@@ -513,7 +513,6 @@ signals:
     void runningWindowsChanged();
     void trayAppsChanged();
     void cryptoChanged();
-    void mediaDetailsChanged();
     void mediaChanged();
     void lyricsProgressChanged();
     void lyricsContentChanged();
@@ -525,8 +524,6 @@ signals:
     void widgetDataMapChanged();
     void barLayoutChanged();
     void clockChanged();
-    void metricsChanged();
-    void trafficChanged();
     void perfChanged();
     void osdTriggered(const QString &kind, int value, bool muted, const QString &label);
     void spectrumChanged();
@@ -542,8 +539,6 @@ private:
     // Success means accepted by this connection's queue, not acknowledged by Core.
     bool sendJsonLine(const QByteArray &jsonLine);
     void sendAppCommand(const QJsonObject &command);
-    enum class MediaChange { None, Position, Details };
-    MediaChange updateMedia(const QVariantMap &media);
     void applySnapshot(const QVariantMap &stateMap);
     void applyMediaLyricsUpdate(const QVariantMap &mediaMap, const QVariantMap &lyricsMap);
     void applyPerfUpdate(const QVariantMap &perfMap, const QVariantMap &trafficMap);
@@ -632,7 +627,6 @@ private:
     QString m_mediaArtist;
     QString m_mediaApp;
     bool m_mediaPlaying{false};
-    QString m_mediaThumbnailPath;
     QString m_mediaThumbnailUrl;
     qint64 m_mediaPositionMs{0};
     qint64 m_mediaDurationMs{0};

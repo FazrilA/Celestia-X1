@@ -2,8 +2,6 @@ use crate::config::{
     HotkeysConfig, LyricsConfig, ShellConfig, ShellMode, VisualizerConfig, WallpaperConfig,
 };
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaletteTokens {
@@ -90,7 +88,7 @@ pub struct MediaInfo {
     pub duration_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LyricWordItem {
     pub start_ms: u64,
     pub end_ms: u64,
@@ -101,7 +99,7 @@ pub struct LyricWordItem {
     pub end_utf16: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LyricLineItem {
     pub time_ms: u64,
     pub text: String,
@@ -134,24 +132,24 @@ pub struct LyricsInfo {
     pub cache_entries_count: u32,
     pub status_note: String,
     pub available_sources: Vec<LyricSourceItem>,
-    pub lines: Arc<[LyricLineItem]>,
+    pub lines: Vec<LyricLineItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct LyricsProgress<'a> {
-    pub current_line: Cow<'a, str>,
-    pub next_line: Cow<'a, str>,
+pub struct LyricsProgress {
+    pub current_line: String,
+    pub next_line: String,
     pub active_index: i32,
     pub line_progress: f32,
     pub line_start_ms: u64,
     pub line_end_ms: u64,
 }
 
-impl<'a> From<&'a LyricsInfo> for LyricsProgress<'a> {
-    fn from(info: &'a LyricsInfo) -> Self {
+impl From<&LyricsInfo> for LyricsProgress {
+    fn from(info: &LyricsInfo) -> Self {
         Self {
-            current_line: Cow::Borrowed(&info.current_line),
-            next_line: Cow::Borrowed(&info.next_line),
+            current_line: info.current_line.clone(),
+            next_line: info.next_line.clone(),
             active_index: info.active_index,
             line_progress: info.line_progress,
             line_start_ms: info.line_start_ms,
@@ -238,7 +236,7 @@ pub struct CryptoInfo {
     pub chart_volumes: Vec<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskDriveItem {
     pub letter: String,
     pub label: String,
@@ -499,7 +497,7 @@ pub struct AppEntry {
     pub file_size: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunningAudioApp {
     pub pid: u32,
     pub exe_name: String,
@@ -531,10 +529,9 @@ pub struct DesktopWidgetState {
     pub reload_seq: u64,
 }
 
-/// Core borrows live data for serialization; deserialized snapshots own their data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShellStateSnapshot<'a> {
-    pub version: Cow<'a, str>,
+pub struct ShellStateSnapshot {
+    pub version: String,
     pub core_pid: u32,
     pub watchdog_active: bool,
     pub taskbar_hidden: bool,
@@ -547,56 +544,56 @@ pub struct ShellStateSnapshot<'a> {
     pub gaming_mode_active: bool,
     #[serde(default)]
     pub everything_available: bool,
-    pub virtual_desktop_backend: Cow<'a, str>,
+    pub virtual_desktop_backend: String,
     pub time_hm: String,
     pub time_sec: String,
     pub date_short: String,
     pub date_full: String,
     pub active_window_title: String,
-    pub config_warning: Option<Cow<'a, str>>,
-    pub config: Cow<'a, ShellConfig>,
-    pub palette: Cow<'a, PaletteTokens>,
-    pub system: Cow<'a, SystemTelemetry>,
-    pub media: Cow<'a, MediaInfo>,
-    pub lyrics: Cow<'a, LyricsInfo>,
-    pub perf: Cow<'a, PerfMetrics>,
-    pub controls: Cow<'a, ControlCenterState>,
-    pub notifications: Cow<'a, [NotificationItem]>,
+    pub config_warning: Option<String>,
+    pub config: ShellConfig,
+    pub palette: PaletteTokens,
+    pub system: SystemTelemetry,
+    pub media: MediaInfo,
+    pub lyrics: LyricsInfo,
+    pub perf: PerfMetrics,
+    pub controls: ControlCenterState,
+    pub notifications: Vec<NotificationItem>,
     pub notifications_access_allowed: bool,
-    pub launchpad_apps: Cow<'a, [LaunchpadAppItem]>,
-    pub hotkey_statuses: Cow<'a, [HotkeyStatusItem]>,
-    pub wallpapers: Cow<'a, WallpaperState>,
-    pub calendar_events: Cow<'a, [CalendarEventItem]>,
-    pub running_audio_apps: Cow<'a, [RunningAudioApp]>,
-    pub running_windows: Cow<'a, [RunningWindowItem]>,
-    pub tray_apps: Cow<'a, [TrayAppItem]>,
-    pub weather: Cow<'a, WeatherInfo>,
-    pub crypto: Cow<'a, CryptoInfo>,
-    pub disks: Cow<'a, [DiskDriveItem]>,
-    pub traffic: Cow<'a, TrafficInfo>,
+    pub launchpad_apps: Vec<LaunchpadAppItem>,
+    pub hotkey_statuses: Vec<HotkeyStatusItem>,
+    pub wallpapers: WallpaperState,
+    pub calendar_events: Vec<CalendarEventItem>,
+    pub running_audio_apps: Vec<RunningAudioApp>,
+    pub running_windows: Vec<RunningWindowItem>,
+    pub tray_apps: Vec<TrayAppItem>,
+    pub weather: WeatherInfo,
+    pub crypto: CryptoInfo,
+    pub disks: Vec<DiskDriveItem>,
+    pub traffic: TrafficInfo,
     pub smart_clock_x_norm: f32,
     pub smart_clock_y_norm: f32,
     pub smart_clock_on_light: bool,
     pub widgets_edit_mode: bool,
-    pub widgets_dir: Cow<'a, str>,
-    pub desktop_widgets: Cow<'a, [DesktopWidgetState]>,
-    pub desktops: Cow<'a, [VirtualDesktopItem]>,
+    pub widgets_dir: String,
+    pub desktop_widgets: Vec<DesktopWidgetState>,
+    pub desktops: Vec<VirtualDesktopItem>,
 }
 
 /// Messages sent from `celestia-core` to `celestia-ui` (NDJSON).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum CoreToUi<'a> {
+pub enum CoreToUi {
     StateSnapshot {
-        state: ShellStateSnapshot<'a>,
+        state: ShellStateSnapshot,
     },
     MediaLyricsUpdate {
-        media: Cow<'a, MediaInfo>,
-        lyrics: LyricsProgress<'a>,
+        media: MediaInfo,
+        lyrics: LyricsProgress,
     },
     PerfUpdate {
-        perf: Cow<'a, PerfMetrics>,
-        traffic: Cow<'a, TrafficInfo>,
+        perf: PerfMetrics,
+        traffic: TrafficInfo,
     },
     ToggleLauncher,
     TriggerShortcut {
@@ -613,7 +610,7 @@ pub enum CoreToUi<'a> {
         label: String,
     },
     AudioSpectrum {
-        bars: Cow<'a, [f32]>,
+        bars: Vec<f32>,
     },
     Toast {
         level: String,

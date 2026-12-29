@@ -65,19 +65,17 @@ function avoid(rect, obstacles, bounds, gap) {
     const maxY = Math.max(bounds.y, bounds.y + bounds.height - rect.height)
     function clampX(x) { return Math.max(bounds.x, Math.min(maxX, x)) }
     function clampY(y) { return Math.max(bounds.y, Math.min(maxY, y)) }
-    let best = {x: clampX(rect.x), y: clampY(rect.y)}
-    if (!obstacles || !obstacles.length) return best
-    const fixedX = maxX === bounds.x, fixedY = maxY === bounds.y
-    let xs = fixedX ? [best.x] : [best.x, bounds.x, maxX]
-    let ys = fixedY ? [best.y] : [best.y, bounds.y, maxY]
+    let xs = [clampX(rect.x), bounds.x, maxX]
+    let ys = [clampY(rect.y), bounds.y, maxY]
     let valid = []
-    for (let i = 0; i < obstacles.length; i++) {
+    for (let i = 0; i < (obstacles || []).length; i++) {
         const o = obstacles[i]
         if (!o || o.width <= 0 || o.height <= 0) continue
         valid.push(o)
-        if (!fixedX) xs.push(clampX(o.x - rect.width - gap), clampX(o.x + o.width + gap))
-        if (!fixedY) ys.push(clampY(o.y - rect.height - gap), clampY(o.y + o.height + gap))
+        xs.push(clampX(o.x - rect.width - gap), clampX(o.x + o.width + gap))
+        ys.push(clampY(o.y - rect.height - gap), clampY(o.y + o.height + gap))
     }
+    let best = {x: xs[0], y: ys[0]}
     let leastOverlap = Infinity
     let bestDistance = Infinity
     for (let xi = 0; xi < xs.length; xi++) {
@@ -89,9 +87,6 @@ function avoid(rect, obstacles, bounds, gap) {
                 overlap += Math.max(0, Math.min(x + rect.width + gap, o.x + o.width) - Math.max(x - gap, o.x))
                          * Math.max(0, Math.min(y + rect.height + gap, o.y + o.height) - Math.max(y - gap, o.y))
             }
-            // Only the clamped anchor is guaranteed to be the nearest possible point.
-            if (xi === 0 && yi === 0 && overlap === 0) return best
-            if (overlap > leastOverlap) continue
             const distance = Math.pow(x - rect.x, 2) + Math.pow(y - rect.y, 2)
             if (overlap < leastOverlap || (overlap === leastOverlap && distance < bestDistance)) {
                 leastOverlap = overlap

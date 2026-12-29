@@ -6,7 +6,6 @@ use celestia_protocol::ipc::{
     TrafficInfo, TrayAppItem, VirtualDesktopItem, WallpaperState, WeatherInfo,
 };
 use chrono::Local;
-use std::borrow::Cow;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
 
 pub struct CoreState {
@@ -140,10 +139,10 @@ impl CoreState {
         self.config.mode = mode;
     }
 
-    pub fn snapshot(&self) -> ShellStateSnapshot<'_> {
+    pub fn snapshot(&self) -> ShellStateSnapshot {
         let now = Local::now();
         ShellStateSnapshot {
-            version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
+            version: env!("CARGO_PKG_VERSION").to_string(),
             core_pid: std::process::id(),
             watchdog_active: self.watchdog_active,
             taskbar_hidden: self.taskbar_hidden,
@@ -152,7 +151,7 @@ impl CoreState {
             autostart_enabled: self.autostart_enabled,
             gaming_mode_active: self.gaming_mode_active,
             everything_available: self.everything_available,
-            virtual_desktop_backend: Cow::Borrowed(&self.virtual_desktop_backend),
+            virtual_desktop_backend: self.virtual_desktop_backend.clone(),
             time_hm: now.format("%H:%M").to_string(),
             // Clock seconds are ticked locally in celestia-ui (0 bytes/sec IPC!).
             // Keeping time_sec stable in Core snapshots prevents 28 KB/s idle JSON serialization.
@@ -160,37 +159,37 @@ impl CoreState {
             date_short: now.format("%a, %d %b").to_string(),
             date_full: now.format("%A, %d %B %Y").to_string(),
             active_window_title: foreground_window_title(),
-            config_warning: self.config_warning.as_deref().map(Cow::Borrowed),
-            config: Cow::Borrowed(&self.config),
-            palette: Cow::Borrowed(&self.palette),
-            system: Cow::Borrowed(&self.system),
-            media: Cow::Borrowed(&self.media),
-            lyrics: Cow::Borrowed(&self.lyrics),
-            perf: Cow::Borrowed(&self.perf),
-            controls: Cow::Borrowed(&self.controls),
-            notifications: Cow::Borrowed(&self.notifications),
+            config_warning: self.config_warning.clone(),
+            config: self.config.clone(),
+            palette: self.palette.clone(),
+            system: self.system.clone(),
+            media: self.media.clone(),
+            lyrics: self.lyrics.clone(),
+            perf: self.perf.clone(),
+            controls: self.controls.clone(),
+            notifications: self.notifications.clone(),
             notifications_access_allowed: self.notifications_access_allowed,
-            launchpad_apps: Cow::Borrowed(&self.launchpad_apps),
-            hotkey_statuses: Cow::Borrowed(&self.hotkey_statuses),
-            wallpapers: Cow::Borrowed(&self.wallpapers),
-            calendar_events: Cow::Borrowed(&self.calendar_events),
-            running_audio_apps: Cow::Borrowed(&self.running_audio_apps),
+            launchpad_apps: self.launchpad_apps.clone(),
+            hotkey_statuses: self.hotkey_statuses.clone(),
+            wallpapers: self.wallpapers.clone(),
+            calendar_events: self.calendar_events.clone(),
+            running_audio_apps: self.running_audio_apps.clone(),
             running_windows: crate::running_apps::ordered_windows(
                 &self.running_windows,
                 &self.config.widgets.running_app_order,
             ),
-            tray_apps: Cow::Borrowed(&self.tray_apps),
-            weather: Cow::Borrowed(&self.weather),
-            crypto: Cow::Borrowed(&self.crypto),
-            disks: Cow::Borrowed(&self.disks),
-            traffic: Cow::Borrowed(&self.traffic),
+            tray_apps: self.tray_apps.clone(),
+            weather: self.weather.clone(),
+            crypto: self.crypto.clone(),
+            disks: self.disks.clone(),
+            traffic: self.traffic.clone(),
             smart_clock_x_norm: self.smart_clock_x_norm,
             smart_clock_y_norm: self.smart_clock_y_norm,
             smart_clock_on_light: self.smart_clock_on_light,
             widgets_edit_mode: self.widgets_edit_mode,
-            widgets_dir: Cow::Borrowed(&self.widgets_dir),
-            desktop_widgets: Cow::Borrowed(&self.desktop_widgets),
-            desktops: Cow::Borrowed(&self.desktops),
+            widgets_dir: self.widgets_dir.clone(),
+            desktop_widgets: self.desktop_widgets.clone(),
+            desktops: self.desktops.clone(),
         }
     }
 }

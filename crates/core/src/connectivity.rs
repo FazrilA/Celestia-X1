@@ -776,7 +776,11 @@ fn enumerate_wifi_networks() -> Result<(String, Vec<WifiNetworkItem>), String> {
                 .cmp(&a.connected)
                 .then_with(|| b.has_profile.cmp(&a.has_profile))
                 .then_with(|| b.signal_percent.cmp(&a.signal_percent))
-                .then_with(|| crate::cmp_ascii_lowercase(&a.ssid, &b.ssid))
+                .then_with(|| {
+                    a.ssid
+                        .to_ascii_lowercase()
+                        .cmp(&b.ssid.to_ascii_lowercase())
+                })
         });
         Ok((connected_ssid, list))
     })
@@ -1357,16 +1361,8 @@ fn enumerate_bluetooth_devices(cache: &mut BluetoothCache) -> Vec<BluetoothDevic
         cache.batteries.clear();
         cache.battery_time = Some(Instant::now());
     }
-    // BLE-only inventories need SetupAPI only to refresh connected devices' batteries.
-    let audio = if classic_count > 0 {
-        let containers = bluetooth_containers(&devices, refresh.then_some(&mut *cache));
-        audio_filters(&containers)
-    } else {
-        if refresh && !cache.connected.is_empty() {
-            bluetooth_containers(&devices, Some(cache));
-        }
-        Vec::new()
-    };
+    let containers = bluetooth_containers(&devices, refresh.then_some(&mut *cache));
+    let audio = audio_filters(&containers);
     for (index, device) in devices.iter_mut().enumerate() {
         device.battery_percent = cache.batteries.get(&device.address).copied().flatten();
         device.can_toggle = index < classic_count
@@ -1387,9 +1383,11 @@ fn enumerate_bluetooth_devices(cache: &mut BluetoothCache) -> Vec<BluetoothDevic
         devices.extend(nearby.iter().cloned());
     }
     devices.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| crate::cmp_ascii_lowercase(&a.name, &b.name))
+        b.connected.cmp(&a.connected).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     devices
 }

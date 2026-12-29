@@ -1,7 +1,6 @@
 //! Stable taskbar enumeration and popup-aware native activation.
 
 use celestia_protocol::ipc::RunningWindowItem;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -287,21 +286,13 @@ pub(crate) fn process_identity_for_pid(pid: u32) -> Option<(String, String, u64)
     info
 }
 
-pub fn ordered_windows<'a>(
-    items: &'a [RunningWindowItem],
-    saved: &[String],
-) -> Cow<'a, [RunningWindowItem]> {
-    if saved.is_empty() || items.len() < 2 {
-        return Cow::Borrowed(items);
-    }
-    let ranks: HashMap<_, _> = saved.iter().enumerate().map(|(i, key)| (key, i)).collect();
-    let rank = |w: &RunningWindowItem| ranks.get(&w.group_key).copied().unwrap_or(usize::MAX);
-    if items.is_sorted_by_key(rank) {
-        return Cow::Borrowed(items);
-    }
+pub fn ordered_windows(items: &[RunningWindowItem], saved: &[String]) -> Vec<RunningWindowItem> {
     let mut result = items.to_vec();
-    result.sort_by_key(rank);
-    Cow::Owned(result)
+    if !saved.is_empty() {
+        let ranks: HashMap<_, _> = saved.iter().enumerate().map(|(i, key)| (key, i)).collect();
+        result.sort_by_key(|w| ranks.get(&w.group_key).copied().unwrap_or(usize::MAX));
+    }
+    result
 }
 
 pub fn move_group(
@@ -1311,14 +1302,6 @@ pub(crate) mod tests {
         let sorted = super::ordered_windows(&reopened, &saved);
         let handles: Vec<_> = sorted.iter().map(|w| w.hwnd).collect();
         assert_eq!(handles, [10, 7, 9, 8]);
-        assert_eq!(
-            super::ordered_windows(&reopened, &[]).as_ptr(),
-            reopened.as_ptr()
-        );
-        assert_eq!(
-            super::ordered_windows(&sorted, &saved).as_ptr(),
-            sorted.as_ptr()
-        );
         let remaining = &reopened[..3];
         assert!(super::move_group(remaining, &saved, "b", "c").is_none());
         assert_eq!(

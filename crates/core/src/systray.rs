@@ -823,7 +823,10 @@ impl SysTrayMonitor {
                 (Some(ia), Some(ib)) => ia.cmp(&ib),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => crate::cmp_ascii_lowercase(&a.name, &b.name),
+                (None, None) => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
             }
         });
         out

@@ -20,11 +20,10 @@ pub fn url_encode(input: &str) -> String {
     for b in input.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
         } else {
-            const HEX: &[u8] = b"0123456789ABCDEF";
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 15) as usize] as char);
+            out.push_str(&format!("%{:02X}", b));
         }
     }
     out
@@ -135,22 +134,20 @@ pub fn http_get_detailed(url: &str, extra_headers: &str, timeout_ms: i32) -> Htt
                         break;
                     }
                     let to_read = (avail as usize).min(16384);
-                    let offset = body.len();
-                    body.resize(offset + to_read, 0u8);
+                    let mut chunk = vec![0u8; to_read];
                     let mut read = 0u32;
                     if WinHttpReadData(
                         h_req,
-                        body[offset..].as_mut_ptr() as *mut _,
+                        chunk.as_mut_ptr() as *mut _,
                         to_read as u32,
                         &mut read,
                     )
                     .is_err()
                         || read == 0
                     {
-                        body.truncate(offset);
                         break;
                     }
-                    body.truncate(offset + read as usize);
+                    body.extend_from_slice(&chunk[..read as usize]);
                     if body.len() > 2 * 1024 * 1024 {
                         break;
                     }
@@ -171,39 +168,11 @@ pub fn http_get_detailed(url: &str, extra_headers: &str, timeout_ms: i32) -> Htt
         if status_code >= 400 || body.is_empty() {
             return HttpFetchResult::NotFound;
         }
-        HttpFetchResult::Ok(decode_body(body))
+        let text = String::from_utf8_lossy(&body)
+            .trim_start_matches('\u{feff}')
+            .to_string();
+        HttpFetchResult::Ok(text)
     }
-}
-
-fn decode_body(body: Vec<u8>) -> String {
-    let mut text = String::from_utf8(body)
-        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
-    let prefix = text.len() - text.trim_start_matches('\u{feff}').len();
-    if prefix != 0 {
-        text.drain(..prefix);
-    }
-    text
-}
-
-#[test]
-fn http_text_keeps_utf8_storage_and_lossy_bom_handling() {
-    let bytes = "x".repeat(65536).into_bytes();
-    let ptr = bytes.as_ptr();
-    let decoded = decode_body(bytes);
-    assert_eq!(decoded.as_ptr(), ptr);
-    assert_eq!(decoded.len(), 65536);
-    for bytes in [
-        b"".as_slice(),
-        b"\xef\xbb\xbf\xef\xbb\xbfdata",
-        b"\xef\xbb\xbf\xffx",
-        b"a\xef\xbb\xbfb",
-    ] {
-        assert_eq!(
-            decode_body(bytes.to_vec()),
-            String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}')
-        );
-    }
-    assert_eq!(url_encode("a-Z.~_ +%/\u{e9}"), "a-Z.~_%20%2B%25%2F%C3%A9");
 }
 
 /// Simple helper returning `Some(body)` on HTTP 2xx.

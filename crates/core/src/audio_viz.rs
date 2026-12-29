@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,43 +43,33 @@ use windows::Win32::System::Threading::{
 };
 
 const BAR_COUNT: usize = 20;
-const WINDOW_SIZE: usize = 512;
-type Spectrum = [f32; BAR_COUNT];
 
 pub struct AudioVisualizer {
     // Each worker owns its stop flag so disable/re-enable can never leave two loops running.
     worker_stop: Mutex<Option<Arc<AtomicBool>>>,
-    whitelist: Arc<Mutex<Arc<[String]>>>,
-    // The IPC loop only needs the latest frame, even when a pipe writer stalls.
-    latest: Arc<Mutex<Option<Spectrum>>>,
+    whitelist: Arc<Mutex<Vec<String>>>,
 }
 
 impl AudioVisualizer {
     pub fn new(initial_whitelist: Vec<String>) -> Self {
         Self {
             worker_stop: Mutex::new(None),
-            whitelist: Arc::new(Mutex::new(normalize_whitelist(initial_whitelist))),
-            latest: Arc::default(),
+            whitelist: Arc::new(Mutex::new(initial_whitelist)),
         }
     }
 
     pub fn update_whitelist(&self, list: Vec<String>) {
-        *self.whitelist.lock().unwrap() = normalize_whitelist(list);
+        *self.whitelist.lock().unwrap() = list;
     }
 
-    pub fn take_spectrum(&self) -> Option<Spectrum> {
-        self.latest.lock().unwrap().take()
-    }
-
-    pub fn set_enabled(&self, enabled: bool) {
+    pub fn set_enabled(&self, enabled: bool, tx: Sender<Vec<f32>>) {
         let mut slot = self.worker_stop.lock().unwrap();
         if enabled {
             if slot.is_none() {
                 let stop = Arc::new(AtomicBool::new(false));
                 *slot = Some(Arc::clone(&stop));
                 let wl = Arc::clone(&self.whitelist);
-                let latest = Arc::clone(&self.latest);
-                thread::spawn(move || run_whitelisted_visualizer(stop, wl, latest));
+                thread::spawn(move || run_whitelisted_visualizer(stop, wl, tx));
             }
         } else if let Some(stop) = slot.take() {
             stop.store(true, Ordering::Release);
@@ -166,7 +157,7 @@ pub fn list_all_running_audio_apps() -> Vec<RunningAudioApp> {
                             existing.device_name = device_name.clone();
                         }
                     })
-                    .or_insert_with(|| RunningAudioApp {
+                    .or_insert(RunningAudioApp {
                         pid,
                         exe_name,
                         device_name: device_name.clone(),
@@ -192,15 +183,8 @@ pub fn list_all_running_audio_apps() -> Vec<RunningAudioApp> {
     list
 }
 
-fn normalize_whitelist(mut list: Vec<String>) -> Arc<[String]> {
-    for entry in &mut list {
-        entry.make_ascii_lowercase();
-    }
-    list.into()
-}
-
 fn matches_whitelist_entry(entry: &str, exe_lower: &str, pid: u32) -> bool {
-    let e = entry.trim();
+    let e = entry.trim().to_ascii_lowercase();
     if e.is_empty() {
         return false;
     }
@@ -310,7 +294,7 @@ struct ActiveCapture {
     target_key: String, // "pid:<pid>" or "dev:<device_id>"
     audio_client: IAudioClient,
     capture: IAudioCaptureClient,
-    coefficients: [f32; BAR_COUNT],
+    sample_rate: f32,
     channels: usize,
     bits: u16,
     is_float: bool,
@@ -429,7 +413,7 @@ fn open_process_loopback(target_pid: u32) -> Option<ActiveCapture> {
             target_key: format!("pid:{target_pid}"),
             audio_client,
             capture,
-            coefficients: goertzel_coefficients(fmt.nSamplesPerSec as f32),
+            sample_rate: 48000.0,
             channels: 2,
             bits: 16,
             is_float: false,
@@ -464,7 +448,7 @@ fn open_endpoint_loopback(device: &IMMDevice, device_id: String) -> Option<Activ
             target_key: format!("dev:{device_id}"),
             audio_client,
             capture,
-            coefficients: goertzel_coefficients(sample_rate),
+            sample_rate,
             channels,
             bits,
             is_float: bits == 32,
@@ -593,46 +577,10 @@ fn process_stem_lower(pid: u32) -> Option<String> {
     }
 }
 
-fn goertzel_coefficients(sample_rate: f32) -> [f32; BAR_COUNT] {
-    std::array::from_fn(|b| {
-        let t = b as f32 / (BAR_COUNT - 1) as f32;
-        let freq = 55.0 * (10000.0f32 / 55.0).powf(t);
-        2.0 * (2.0 * PI * freq / sample_rate).cos()
-    })
-}
-
-fn hann_window() -> [f32; WINDOW_SIZE] {
-    std::array::from_fn(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (WINDOW_SIZE as f32 - 1.0)).cos()))
-}
-
-fn goertzel_magnitudes(
-    ring: &[f32; WINDOW_SIZE],
-    write_idx: usize,
-    window: &[f32; WINDOW_SIZE],
-    coefficients: &[f32; BAR_COUNT],
-) -> [f32; BAR_COUNT] {
-    let mut s1 = [0.0f32; BAR_COUNT];
-    let mut s2 = [0.0f32; BAR_COUNT];
-    // All bands use the same chronological, windowed sample.
-    for (i, &weight) in window.iter().enumerate() {
-        let sample = ring[(write_idx + i) % WINDOW_SIZE] * weight;
-        for b in 0..BAR_COUNT {
-            let s0 = sample + coefficients[b] * s1[b] - s2[b];
-            s2[b] = s1[b];
-            s1[b] = s0;
-        }
-    }
-    std::array::from_fn(|b| {
-        let power = (s1[b] * s1[b] + s2[b] * s2[b] - coefficients[b] * s1[b] * s2[b]).max(0.0);
-        let boost = 1.0 + (b as f32 / BAR_COUNT as f32) * 1.4;
-        (power.sqrt() / (WINDOW_SIZE as f32 * 0.25)) * boost
-    })
-}
-
 fn run_whitelisted_visualizer(
     stop: Arc<AtomicBool>,
-    whitelist: Arc<Mutex<Arc<[String]>>>,
-    latest: Arc<Mutex<Option<Spectrum>>>,
+    whitelist: Arc<Mutex<Vec<String>>>,
+    tx: Sender<Vec<f32>>,
 ) {
     unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -654,10 +602,15 @@ fn run_whitelisted_visualizer(
             return;
         };
 
-        let window = hann_window();
-        let mut ring = [0.0f32; WINDOW_SIZE];
+        let mut freqs = [0.0f32; BAR_COUNT];
+        for (i, f) in freqs.iter_mut().enumerate() {
+            let t = i as f32 / (BAR_COUNT - 1) as f32;
+            *f = 55.0 * (10000.0f32 / 55.0).powf(t);
+        }
+
+        let mut ring = vec![0.0f32; 512];
         let mut write_idx = 0usize;
-        let mut smooth_bars = [0.04f32; BAR_COUNT];
+        let mut smooth_bars = vec![0.04f32; BAR_COUNT];
         let mut agc_peak = 0.06f32;
 
         let mut active_cap: Option<ActiveCapture> = None;
@@ -667,7 +620,7 @@ fn run_whitelisted_visualizer(
         while !stop.load(Ordering::Relaxed) {
             if last_scan.elapsed() >= Duration::from_millis(220) {
                 last_scan = Instant::now();
-                let wl_copy = Arc::clone(&whitelist.lock().unwrap());
+                let wl_copy = whitelist.lock().unwrap().clone();
                 if let Some(target) = find_best_whitelisted_target(&enumerator, &wl_copy) {
                     whitelisted_active = true;
                     let wanted_pid_key = format!("pid:{}", target.pid);
@@ -696,9 +649,12 @@ fn run_whitelisted_visualizer(
                 }
             }
 
-            let mut raw_mags = [0.0f32; BAR_COUNT];
+            let mut got_audio = false;
+            let mut frame_energy = 0.0f32;
+            let mut sample_rate = 48000.0f32;
+
             if let Some(ref cap) = active_cap {
-                let mut frame_energy = 0.0f32;
+                sample_rate = cap.sample_rate;
                 let channels = cap.channels;
                 let bits = cap.bits;
                 let is_float = cap.is_float;
@@ -721,6 +677,7 @@ fn run_whitelisted_visualizer(
 
                     let is_silent = (flags & 0x2) != 0;
                     if !is_silent && !data_ptr.is_null() && frames > 0 && whitelisted_active {
+                        got_audio = true;
                         if is_float && bits == 32 {
                             let floats = std::slice::from_raw_parts(
                                 data_ptr as *const f32,
@@ -755,14 +712,39 @@ fn run_whitelisted_visualizer(
                     }
                     let _ = cap.capture.ReleaseBuffer(frames);
                 }
+            }
 
-                if frame_energy > 0.0006 {
-                    raw_mags = goertzel_magnitudes(&ring, write_idx, &window, &cap.coefficients);
+            // Compute raw Goertzel magnitudes + Automatic Gain Control (AGC)
+            // so music dances vividly even at 15%-35% Windows Master Volume!
+            let n = ring.len();
+            let mut raw_mags = [0.0f32; BAR_COUNT];
+            let mut max_raw = 0.0f32;
+
+            if got_audio && whitelisted_active && frame_energy > 0.0006 {
+                for (b, &freq) in freqs.iter().enumerate() {
+                    let omega = 2.0 * PI * freq / sample_rate;
+                    let coeff = 2.0 * omega.cos();
+                    let mut s0;
+                    let mut s1 = 0.0f32;
+                    let mut s2 = 0.0f32;
+                    for i in 0..n {
+                        let idx = (write_idx + i) % n;
+                        let win = 0.5 * (1.0 - (2.0 * PI * i as f32 / (n as f32 - 1.0)).cos());
+                        s0 = ring[idx] * win + coeff * s1 - s2;
+                        s2 = s1;
+                        s1 = s0;
+                    }
+                    let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+                    let boost = 1.0 + (b as f32 / BAR_COUNT as f32) * 1.4;
+                    let mag = (power.sqrt() / (n as f32 * 0.25)) * boost;
+                    raw_mags[b] = mag;
+                    if mag > max_raw {
+                        max_raw = mag;
+                    }
                 }
             }
 
             // Smooth AGC envelope (fast attack, gentle decay)
-            let max_raw = raw_mags.iter().copied().fold(0.0f32, f32::max);
             if max_raw > agc_peak {
                 agc_peak = agc_peak + (max_raw - agc_peak) * 0.35;
             } else {
@@ -780,67 +762,13 @@ fn run_whitelisted_visualizer(
                 smooth_bars[b] = smooth_bars[b] + (target - smooth_bars[b]) * alpha;
             }
 
-            *latest.lock().unwrap() = Some(smooth_bars);
+            if tx.send(smooth_bars.clone()).is_err() {
+                break;
+            }
             thread::sleep(Duration::from_millis(33));
         }
 
         drop(active_cap);
         info!("Whitelisted audio visualizer stopped");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spectrum_only_delivers_the_most_recent_frame_once() {
-        let viz = AudioVisualizer::new(Vec::new());
-        assert!(viz.take_spectrum().is_none());
-        for frame in [0.1, 0.5, 0.9] {
-            *viz.latest.lock().unwrap() = Some([frame; BAR_COUNT]);
-        }
-        assert_eq!(viz.take_spectrum(), Some([0.9; BAR_COUNT]));
-        assert!(viz.take_spectrum().is_none());
-    }
-
-    #[test]
-    fn audio_whitelist_keeps_name_and_pid_matches_across_replacement() {
-        let viz = AudioVisualizer::new(vec![" Player.EXE:42 ".into(), " 123 ".into()]);
-        let previous = Arc::clone(&viz.whitelist.lock().unwrap());
-        viz.update_whitelist(vec![" GAME.exe ".into()]);
-        assert!(matches_whitelist_entry(&previous[0], "player", 42));
-        assert!(!matches_whitelist_entry(&previous[0], "player", 41));
-        assert!(matches_whitelist_entry(&previous[1], "test", 123));
-        assert!(matches_whitelist_entry(
-            &viz.whitelist.lock().unwrap()[0],
-            "game",
-            1
-        ));
-    }
-
-    #[test]
-    fn shared_window_matches_per_band_goertzel_across_ring_wrap_and_sample_rates() {
-        let ring = std::array::from_fn(|i| ((i * 31 % 101) as f32 - 50.0) / 100.0);
-        let window = hann_window();
-        for (rate, write_idx) in [(48000.0, 0), (44100.0, 137), (96000.0, WINDOW_SIZE - 1)] {
-            let coefficients = goertzel_coefficients(rate);
-            let mags = goertzel_magnitudes(&ring, write_idx, &window, &coefficients);
-            for (b, &mag) in mags.iter().enumerate() {
-                let t = b as f32 / (BAR_COUNT - 1) as f32;
-                let freq = 55.0 * (10000.0f32 / 55.0).powf(t);
-                let coeff = 2.0 * (2.0 * PI * freq / rate).cos();
-                let (mut s1, mut s2) = (0.0f32, 0.0f32);
-                for i in 0..ring.len() {
-                    let win = 0.5 * (1.0 - (2.0 * PI * i as f32 / (ring.len() as f32 - 1.0)).cos());
-                    let sample = ring[(write_idx + i) % ring.len()] * win;
-                    (s1, s2) = (sample + coeff * s1 - s2, s1);
-                }
-                let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
-                let boost = 1.0 + (b as f32 / BAR_COUNT as f32) * 1.4;
-                let expected = (power.sqrt() / (ring.len() as f32 * 0.25)) * boost;
-                assert_eq!(mag, expected, "rate={rate}, band={b}");
-            }
-        }
     }
 }

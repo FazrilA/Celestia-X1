@@ -39,7 +39,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
     RPC_C_IMP_LEVEL_IMPERSONATE, STGM_READ,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{
     PowerEnumerate, PowerGetActiveScheme, PowerReadFriendlyName, PowerSetActiveScheme,
     SetSuspendState, ACCESS_SCHEME,
@@ -330,26 +330,22 @@ impl ControlCenter {
     pub fn sample_state(
         &self,
         include_details: bool,
-        conn: ConnectivitySnapshot,
+        conn: &ConnectivitySnapshot,
     ) -> ControlCenterState {
-        let enumerator = std::cell::OnceCell::new();
-        let audio = || {
-            // A failed COM activation must not suppress the remaining probes.
-            if enumerator.get().is_none() {
-                let _ = enumerator.set(audio_enumerator()?);
-            }
-            enumerator.get()
+        let sessions = if include_details {
+            enumerate_audio_sessions()
+        } else {
+            Vec::new()
         };
-        let details = || if include_details { audio() } else { None };
-        let sessions = details().map(enumerate_audio_sessions).unwrap_or_default();
-        let (has_mic, mic_volume_percent, mic_muted) = read_mic_audio(audio());
-        let devices = |flow| {
-            details()
-                .map(|e| enumerate_audio_devices(e, flow))
-                .unwrap_or_default()
+        let (has_mic, mic_volume_percent, mic_muted) = read_mic_audio();
+        let (output_devices, input_devices) = if include_details {
+            (
+                enumerate_audio_devices(eRender),
+                enumerate_audio_devices(eCapture),
+            )
+        } else {
+            (Vec::new(), Vec::new())
         };
-        let output_devices = devices(eRender);
-        let input_devices = devices(eCapture);
         let power_profile = read_power_profile();
         let power_plans = if include_details {
             enumerate_power_plans()
@@ -369,16 +365,16 @@ impl ControlCenter {
             dnd_enabled: self.dnd_enabled,
             sessions,
             wifi_enabled: conn.wifi_enabled,
-            wifi_connected_ssid: conn.wifi_connected_ssid,
-            wifi_networks: conn.wifi_networks,
-            wifi_status: conn.wifi_status,
+            wifi_connected_ssid: conn.wifi_connected_ssid.clone(),
+            wifi_networks: conn.wifi_networks.clone(),
+            wifi_status: conn.wifi_status.clone(),
             wifi_busy: conn.wifi_busy,
             bluetooth_enabled: conn.bluetooth_enabled,
             bluetooth_supported: conn.bluetooth_supported,
-            bluetooth_connected_name: conn.bluetooth_connected_name,
-            bluetooth_devices: conn.bluetooth_devices,
+            bluetooth_connected_name: conn.bluetooth_connected_name.clone(),
+            bluetooth_devices: conn.bluetooth_devices.clone(),
             bluetooth_busy: conn.bluetooth_busy,
-            bluetooth_message: conn.bluetooth_message,
+            bluetooth_message: conn.bluetooth_message.clone(),
             hotspot_enabled: conn.hotspot_enabled,
             hotspot_supported: conn.hotspot_supported,
             night_light_enabled: conn.night_light_enabled,
@@ -429,10 +425,7 @@ impl ControlCenter {
         let clamped_pct = percent.min(100);
         let scalar = (clamped_pct as f32) / 100.0;
         let mut muted = false;
-        if let Some(ep) = audio_enumerator()
-            .as_ref()
-            .and_then(get_default_mic_endpoint)
-        {
+        if let Some(ep) = get_default_mic_endpoint() {
             unsafe {
                 let _ = ep.SetMasterVolumeLevelScalar(scalar, null());
                 if clamped_pct > 0 {
@@ -447,10 +440,7 @@ impl ControlCenter {
     }
 
     pub fn toggle_mic_mute(&self) -> (u32, bool) {
-        if let Some(ep) = audio_enumerator()
-            .as_ref()
-            .and_then(get_default_mic_endpoint)
-        {
+        if let Some(ep) = get_default_mic_endpoint() {
             unsafe {
                 let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
                 let next_muted = !muted;
@@ -556,13 +546,14 @@ impl ControlCenter {
     }
 }
 
-fn audio_enumerator() -> Option<IMMDeviceEnumerator> {
-    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() }
-}
-
-fn enumerate_audio_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<AudioSessionItem> {
+fn enumerate_audio_sessions() -> Vec<AudioSessionItem> {
     let mut by_pid: HashMap<u32, AudioSessionItem> = HashMap::new();
     unsafe {
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
         let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
             return Vec::new();
         };
@@ -582,7 +573,7 @@ fn enumerate_audio_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<AudioSessio
                 continue;
             };
             let pid = ctrl2.GetProcessId().unwrap_or(0);
-            if pid == 0 || by_pid.contains_key(&pid) {
+            if pid == 0 {
                 continue;
             }
             let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() else {
@@ -595,28 +586,31 @@ fn enumerate_audio_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<AudioSessio
             let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             let (name, exe_path) = friendly_process_info(pid);
 
-            by_pid.insert(
+            by_pid.entry(pid).or_insert(AudioSessionItem {
                 pid,
-                AudioSessionItem {
-                    pid,
-                    name,
-                    exe_path,
-                    volume_percent: level,
-                    muted,
-                },
-            );
+                name,
+                exe_path,
+                volume_percent: level,
+                muted,
+            });
         }
     }
 
     let mut list: Vec<AudioSessionItem> = by_pid.into_values().collect();
-    list.sort_by(|a, b| crate::cmp_ascii_lowercase(&a.name, &b.name));
+    list.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
     list.truncate(6);
     list
 }
 
 fn for_each_session_for_pid<F: Fn(&ISimpleAudioVolume)>(target_pid: u32, f: F) {
     unsafe {
-        let Some(enumerator) = audio_enumerator() else {
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
             return;
         };
         let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
@@ -739,8 +733,7 @@ type PowerSetOverlayFn = unsafe extern "system" fn(*const GUID) -> u32;
 
 fn read_power_profile() -> String {
     unsafe {
-        // PowerGetActiveScheme already imports powrprof; don't add a DLL reference per sample.
-        let Ok(hmod) = GetModuleHandleW(w!("powrprof.dll")) else {
+        let Ok(hmod) = LoadLibraryW(w!("powrprof.dll")) else {
             return "balanced".into();
         };
         if let Some(proc_addr) = GetProcAddress(hmod, s!("PowerGetEffectiveOverlayScheme")) {
@@ -762,7 +755,7 @@ fn read_power_profile() -> String {
 
 fn set_power_overlay_scheme(guid: &GUID) -> bool {
     unsafe {
-        let Ok(hmod) = GetModuleHandleW(w!("powrprof.dll")) else {
+        let Ok(hmod) = LoadLibraryW(w!("powrprof.dll")) else {
             return false;
         };
         if let Some(proc_addr) = GetProcAddress(hmod, s!("PowerSetActiveOverlayScheme")) {
@@ -883,9 +876,11 @@ fn enumerate_power_plans() -> Vec<PowerPlanItem> {
         }
     }
     plans.sort_by(|a, b| {
-        b.active
-            .cmp(&a.active)
-            .then_with(|| crate::cmp_ascii_lowercase(&a.name, &b.name))
+        b.active.cmp(&a.active).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     plans
 }
@@ -894,8 +889,10 @@ fn enumerate_power_plans() -> Vec<PowerPlanItem> {
 // Native WASAPI Microphone & Output/Input Audio Device Switcher (`IPolicyConfig`)
 // =============================================================================
 
-fn get_default_mic_endpoint(enumerator: &IMMDeviceEnumerator) -> Option<IAudioEndpointVolume> {
+fn get_default_mic_endpoint() -> Option<IAudioEndpointVolume> {
     unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator
             .GetDefaultAudioEndpoint(eCapture, eConsole)
             .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications))
@@ -906,8 +903,8 @@ fn get_default_mic_endpoint(enumerator: &IMMDeviceEnumerator) -> Option<IAudioEn
     }
 }
 
-fn read_mic_audio(enumerator: Option<&IMMDeviceEnumerator>) -> (bool, u32, bool) {
-    let Some(ep) = enumerator.and_then(get_default_mic_endpoint) else {
+fn read_mic_audio() -> (bool, u32, bool) {
+    let Some(ep) = get_default_mic_endpoint() else {
         return (false, 0, true);
     };
     unsafe {
@@ -921,12 +918,15 @@ fn read_mic_audio(enumerator: Option<&IMMDeviceEnumerator>) -> (bool, u32, bool)
     }
 }
 
-fn enumerate_audio_devices(
-    enumerator: &IMMDeviceEnumerator,
-    flow: EDataFlow,
-) -> Vec<AudioDeviceItem> {
+fn enumerate_audio_devices(flow: EDataFlow) -> Vec<AudioDeviceItem> {
     let mut out = Vec::new();
     unsafe {
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return out;
+        };
+
         let default_id = enumerator
             .GetDefaultAudioEndpoint(flow, eConsole)
             .ok()
@@ -972,9 +972,11 @@ fn enumerate_audio_devices(
         }
     }
     out.sort_by(|a, b| {
-        b.is_default
-            .cmp(&a.is_default)
-            .then_with(|| crate::cmp_ascii_lowercase(&a.name, &b.name))
+        b.is_default.cmp(&a.is_default).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     out
 }
