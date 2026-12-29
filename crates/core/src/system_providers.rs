@@ -5,9 +5,11 @@
 //! - Fullscreen Quiet Mode Detection (`SHQueryUserNotificationState` + foreground rect check)
 
 use celestia_protocol::ipc::SystemTelemetry;
+use std::cell::OnceCell;
 use std::ptr::null;
+use std::time::{Duration, Instant};
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
@@ -27,6 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
     IsIconic, IsWindowVisible, IsZoomed, GWL_STYLE, WS_CAPTION, WS_THICKFRAME,
 };
+
+const FULLSCREEN_DEBOUNCE: Duration = Duration::from_millis(120);
 
 pub struct SystemProviders {
     net_mgr: Option<INetworkListManager>,
@@ -119,12 +123,9 @@ impl SystemProviders {
             if c.0.elapsed() >= std::time::Duration::from_secs(3) {
                 let (hb, bp, bc) = read_battery();
                 let (nc, nl) = self.read_network();
-                let (has_eth, has_wifi) = detect_active_connection_kind();
                 let nt = if !nc {
                     "offline".to_string()
-                } else if has_eth {
-                    "ethernet".to_string()
-                } else if has_wifi {
+                } else if detect_active_connection_kind() == (false, true) {
                     "wifi".to_string()
                 } else {
                     "ethernet".to_string()
@@ -195,242 +196,42 @@ impl SystemProviders {
         self.fullscreen_since = None;
     }
 
-    /// True ONLY for genuine exclusive Direct3D fullscreen games (`QUNS_RUNNING_D3D_FULL_SCREEN`),
-    /// NOT browser/YouTube/VLC fullscreen videos! Used by `disable_in_games` so fullscreen videos
-    /// always keep Win-key takeover working reliably.
-    pub fn is_exclusive_d3d_game(&self) -> bool {
-        if let Some(until) = self.win_key_reveal_until {
-            if std::time::Instant::now() < until {
-                return false;
-            }
-        }
-        unsafe {
-            matches!(
-                SHQueryUserNotificationState(),
-                Ok(QUNS_RUNNING_D3D_FULL_SCREEN)
-            )
-        }
+    pub fn fullscreen_ready(&self) -> bool {
+        self.started_at.elapsed() >= Duration::from_secs(3)
     }
 
-    pub fn is_fullscreen_active(&mut self) -> bool {
-        // 3-second startup grace window prevents brief flicker while shell windows settle & pin
-        if self.started_at.elapsed() < std::time::Duration::from_secs(3) {
-            self.fullscreen_since = None;
-            return false;
-        }
-        if let Some(until) = self.win_key_reveal_until {
-            if std::time::Instant::now() < until {
-                self.fullscreen_since = None;
-                return false;
+    /// Sample fullscreen, maximized and exclusive D3D against a single foreground window.
+    pub fn sample_window_modes(&mut self, check_fullscreen: bool) -> (bool, bool, bool) {
+        let window = ForegroundWindow::current();
+        let revealing = self
+            .win_key_reveal_until
+            .is_some_and(|until| Instant::now() < until);
+        let exclusive = !revealing
+            && unsafe {
+                matches!(
+                    SHQueryUserNotificationState(),
+                    Ok(QUNS_RUNNING_D3D_FULL_SCREEN)
+                )
+            };
+        // An open dashboard/popout suppresses fullscreen without resetting the debounce.
+        let fullscreen = check_fullscreen && {
+            let raw = !revealing
+                && self.fullscreen_ready()
+                && window
+                    .as_ref()
+                    .is_some_and(|w| w.is_fullscreen(exclusive, self.fullscreen_since));
+            if raw {
+                self.fullscreen_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    >= FULLSCREEN_DEBOUNCE
             } else {
-                self.win_key_reveal_until = None;
+                self.fullscreen_since = None;
+                false
             }
-        }
-
-        // Fast ~120ms debounce on enter (down from 1,500ms!) and 0ms instant restore on exit!
-        if self.probe_fullscreen_raw() {
-            let since = *self
-                .fullscreen_since
-                .get_or_insert_with(std::time::Instant::now);
-            since.elapsed() >= std::time::Duration::from_millis(120)
-        } else {
-            self.fullscreen_since = None;
-            false
-        }
-    }
-
-    fn probe_fullscreen_raw(&mut self) -> bool {
-        unsafe {
-            // Check the foreground window first so Start, Search, and shell UI exit fullscreen mode.
-            let fg = GetForegroundWindow();
-            if fg.0.is_null() {
-                return false;
-            }
-
-            // Invisible or DWM-cloaked windows (e.g., hidden Snipping Tool / ScreenClippingHost
-            // overlay lingering as foreground right after taking a screenshot!) are NEVER fullscreen!
-            if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-                return false;
-            }
-            let mut cloaked: u32 = 0;
-            if DwmGetWindowAttribute(
-                fg,
-                DWMWA_CLOAKED,
-                &mut cloaked as *mut u32 as *mut _,
-                std::mem::size_of::<u32>() as u32,
-            )
-            .is_ok()
-                && cloaked != 0
-            {
-                return false;
-            }
-
-            let exe_lower = foreground_process_exe_lower(fg);
-            if exe_lower.as_deref().is_some_and(is_game_bar_process) {
-                return self
-                    .fullscreen_since
-                    .is_some_and(|since| since.elapsed() >= std::time::Duration::from_millis(120));
-            }
-            if let Some(exe_lower) = exe_lower {
-                if matches!(
-                    exe_lower.as_str(),
-                    "explorer.exe"
-                        | "shellexperiencehost.exe"
-                        | "startmenuexperiencehost.exe"
-                        | "searchhost.exe"
-                        | "shellhost.exe"
-                        | "screenclippinghost.exe"
-                        | "snippingtool.exe"
-                        | "textinputhost.exe"
-                        | "lockapp.exe"
-                        | "celestia-x1.exe"
-                        | "celestia-ui.exe"
-                        | "celestia-core.exe"
-                ) {
-                    return false;
-                }
-            }
-
-            let mut cls = [0u16; 96];
-            let len = GetClassNameW(fg, &mut cls);
-            if len > 0 {
-                let name = String::from_utf16_lossy(&cls[..len as usize]);
-                if matches!(
-                    name.as_str(),
-                    "Progman"
-                        | "WorkerW"
-                        | "Shell_TrayWnd"
-                        | "Shell_SecondaryTrayWnd"
-                        | "Windows.UI.Core.CoreWindow"
-                        | "ApplicationFrameWindow"
-                        | "XamlExplorerHostIslandWindow"
-                        | "MultitaskingViewFrame"
-                        | "ForegroundStaging"
-                        | "TaskSwitcherWnd"
-                        | "TaskManagerWindow"
-                        | "#32770"
-                ) || name.starts_with("Qt")
-                {
-                    return false;
-                }
-            }
-
-            // Now check OS-level D3D exclusive fullscreen (only when a game is actually foreground!)
-            if let Ok(state) = SHQueryUserNotificationState() {
-                if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-                    return true;
-                }
-            }
-
-            // Normal maximized apps keep WS_CAPTION / WS_THICKFRAME; true borderless fullscreen removes caption.
-            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-            let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
-            let has_thickframe = (style & WS_THICKFRAME.0) != 0;
-            if has_caption || has_thickframe {
-                return false;
-            }
-
-            let mut win_rc = RECT::default();
-            if GetWindowRect(fg, &mut win_rc).is_err() {
-                return false;
-            }
-
-            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-                return false;
-            }
-
-            win_rc.left <= mi.rcMonitor.left
-                && win_rc.top <= mi.rcMonitor.top
-                && win_rc.right >= mi.rcMonitor.right
-                && win_rc.bottom >= mi.rcMonitor.bottom
-        }
-    }
-
-    /// Returns true if the active foreground application is Maximized (`IsZoomed`) or fills the
-    /// monitor's top edge / full work area (excluding Windows Desktop & Celestia-X1 itself).
-    /// Used to block accidental Top Drawer hover triggers while working in maximized apps/browsers.
-    pub fn is_maximized_active(&self) -> bool {
-        unsafe {
-            let fg = GetForegroundWindow();
-            if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
-                return false;
-            }
-            let mut cloaked: u32 = 0;
-            if DwmGetWindowAttribute(
-                fg,
-                DWMWA_CLOAKED,
-                &mut cloaked as *mut u32 as *mut _,
-                std::mem::size_of::<u32>() as u32,
-            )
-            .is_ok()
-                && cloaked != 0
-            {
-                return false;
-            }
-
-            if let Some(exe_lower) = foreground_process_exe_lower(fg) {
-                if matches!(
-                    exe_lower.as_str(),
-                    "shellexperiencehost.exe"
-                        | "startmenuexperiencehost.exe"
-                        | "searchhost.exe"
-                        | "shellhost.exe"
-                        | "textinputhost.exe"
-                        | "celestia-x1.exe"
-                        | "celestia-ui.exe"
-                        | "celestia-core.exe"
-                ) {
-                    return false;
-                }
-            }
-
-            let mut cls = [0u16; 96];
-            let len = GetClassNameW(fg, &mut cls);
-            if len > 0 {
-                let name = String::from_utf16_lossy(&cls[..len as usize]);
-                if matches!(
-                    name.as_str(),
-                    "Progman"
-                        | "WorkerW"
-                        | "Shell_TrayWnd"
-                        | "Shell_SecondaryTrayWnd"
-                        | "Windows.UI.Core.CoreWindow"
-                        | "XamlExplorerHostIslandWindow"
-                        | "MultitaskingViewFrame"
-                        | "TaskSwitcherWnd"
-                ) || name.starts_with("Qt")
-                {
-                    return false;
-                }
-            }
-
-            if IsZoomed(fg).as_bool() {
-                return true;
-            }
-
-            let mut win_rc = RECT::default();
-            if GetWindowRect(fg, &mut win_rc).is_err() {
-                return false;
-            }
-            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-                return false;
-            }
-            let work_w = (mi.rcWork.right - mi.rcWork.left).max(1);
-            let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(1);
-            let win_w = win_rc.right - win_rc.left;
-            let win_h = win_rc.bottom - win_rc.top;
-            win_w >= (work_w * 94 / 100) && win_h >= (work_h * 94 / 100)
-        }
+        };
+        let maximized = fullscreen || window.as_ref().is_some_and(ForegroundWindow::is_maximized);
+        (fullscreen, maximized, exclusive)
     }
 
     fn read_network(&self) -> (bool, String) {
@@ -454,6 +255,139 @@ impl SystemProviders {
     }
 }
 
+struct ForegroundWindow {
+    hwnd: HWND,
+    exe: String,
+    class: String,
+    bounds: OnceCell<Option<(RECT, MONITORINFO)>>,
+}
+
+impl ForegroundWindow {
+    fn current() -> Option<Self> {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+                return None;
+            }
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                fg,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return None;
+            }
+            let mut cls = [0u16; 96];
+            let len = GetClassNameW(fg, &mut cls);
+            Some(Self {
+                hwnd: fg,
+                exe: foreground_process_exe_lower(fg).unwrap_or_default(),
+                class: String::from_utf16_lossy(&cls[..len as usize]),
+                bounds: OnceCell::new(),
+            })
+        }
+    }
+
+    fn bounds(&self) -> Option<&(RECT, MONITORINFO)> {
+        self.bounds
+            .get_or_init(|| unsafe {
+                let mut win_rc = RECT::default();
+                GetWindowRect(self.hwnd, &mut win_rc).ok()?;
+                let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                GetMonitorInfoW(mon, &mut mi)
+                    .as_bool()
+                    .then_some((win_rc, mi))
+            })
+            .as_ref()
+    }
+
+    fn is_shell(&self) -> bool {
+        matches!(
+            self.exe.as_str(),
+            "shellexperiencehost.exe"
+                | "startmenuexperiencehost.exe"
+                | "searchhost.exe"
+                | "shellhost.exe"
+                | "textinputhost.exe"
+                | "celestia-x1.exe"
+                | "celestia-ui.exe"
+                | "celestia-core.exe"
+        ) || self.class.starts_with("Qt")
+            || matches!(
+                self.class.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "XamlExplorerHostIslandWindow"
+                    | "MultitaskingViewFrame"
+                    | "TaskSwitcherWnd"
+            )
+    }
+
+    fn allows_fullscreen(&self) -> bool {
+        !self.is_shell()
+            && !matches!(
+                self.exe.as_str(),
+                "explorer.exe" | "screenclippinghost.exe" | "snippingtool.exe" | "lockapp.exe"
+            )
+            && !matches!(
+                self.class.as_str(),
+                "ApplicationFrameWindow" | "ForegroundStaging" | "TaskManagerWindow" | "#32770"
+            )
+    }
+
+    fn is_fullscreen(&self, exclusive: bool, since: Option<Instant>) -> bool {
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            return false;
+        }
+        if is_game_bar_process(&self.exe) {
+            return since.is_some_and(|at| at.elapsed() >= FULLSCREEN_DEBOUNCE);
+        }
+        if !self.allows_fullscreen() {
+            return false;
+        }
+        if exclusive {
+            return true;
+        }
+        let style = unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) } as u32;
+        if style & WS_CAPTION.0 == WS_CAPTION.0 || style & WS_THICKFRAME.0 != 0 {
+            return false;
+        }
+        self.bounds().is_some_and(|(win_rc, mi)| {
+            win_rc.left <= mi.rcMonitor.left
+                && win_rc.top <= mi.rcMonitor.top
+                && win_rc.right >= mi.rcMonitor.right
+                && win_rc.bottom >= mi.rcMonitor.bottom
+        })
+    }
+
+    fn is_maximized(&self) -> bool {
+        if self.is_shell() {
+            return false;
+        }
+        if unsafe { IsZoomed(self.hwnd).as_bool() } {
+            return true;
+        }
+        self.bounds().is_some_and(|(win_rc, mi)| {
+            let work_w = (mi.rcWork.right - mi.rcWork.left).max(1);
+            let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(1);
+            let win_w = win_rc.right - win_rc.left;
+            let win_h = win_rc.bottom - win_rc.top;
+            win_w >= (work_w * 94 / 100) && win_h >= (work_h * 94 / 100)
+        })
+    }
+}
+
 fn get_default_audio_endpoint() -> Option<IAudioEndpointVolume> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -474,7 +408,7 @@ fn read_master_audio() -> Option<(u32, bool)> {
     }
 }
 
-fn foreground_process_exe_lower(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
+fn foreground_process_exe_lower(hwnd: HWND) -> Option<String> {
     unsafe {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -495,8 +429,10 @@ fn foreground_process_exe_lower(hwnd: windows::Win32::Foundation::HWND) -> Optio
         if !ok || len == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        full.rsplit('\\').next().map(|s| s.to_ascii_lowercase())
+        let name = buf[..len as usize].rsplit(|&c| c == b'\\' as u16).next()?;
+        let mut exe = String::from_utf16_lossy(name);
+        exe.make_ascii_lowercase();
+        Some(exe)
     }
 }
 
@@ -506,7 +442,29 @@ fn is_game_bar_process(exe: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_game_bar_process;
+    use super::{is_game_bar_process, ForegroundWindow};
+
+    #[test]
+    fn foreground_exclusions_distinguish_maximized_from_fullscreen() {
+        for (exe, class, shell, fullscreen) in [
+            ("celestia-x1.exe", "", true, false),
+            ("app.exe", "Qt6QWindowIcon", true, false),
+            ("explorer.exe", "Shell_TrayWnd", true, false),
+            ("explorer.exe", "CabinetWClass", false, false),
+            ("app.exe", "ApplicationFrameWindow", false, false),
+            ("app.exe", "#32770", false, false),
+            ("browser.exe", "Chrome_WidgetWin_1", false, true),
+        ] {
+            let window = ForegroundWindow {
+                hwnd: Default::default(),
+                exe: exe.into(),
+                class: class.into(),
+                bounds: Default::default(),
+            };
+            assert_eq!(window.is_shell(), shell, "{exe}: {class}");
+            assert_eq!(window.allows_fullscreen(), fullscreen, "{exe}: {class}");
+        }
+    }
 
     #[test]
     fn recognizes_xbox_game_bar_processes_only() {
@@ -529,7 +487,7 @@ fn detect_active_connection_kind() -> (bool, bool) {
         let mut has_eth = false;
         let mut has_wifi = false;
         for row in rows {
-            if row.OperStatus != IfOperStatusUp {
+            if row.OperStatus != IfOperStatusUp || !matches!(row.Type, 6 | 71) {
                 continue;
             }
             // Bit 0 of InterfaceAndOperStatusFlags = HardwareInterface
@@ -541,7 +499,8 @@ fn detect_active_connection_kind() -> (bool, bool) {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(row.Description.len());
-            let desc = String::from_utf16_lossy(&row.Description[..desc_end]).to_ascii_lowercase();
+            let mut desc = String::from_utf16_lossy(&row.Description[..desc_end]);
+            desc.make_ascii_lowercase();
             if desc.contains("virtual")
                 || desc.contains("vmware")
                 || desc.contains("vbox")

@@ -16,7 +16,6 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -67,7 +66,7 @@ struct CustomWidgetMeta {
 pub struct WidgetsManager {
     widgets_dir: PathBuf,
     custom_defs: Vec<CustomWidgetMeta>,
-    provider_data: Arc<Mutex<HashMap<String, String>>>,
+    provider_data: HashMap<String, String>,
     provider_last_run: HashMap<String, Instant>,
     provider_tx: Sender<(String, String)>,
     reload_seq: u64,
@@ -82,7 +81,7 @@ impl WidgetsManager {
         let mut mgr = Self {
             widgets_dir,
             custom_defs: Vec::new(),
-            provider_data: Arc::new(Mutex::new(HashMap::new())),
+            provider_data: HashMap::new(),
             provider_last_run: HashMap::new(),
             provider_tx,
             reload_seq: 1,
@@ -113,7 +112,7 @@ impl WidgetsManager {
     }
 
     pub fn apply_provider_result(&mut self, id: String, payload: String) {
-        self.provider_data.lock().unwrap().insert(id, payload);
+        self.provider_data.insert(id, payload);
     }
 
     /// Triggers Tier 2 out-of-process providers for enabled custom widgets whose interval elapsed.
@@ -155,8 +154,7 @@ impl WidgetsManager {
     }
 
     pub fn build_states(&self, cfg: &WidgetsConfig) -> Vec<DesktopWidgetState> {
-        let mut out = Vec::new();
-        let data_map = self.provider_data.lock().unwrap();
+        let mut out = Vec::with_capacity(3 + self.custom_defs.len());
 
         // 1. Built-in Desktop Widgets
         for (id, name, def_en, def_x, def_y, w, h) in [
@@ -223,7 +221,7 @@ impl WidgetsManager {
                 scale: layout.map(|l| l.scale.clamp(0.70, 1.75)).unwrap_or(1.0),
                 qml_path: def.qml_path.clone(),
                 has_provider: !def.command.trim().is_empty(),
-                data_json: data_map.get(&def.id).cloned().unwrap_or_default(),
+                data_json: self.provider_data.get(&def.id).cloned().unwrap_or_default(),
                 reload_seq: self.reload_seq,
             });
         }
@@ -339,11 +337,8 @@ impl WidgetsManager {
             });
         }
 
-        self.custom_defs.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        });
+        self.custom_defs
+            .sort_by(|a, b| crate::cmp_ascii_lowercase(&a.name, &b.name));
     }
 }
 

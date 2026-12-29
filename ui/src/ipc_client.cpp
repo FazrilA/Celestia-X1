@@ -228,18 +228,19 @@ void IpcClient::readerLoop() {
             if (!ok || bytesRead == 0) {
                 break;
             }
-            buffer.append(chunk, static_cast<qsizetype>(bytesRead));
-
-            int nl = -1;
-            while ((nl = buffer.indexOf('\n')) != -1) {
-                QByteArray line = buffer.left(nl).trimmed();
-                buffer.remove(0, nl + 1);
-                if (line.isEmpty()) {
-                    continue;
-                }
+            // The partial line in buffer was already scanned in earlier reads.
+            const char *part = chunk;
+            const char *const end = chunk + bytesRead;
+            while (part < end) {
+                const char *nl = std::find(part, end, '\n');
+                buffer.append(part, nl - part);
+                if (nl == end) break;
+                part = nl + 1;
+                if (buffer.isEmpty()) continue;
 
                 QJsonParseError err;
-                const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+                const QJsonDocument doc = QJsonDocument::fromJson(buffer.trimmed(), &err);
+                buffer.resize(0);
                 if (err.error != QJsonParseError::NoError || !doc.isObject()) {
                     continue;
                 }
@@ -512,33 +513,11 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
         m_networkType = sys.value(QStringLiteral("network_type"), QStringLiteral("ethernet")).toString();
     }
 
-    bool mediaStateChanged = false;
     bool lyricsProgressStateChanged = false;
     bool lyricsContentStateChanged = false;
 
     const QVariantMap media = s.value(QStringLiteral("media")).toMap();
-    if (!media.isEmpty()) {
-        const bool hasMedia = media.value(QStringLiteral("has_media"), false).toBool();
-        const QString title = media.value(QStringLiteral("title")).toString();
-        const QString artist = media.value(QStringLiteral("artist")).toString();
-        const QString app = media.value(QStringLiteral("app_name")).toString();
-        const bool playing = media.value(QStringLiteral("is_playing"), false).toBool();
-        const QString thumbPath = media.value(QStringLiteral("thumbnail_path")).toString();
-        const QString thumbnailUrl = thumbPath.isEmpty() ? QString() : QUrl::fromLocalFile(thumbPath).toString();
-        const qint64 positionMs = media.value(QStringLiteral("position_ms"), 0).toLongLong();
-        const qint64 durationMs = media.value(QStringLiteral("duration_ms"), 0).toLongLong();
-        mediaStateChanged = hasMedia != m_hasMedia || title != m_mediaTitle || artist != m_mediaArtist
-            || app != m_mediaApp || playing != m_mediaPlaying || thumbnailUrl != m_mediaThumbnailUrl
-            || positionMs != m_mediaPositionMs || durationMs != m_mediaDurationMs;
-        m_hasMedia = hasMedia;
-        m_mediaTitle = title;
-        m_mediaArtist = artist;
-        m_mediaApp = app;
-        m_mediaPlaying = playing;
-        m_mediaThumbnailUrl = thumbnailUrl;
-        m_mediaPositionMs = positionMs;
-        m_mediaDurationMs = durationMs;
-    }
+    const auto mediaChange = media.isEmpty() ? MediaChange::None : updateMedia(media);
 
     const QVariantMap lyrics = s.value(QStringLiteral("lyrics")).toMap();
     const bool lyricsHasLyrics = lyrics.value(QStringLiteral("has_lyrics"), false).toBool();
@@ -557,6 +536,8 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     const QString lyricsStatusNote = lyrics.value(QStringLiteral("status_note")).toString();
     const QVariantList lyricsAvailableSources = lyrics.value(QStringLiteral("available_sources")).toList();
     const QVariantList lyricsLines = lyrics.value(QStringLiteral("lines")).toList();
+    const bool sourcesChanged = lyricsAvailableSources != m_lyricsAvailableSources;
+    const bool linesChanged = lyricsLines != m_lyricsLines;
     lyricsProgressStateChanged = lyricsCurrentLine != m_lyricsCurrentLine
         || lyricsNextLine != m_lyricsNextLine || lyricsActiveIndex != m_lyricsActiveIndex
         || lyricsLineProgress != m_lyricsLineProgress || lyricsLineStartMs != m_lyricsLineStartMs
@@ -565,8 +546,7 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
         || lyricsSourceId != m_lyricsSourceId || lyricsSource != m_lyricsSource
         || lyricsOrigin != m_lyricsOrigin || lyricsHasManualFile != m_lyricsHasManualFile
         || lyricsManualDir != m_lyricsManualDir || lyricsCacheCount != m_lyricsCacheCount
-        || lyricsStatusNote != m_lyricsStatusNote || lyricsAvailableSources != m_lyricsAvailableSources
-        || lyricsLines != m_lyricsLines;
+        || lyricsStatusNote != m_lyricsStatusNote || sourcesChanged || linesChanged;
     m_lyricsHasLyrics = lyricsHasLyrics;
     m_lyricsCurrentLine = lyricsCurrentLine;
     m_lyricsNextLine = lyricsNextLine;
@@ -581,9 +561,9 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     m_lyricsManualDir = lyricsManualDir;
     m_lyricsCacheCount = lyricsCacheCount;
     m_lyricsStatusNote = lyricsStatusNote;
-    if (lyricsAvailableSources != m_lyricsAvailableSources)
+    if (sourcesChanged)
         m_lyricsAvailableSources = lyricsAvailableSources;
-    if (lyricsLines != m_lyricsLines)
+    if (linesChanged)
         m_lyricsLines = lyricsLines;
 
     const QVariantMap perf = s.value(QStringLiteral("perf")).toMap();
@@ -675,7 +655,9 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     if (previousTray != m_trayApps) emit trayAppsChanged();
     if (previousCrypto != m_crypto) emit cryptoChanged();
     emit stateChanged();
-    if (mediaStateChanged)
+    if (mediaChange == MediaChange::Details)
+        emit mediaDetailsChanged();
+    if (mediaChange != MediaChange::None)
         emit mediaChanged();
     if (lyricsProgressStateChanged)
         emit lyricsProgressChanged();
@@ -694,28 +676,36 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     }
 }
 
-void IpcClient::applyMediaLyricsUpdate(const QVariantMap &media, const QVariantMap &lyrics) {
+IpcClient::MediaChange IpcClient::updateMedia(const QVariantMap &media) {
     const bool hasMedia = media.value(QStringLiteral("has_media"), false).toBool();
     const QString title = media.value(QStringLiteral("title")).toString();
     const QString artist = media.value(QStringLiteral("artist")).toString();
     const QString app = media.value(QStringLiteral("app_name")).toString();
     const bool playing = media.value(QStringLiteral("is_playing"), false).toBool();
     const QString thumbPath = media.value(QStringLiteral("thumbnail_path")).toString();
-    const QString thumbnailUrl = thumbPath.isEmpty() ? QString() : QUrl::fromLocalFile(thumbPath).toString();
+    const QString thumbnailUrl = thumbPath == m_mediaThumbnailPath
+        ? m_mediaThumbnailUrl : QUrl::fromLocalFile(thumbPath).toString();
+    m_mediaThumbnailPath = thumbPath;
     const qint64 positionMs = media.value(QStringLiteral("position_ms"), 0).toLongLong();
     const qint64 durationMs = media.value(QStringLiteral("duration_ms"), 0).toLongLong();
-    const bool mediaStateChanged = hasMedia != m_hasMedia || title != m_mediaTitle || artist != m_mediaArtist
-        || app != m_mediaApp || playing != m_mediaPlaying || thumbnailUrl != m_mediaThumbnailUrl
-        || positionMs != m_mediaPositionMs || durationMs != m_mediaDurationMs;
+    const bool moved = std::exchange(m_mediaPositionMs, positionMs) != positionMs;
+    if (hasMedia == m_hasMedia && title == m_mediaTitle && artist == m_mediaArtist
+        && app == m_mediaApp && playing == m_mediaPlaying && thumbnailUrl == m_mediaThumbnailUrl
+        && durationMs == m_mediaDurationMs)
+        return moved ? MediaChange::Position : MediaChange::None;
+
     m_hasMedia = hasMedia;
     m_mediaTitle = title;
     m_mediaArtist = artist;
     m_mediaApp = app;
     m_mediaPlaying = playing;
     m_mediaThumbnailUrl = thumbnailUrl;
-    m_mediaPositionMs = positionMs;
     m_mediaDurationMs = durationMs;
+    return MediaChange::Details;
+}
 
+void IpcClient::applyMediaLyricsUpdate(const QVariantMap &media, const QVariantMap &lyrics) {
+    const auto mediaChange = updateMedia(media);
     const QString currentLine = lyrics.value(QStringLiteral("current_line")).toString();
     const QString nextLine = lyrics.value(QStringLiteral("next_line")).toString();
     const int activeIndex = lyrics.value(QStringLiteral("active_index"), -1).toInt();
@@ -733,14 +723,16 @@ void IpcClient::applyMediaLyricsUpdate(const QVariantMap &media, const QVariantM
     m_lyricsLineStartMs = lineStartMs;
     m_lyricsLineEndMs = lineEndMs;
 
-    if (mediaStateChanged)
+    if (mediaChange == MediaChange::Details)
+        emit mediaDetailsChanged();
+    if (mediaChange != MediaChange::None)
         emit mediaChanged();
     if (lyricsProgressStateChanged)
         emit lyricsProgressChanged();
 }
 
 void IpcClient::applyPerfUpdate(const QVariantMap &perf, const QVariantMap &traffic) {
-    bool changed = false;
+    bool metricsUpdated = false;
     if (!perf.isEmpty()) {
         const int cpu = perf.value(QStringLiteral("cpu_percent"), 0).toInt();
         const double ru = perf.value(QStringLiteral("ram_used_gb"), 0.0).toDouble();
@@ -760,16 +752,16 @@ void IpcClient::applyPerfUpdate(const QVariantMap &perf, const QVariantMap &traf
             m_netUpKbps = nu;
             m_cpuHistory = ch;
             m_ramHistory = rh;
-            changed = true;
+            metricsUpdated = true;
         }
     }
-    if (!traffic.isEmpty() && traffic != m_traffic) {
+    const bool trafficUpdated = !traffic.isEmpty() && traffic != m_traffic;
+    if (trafficUpdated)
         m_traffic = traffic;
-        changed = true;
-    }
-    if (changed) {
+    if (metricsUpdated) emit metricsChanged();
+    if (trafficUpdated) emit trafficChanged();
+    if (metricsUpdated || trafficUpdated)
         emit perfChanged();
-    }
 }
 
 void IpcClient::pinShellWindows(const QVariantList &hwnds) {

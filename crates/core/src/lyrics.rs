@@ -39,7 +39,7 @@ struct SourceLyrics {
     id: String,
     label: String,
     origin: String, // "manual" | "cache" | "online"
-    lines: Vec<LyricLineItem>,
+    lines: Arc<[LyricLineItem]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -390,37 +390,6 @@ impl LyricsManager {
             };
         }
 
-        // Sync active lyric line directly to GSMTC playback position + user offset (0ms default, matching YASB!)
-        let pos = (media.position_ms as i64 + self.karaoke_offset_ms as i64).max(0) as u64;
-        let mut active_idx: Option<usize> = None;
-        for (i, line) in active_src.lines.iter().enumerate() {
-            if line.time_ms <= pos {
-                active_idx = Some(i);
-            } else {
-                break;
-            }
-        }
-        active_idx = active_idx.filter(|&i| active_src.lines[i].end_ms.is_none_or(|end| pos < end));
-        let current_line = active_idx
-            .map(|i| active_src.lines[i].text.clone())
-            .unwrap_or_default();
-        let next_line = active_src
-            .lines
-            .iter()
-            .find(|line| line.time_ms > pos)
-            .map(|l| l.text.clone())
-            .unwrap_or_default();
-
-        // The duration cap is a fallback only; never compress provider word timestamps.
-        let (line_start_ms, line_end_ms, line_progress) = if let Some(i) = active_idx {
-            let (start, end) = line_bounds(&active_src.lines, i, self.karaoke_max_line_ms as u64);
-            let span = end.saturating_sub(start).max(1) as f32;
-            let prog = ((pos.saturating_sub(start)) as f32 / span).clamp(0.0, 1.0);
-            (start, end, prog)
-        } else {
-            (0, 0, 0.0)
-        };
-
         let available_sources = g
             .sources
             .iter()
@@ -430,14 +399,8 @@ impl LyricsManager {
             })
             .collect();
 
-        LyricsInfo {
+        let mut info = LyricsInfo {
             has_lyrics: true,
-            current_line,
-            next_line,
-            active_index: active_idx.map(|i| i as i32).unwrap_or(-1),
-            line_progress,
-            line_start_ms,
-            line_end_ms,
             source_id: active_src.id.clone(),
             source: active_src.label.clone(),
             origin: active_src.origin.clone(),
@@ -446,8 +409,12 @@ impl LyricsManager {
             cache_entries_count: cache_count,
             status_note: g.status_note.clone(),
             available_sources,
-            lines: active_src.lines.clone(),
-        }
+            lines: Arc::clone(&active_src.lines),
+            ..LyricsInfo::default()
+        };
+        drop(g);
+        self.update_progress(media, &mut info);
+        info
     }
 
     pub fn update_progress(&self, media: &MediaInfo, info: &mut LyricsInfo) {
@@ -456,26 +423,19 @@ impl LyricsManager {
         }
 
         let pos = (media.position_ms as i64 + self.karaoke_offset_ms as i64).max(0) as u64;
-        let mut active_idx: Option<usize> = None;
-        for (i, line) in info.lines.iter().enumerate() {
-            if line.time_ms <= pos {
-                active_idx = Some(i);
-            } else {
-                break;
-            }
+        // parse_lrc sorts cues; at a shared timestamp the last cue wins.
+        let next = info.lines.partition_point(|line| line.time_ms <= pos);
+        let active_idx = next
+            .checked_sub(1)
+            .filter(|&i| info.lines[i].end_ms.is_none_or(|end| pos < end));
+        if let Some(line) = info.lines.get(next) {
+            info.next_line.clone_from(&line.text);
+        } else {
+            info.next_line.clear();
         }
-        active_idx = active_idx.filter(|&i| info.lines[i].end_ms.is_none_or(|end| pos < end));
-        info.current_line = active_idx
-            .map(|i| info.lines[i].text.clone())
-            .unwrap_or_default();
-        info.next_line = info
-            .lines
-            .iter()
-            .find(|line| line.time_ms > pos)
-            .map(|line| line.text.clone())
-            .unwrap_or_default();
-        info.active_index = active_idx.map(|i| i as i32).unwrap_or(-1);
         if let Some(i) = active_idx {
+            info.active_index = i as i32;
+            info.current_line.clone_from(&info.lines[i].text);
             let (start, end) = line_bounds(&info.lines, i, self.karaoke_max_line_ms as u64);
             info.line_start_ms = start;
             info.line_end_ms = end;
@@ -483,6 +443,8 @@ impl LyricsManager {
                 / end.saturating_sub(start).max(1) as f32)
                 .clamp(0.0, 1.0);
         } else {
+            info.active_index = -1;
+            info.current_line.clear();
             info.line_start_ms = 0;
             info.line_end_ms = 0;
             info.line_progress = 0.0;
@@ -782,7 +744,7 @@ fn fetch_all_sources(
             CachedTrackLyrics::default()
         }
     };
-    let mut sources = previous.sources.clone();
+    let mut sources = previous.sources;
     sources.retain(|source| source.id != "manual");
     let mut has_manual_file = false;
     let mut status_note = String::new();
@@ -800,7 +762,7 @@ fn fetch_all_sources(
                         id: "manual".into(),
                         label: "Manual .lrc".into(),
                         origin: "manual".into(),
-                        lines,
+                        lines: lines.into(),
                     },
                 );
             } else {
@@ -814,7 +776,7 @@ fn fetch_all_sources(
         track_key: req.track_key.clone(),
         artist: req.artist.clone(),
         title: req.title.clone(),
-        active_source_id: previous.active_source_id.clone(),
+        active_source_id: previous.active_source_id,
         source_manually_selected: previous.source_manually_selected,
         has_manual_file,
         status_note,
@@ -908,7 +870,7 @@ fn fetch_all_sources(
                                 id: pid_s.clone(),
                                 label: lbl_s.clone(),
                                 origin: "cache".into(),
-                                lines,
+                                lines: lines.into(),
                             });
                         } else {
                             let _ = fs::remove_file(&cache_file);
@@ -927,7 +889,7 @@ fn fetch_all_sources(
                                         id: pid_s.clone(),
                                         label: lbl_s.clone(),
                                         origin: "cache".into(),
-                                        lines,
+                                        lines: lines.into(),
                                     },
                                     &notify_c,
                                 );
@@ -988,7 +950,7 @@ fn fetch_all_sources(
                                 id: pid_s.clone(),
                                 label: lbl_s.clone(),
                                 origin: "online".into(),
-                                lines,
+                                lines: lines.into(),
                             })
                         } else {
                             if cache_on {
@@ -2426,7 +2388,7 @@ mod tests {
         *mgr.cache.lock().unwrap() = CachedTrackLyrics {
             track_key: request.track_key,
             sources: vec![SourceLyrics {
-                lines: parse_lrc("[00:01.000][end:12000]<00:01.000>first<00:01.500> <00:09.000>held<00:12.000>\n[00:20.000][end:21000]second"),
+                lines: parse_lrc("[00:01.000][end:12000]<00:01.000>first<00:01.500> <00:09.000>held<00:12.000>\n[00:20.000][end:21000]second").into(),
                 ..source("portato")
             }],
             ..CachedTrackLyrics::default()
@@ -2437,9 +2399,18 @@ mod tests {
             (0, 1000, 12000)
         );
         assert_eq!(first.lines[0].words[1].start_ms, 9000);
+        assert!(Arc::ptr_eq(
+            &first.lines,
+            &mgr.cache.lock().unwrap().sources[0].lines
+        ));
+        assert!(Arc::ptr_eq(&first.lines, &first.clone().lines));
+        let json = serde_json::to_value(&first).unwrap();
+        assert_eq!(json["lines"][0]["words"][1]["start_ms"], 9000);
+        assert_eq!(serde_json::from_value::<LyricsInfo>(json).unwrap(), first);
         for position in [12000, 13000, 19999] {
             media.position_ms = position;
             let gap = mgr.resolve(&media);
+            assert!(Arc::ptr_eq(&first.lines, &gap.lines));
             assert!(gap.has_lyrics);
             assert_eq!(
                 (gap.active_index, gap.line_start_ms, gap.line_end_ms),
@@ -2476,9 +2447,34 @@ mod tests {
         assert_eq!(plain.len(), 2);
         assert_eq!(line_bounds(&plain, 0, 4000), (1000, 15000));
         assert_eq!(line_bounds(&plain, 1, 4000), (15000, 19000));
-        mgr.cache.lock().unwrap().sources[0].lines = plain;
+        mgr.cache.lock().unwrap().sources[0].lines = plain.into();
         media.position_ms = 30000;
         assert_eq!(mgr.resolve(&media).current_line, "next");
+        assert_eq!(first.lines[0].text, "first held");
+    }
+
+    #[test]
+    fn progress_uses_last_equal_timestamp_and_clears_stale_text_on_seek() {
+        let (mgr, _) = manager_without_worker();
+        let mut info = LyricsInfo {
+            has_lyrics: true,
+            lines: parse_lrc("[00:01]a\n[00:01]b\n[00:02][end:3000]c").into(),
+            ..LyricsInfo::default()
+        };
+        let mut media = MediaInfo::default();
+        for (position, index, current, next) in [
+            (1000, 1, "b", "c"),
+            (2000, 2, "c", ""),
+            (3000, -1, "", ""),
+            (999, -1, "", "a"),
+            (1500, 1, "b", "c"),
+        ] {
+            media.position_ms = position;
+            mgr.update_progress(&media, &mut info);
+            assert_eq!(info.active_index, index);
+            assert_eq!(info.current_line, current);
+            assert_eq!(info.next_line, next);
+        }
     }
 
     #[test]
@@ -2495,7 +2491,7 @@ mod tests {
         *mgr.cache.lock().unwrap() = CachedTrackLyrics {
             track_key: requests.try_recv().unwrap().track_key,
             sources: vec![SourceLyrics {
-                lines: parse_lrc("[00:01]first\n[00:02]\n[00:05]next"),
+                lines: parse_lrc("[00:01]first\n[00:02]\n[00:05]next").into(),
                 ..source("manual")
             }],
             ..CachedTrackLyrics::default()
@@ -2643,12 +2639,12 @@ mod tests {
             id: id.into(),
             label: id.into(),
             origin: "cache".into(),
-            lines: vec![LyricLineItem {
+            lines: Arc::new([LyricLineItem {
                 time_ms: 0,
                 text: "line".into(),
                 words: Vec::new(),
                 end_ms: None,
-            }],
+            }]),
         }
     }
 
