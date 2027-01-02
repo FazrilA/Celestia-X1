@@ -196,17 +196,17 @@ Window {
     // Smooth Smart Auto-Position Animation State (eliminates sudden teleportation!)
     property real animX: 0
     property real animY: 0
-    property bool hasInitialPos: false
+    property bool componentReady: false
     property real committedTargetX: -9999
     property real committedTargetY: -9999
 
     onAnimXChanged: {
-        if (!dragging && hasInitialPos) {
+        if (!dragging && componentReady) {
             widgetWin.x = Math.round(animX)
         }
     }
     onAnimYChanged: {
-        if (!dragging && hasInitialPos) {
+        if (!dragging && componentReady) {
             widgetWin.y = Math.round(animY)
         }
     }
@@ -255,15 +255,15 @@ Window {
     property int dragOriginWinY: 0
 
     screen: targetScreen
-    visible: isEnabled && !Core.fullscreenActive
+    visible: componentReady && isEnabled && !Core.fullscreenActive
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
 
     width: targetW
     height: targetH
 
-    function syncFromMeta() {
-        if (dragging || resizing) return
+    function syncFromMeta(initial) {
+        if ((!initial && !componentReady) || dragging || resizing) return
         let nextX = screenX + metaX
         let nextY = screenY + metaY
         const useSmart = isClock && Core.clockAutoPlace && !Core.widgetsEditMode
@@ -281,8 +281,7 @@ Window {
             nextY = screenY + smartLocalY
         }
 
-        if (!hasInitialPos) {
-            hasInitialPos = true
+        if (initial) {
             committedTargetX = nextX
             committedTargetY = nextY
             animX = nextX
@@ -424,8 +423,10 @@ Window {
     }
 
     Component.onCompleted: {
-        syncFromMeta()
+        // Apply the initial position and native layer before Qt shows the window.
+        syncFromMeta(true)
         WinSurface.configureDesktopWidget(widgetWin, Core.widgetsEditMode)
+        componentReady = true
     }
 
     Component.onDestruction: {

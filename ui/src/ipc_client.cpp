@@ -12,6 +12,7 @@
 #include <QScopeGuard>
 #include <QtConcurrent/QtConcurrentRun>
 #include <wlanapi.h>
+#include <shellapi.h>
 #include <algorithm>
 #include <utility>
 
@@ -113,6 +114,11 @@ void IpcClient::stop() {
     if (m_connected) {
         m_connected = false;
         emit connectedChanged();
+    }
+    if (m_appIndexRefreshing) {
+        m_appIndexRefreshing = false;
+        m_appIndexError = QStringLiteral("App refresh was interrupted. Reconnect and try again.");
+        emit appIndexStatusChanged();
     }
 }
 
@@ -263,6 +269,18 @@ void IpcClient::readerLoop() {
                     QMetaObject::invokeMethod(this, [this, perfMap, trafficMap]() {
                         applyPerfUpdate(perfMap, trafficMap);
                     }, Qt::QueuedConnection);
+                } else if (type == QStringLiteral("internet_usage")) {
+                    const QVariantMap usage = obj.toVariantMap();
+                    QMetaObject::invokeMethod(this, [this, usage]() {
+                        m_internetUsage = usage;
+                        emit internetUsageChanged();
+                    }, Qt::QueuedConnection);
+                } else if (type == QStringLiteral("clear_usage_result")) {
+                    const int requestId = obj.value(QStringLiteral("request_id")).toInt();
+                    const bool success = obj.value(QStringLiteral("success")).toBool();
+                    QMetaObject::invokeMethod(this, [this, requestId, success]() {
+                        emit usageClearFinished(requestId, success);
+                    }, Qt::QueuedConnection);
                 } else if (type == QStringLiteral("toggle_launcher")) {
                     QMetaObject::invokeMethod(this, [this]() {
                         emit toggleLauncherRequested();
@@ -271,6 +289,15 @@ void IpcClient::readerLoop() {
                     const QString action = obj.value(QStringLiteral("action")).toString();
                     QMetaObject::invokeMethod(this, [this, action]() {
                         emit shortcutTriggered(action);
+                    }, Qt::QueuedConnection);
+                } else if (type == QStringLiteral("app_index_status")) {
+                    const bool refreshing = obj.value(QStringLiteral("refreshing")).toBool();
+                    const QString error = obj.value(QStringLiteral("error")).toString();
+                    QMetaObject::invokeMethod(this, [this, refreshing, error]() {
+                        if (!m_connected) return;
+                        m_appIndexRefreshing = refreshing;
+                        m_appIndexError = error;
+                        emit appIndexStatusChanged();
                     }, Qt::QueuedConnection);
                 } else if (type == QStringLiteral("launcher_results")) {
                     const QString query = obj.value(QStringLiteral("query")).toString();
@@ -339,6 +366,11 @@ void IpcClient::readerLoop() {
             }
             m_connected = false;
             emit connectedChanged();
+            if (m_appIndexRefreshing) {
+                m_appIndexRefreshing = false;
+                m_appIndexError = QStringLiteral("App refresh was interrupted. Reconnect and try again.");
+                emit appIndexStatusChanged();
+            }
         }, Qt::QueuedConnection);
 
         if (m_running.load()) {
@@ -575,6 +607,7 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     m_lyricsLineStartMs = lyricsLineStartMs;
     m_lyricsLineEndMs = lyricsLineEndMs;
     m_lyricsSourceId = lyricsSourceId;
+    m_lyricsTrackKey = lyrics.value(QStringLiteral("track_key")).toString();
     m_lyricsSource = lyricsSource;
     m_lyricsOrigin = lyricsOrigin;
     m_lyricsHasManualFile = lyricsHasManualFile;
@@ -633,7 +666,17 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     m_hotkeyStatuses = s.value(QStringLiteral("hotkey_statuses")).toList();
     m_wallpapers = s.value(QStringLiteral("wallpapers")).toMap();
     m_calendarEvents = s.value(QStringLiteral("calendar_events")).toList();
-    m_runningAudioApps = s.value(QStringLiteral("running_audio_apps")).toList();
+    QVariantList audioApps;
+    for (const auto &value : s.value(QStringLiteral("running_audio_apps")).toList()) {
+        QVariantMap app = value.toMap();
+        app.remove(QStringLiteral("peak"));
+        audioApps.append(app);
+    }
+    std::sort(audioApps.begin(), audioApps.end(), [](const QVariant &a, const QVariant &b) {
+        return a.toMap().value(QStringLiteral("pid")).toUInt() < b.toMap().value(QStringLiteral("pid")).toUInt();
+    });
+    const bool audioAppsChanged = audioApps != m_runningAudioApps;
+    if (audioAppsChanged) m_runningAudioApps = std::move(audioApps);
     m_runningWindows = s.value(QStringLiteral("running_windows")).toList();
     m_trayApps = s.value(QStringLiteral("tray_apps")).toList();
     m_weather = s.value(QStringLiteral("weather")).toMap();
@@ -672,6 +715,7 @@ void IpcClient::applySnapshot(const QVariantMap &s) {
     if (previousApps != m_launchpadApps) emit launchpadAppsChanged();
     if (previousNotifications != m_notifications) emit notificationsChanged();
     if (previousWindows != m_runningWindows) emit runningWindowsChanged();
+    if (audioAppsChanged) emit runningAudioAppsChanged();
     if (previousTray != m_trayApps) emit trayAppsChanged();
     if (previousCrypto != m_crypto) emit cryptoChanged();
     emit stateChanged();
@@ -1341,6 +1385,14 @@ void IpcClient::activateTrayApp(qulonglong hwnd, int pid) {
 }
 
 void IpcClient::trayIconAction(const QString &id, const QString &button) {
+    // The UI received the mouse click, so it can grant the tray app foreground rights directly.
+    for (const auto &item : std::as_const(m_trayApps)) {
+        const auto icon = item.toMap();
+        if (icon.value(QStringLiteral("id")).toString() != id) continue;
+        const auto pid = icon.value(QStringLiteral("pid")).toUInt();
+        if (pid) AllowSetForegroundWindow(pid);
+        break;
+    }
     QJsonObject obj;
     obj[QStringLiteral("type")] = QStringLiteral("tray_icon_action");
     obj[QStringLiteral("id")] = id;
@@ -1484,9 +1536,28 @@ void IpcClient::resetTrafficSession() {
     sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
 }
 
+void IpcClient::watchInternetUsage(int days) {
+    if (m_connected)
+        sendAppCommand(QJsonObject{{"type", "watch_internet_usage"}, {"days", days}});
+}
+
+bool IpcClient::startUsageHelper() {
+    if (!connected() || !QCoreApplication::arguments().contains(QStringLiteral("--ui"))) return false;
+    const auto exe = QCoreApplication::applicationFilePath().toStdWString();
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"runas", exe.c_str(),
+        L"--keyhook --usage-only", nullptr, SW_HIDE)) > 32;
+}
+
+int IpcClient::clearUsageHistory() {
+    m_usageClearRequestId = m_usageClearRequestId == 2147483647 ? 1 : m_usageClearRequestId + 1;
+    const auto command = QJsonObject{{"type", "clear_usage_history"}, {"request_id", m_usageClearRequestId}};
+    return sendJsonLine(QJsonDocument(command).toJson(QJsonDocument::Compact)) ? m_usageClearRequestId : 0;
+}
+
 void IpcClient::selectLyricsSource(const QString &sourceId) {
     QJsonObject obj;
     obj[QStringLiteral("type")] = QStringLiteral("select_lyrics_source");
+    obj[QStringLiteral("track_key")] = m_lyricsTrackKey;
     obj[QStringLiteral("source_id")] = sourceId;
     sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
 }
@@ -1731,6 +1802,15 @@ void IpcClient::searchApps(const QString &query) {
     obj[QStringLiteral("type")] = QStringLiteral("search_apps");
     obj[QStringLiteral("query")] = query;
     sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+void IpcClient::refreshApps() {
+    if (m_appIndexRefreshing) return;
+    m_appIndexError.clear();
+    m_appIndexRefreshing = sendJsonLine(QByteArrayLiteral("{\"type\":\"refresh_apps\"}"));
+    if (!m_appIndexRefreshing)
+        m_appIndexError = QStringLiteral("Could not request app refresh. Reconnect and try again.");
+    emit appIndexStatusChanged();
 }
 
 void IpcClient::launchApp(const QString &path) {

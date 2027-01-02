@@ -12,9 +12,10 @@ path = "src/lib.rs"
 [dependencies]
 celestia-protocol = { path = "../protocol" }
 anyhow.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, features = ["serde"] }
 image.workspace = true
 notify.workspace = true
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "fallible_uint"] }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
@@ -28,4 +29,14 @@ windows = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
     "Win32_Media_KernelStreaming",
+    "Win32_Networking_WinSock",
+    "Win32_System_Services",
+    "Win32_UI_HiDpi",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Time",
+    "Win32_System_RemoteDesktop",
+    "Win32_Storage_Packaging_Appx",
 ] }
+
+[dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }

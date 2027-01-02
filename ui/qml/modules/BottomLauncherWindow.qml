@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls.Basic as Controls
 import QtQuick.Layouts
 import CelestiaUI
 import "../components/SurfaceLayout.js" as SurfaceLayout
@@ -567,6 +568,50 @@ Window {
                             color: Theme.textSecondary
                             opacity: 0.7
                         }
+                    }
+                }
+
+                RowLayout {
+                    visible: !launcherWin.fileSearchMode
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    NavigationButton {
+                        id: refreshButton
+                        objectName: "launcherRefreshApps"
+                        implicitWidth: 104
+                        label: Core.appIndexRefreshing ? "Refreshing…" : "Refresh apps"
+                        enabled: Core.connected && !Core.appIndexRefreshing
+                        activeFocusOnTab: true
+                        border.width: activeFocus ? 1 : 0
+                        border.color: Theme.accent
+                        Accessible.description: "Reload installed apps for Launcher and Launchpad Quick Pick."
+                        Controls.ToolTip.visible: refreshHover.hovered || activeFocus
+                        Controls.ToolTip.text: Accessible.description
+                        Controls.ToolTip.delay: 500
+                        HoverHandler { id: refreshHover }
+                        Keys.onReturnPressed: if (enabled) clicked()
+                        Keys.onEnterPressed: if (enabled) clicked()
+                        Keys.onSpacePressed: if (enabled) clicked()
+                        Keys.onEscapePressed: launcherWin.closeLauncher()
+                        onClicked: {
+                            searchDebounceTimer.stop()
+                            Core.searchApps(searchInput.text)
+                            Core.refreshApps()
+                        }
+                    }
+
+                    Text {
+                        objectName: "launcherRefreshStatus"
+                        Layout.fillWidth: true
+                        text: Core.appIndexError || (Core.appIndexRefreshing
+                              ? "Updating installed apps…" : "Also updates Launchpad Quick Pick")
+                        textFormat: Text.PlainText
+                        color: Core.appIndexError ? Theme.error : Theme.textSecondary
+                        font.pixelSize: 10
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
                     }
                 }
 

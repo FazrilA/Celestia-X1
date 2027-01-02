@@ -15,10 +15,11 @@
 //! - Human-readable disk cache (`Artist - Title [provider].lrc`) + corrupt-cache self-healing +
 //!   negative caching (60 min) + HTTP 429/5xx exponential provider backoff.
 
+use crate::audio_viz::running_audio_apps;
 use crate::http_client::{http_get_detailed, url_encode, HttpFetchResult};
 use celestia_protocol::config_dir;
 use celestia_protocol::ipc::{
-    LyricLineItem, LyricSourceItem, LyricWordItem, LyricsInfo, MediaInfo,
+    LyricLineItem, LyricSourceItem, LyricWordItem, LyricsInfo, MediaInfo, RunningAudioApp,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -48,16 +49,29 @@ struct CachedTrackLyrics {
     artist: String,
     title: String,
     active_source_id: String,
-    source_manually_selected: bool,
+    preferred_source_id: String,
     has_manual_file: bool,
     status_note: String,
     sources: Vec<SourceLyrics>,
+}
+
+impl CachedTrackLyrics {
+    fn update_active_source(&mut self) {
+        self.active_source_id = self
+            .sources
+            .iter()
+            .find(|source| source.id == self.preferred_source_id)
+            .or_else(|| self.sources.first())
+            .map(|source| source.id.clone())
+            .unwrap_or_default();
+    }
 }
 
 #[derive(Clone)]
 struct FetchReq {
     generation: u64,
     track_key: String,
+    preferred_source_id: String,
     artist: String,
     title: String,
     dur_sec: u64,
@@ -78,6 +92,7 @@ pub struct LyricsManager {
     generation: Arc<AtomicU64>,
     cache_dir: PathBuf,
     manual_dir: PathBuf,
+    source_preferences: HashMap<String, String>,
     last_requested_key: String,
     last_artist: String,
     last_title: String,
@@ -109,6 +124,8 @@ impl LyricsManager {
         let generation_bg = Arc::clone(&generation);
         let cache_dir = config_dir().join("lyrics_cache");
         let manual_dir = config_dir().join("lyrics").join("manual");
+        let source_preferences =
+            read_source_preferences(&manual_dir.with_file_name("sources.json"));
         let _ = fs::create_dir_all(&cache_dir);
         let _ = fs::create_dir_all(&manual_dir);
         cleanup_legacy_miss_files(&cache_dir);
@@ -156,6 +173,7 @@ impl LyricsManager {
             generation,
             cache_dir,
             manual_dir,
+            source_preferences,
             last_requested_key: String::new(),
             last_artist: String::new(),
             last_title: String::new(),
@@ -187,24 +205,43 @@ impl LyricsManager {
         self.language_mode = language_mode;
         self.karaoke_offset_ms = karaoke_offset_ms.clamp(-3000, 3000);
         self.karaoke_max_line_ms = karaoke_max_line_ms.clamp(1500, 12_000);
-        if !self.last_requested_key.is_empty() {
+        if !self.last_requested_key.is_empty() && (lang_changed || whitelist_changed) {
             if !self.is_allowed_app(&self.last_app_id, &self.last_app_name) {
                 self.clear_current();
-            } else if lang_changed || whitelist_changed {
+            } else {
                 self.force_refresh_current();
             }
         }
     }
 
-    pub fn select_source(&self, source_id: &str) {
+    pub fn select_source(&mut self, track_key: &str, source_id: &str) {
         let mut g = self.cache.lock().unwrap();
-        if g.sources.iter().any(|s| s.id == source_id) {
-            g.active_source_id = source_id.to_string();
-            g.source_manually_selected = true;
+        if track_key.is_empty()
+            || track_key != self.last_requested_key
+            || track_key != g.track_key
+            || !g.sources.iter().any(|s| s.id == source_id)
+        {
+            return;
+        }
+        g.preferred_source_id = source_id.to_string();
+        g.update_active_source();
+        drop(g);
+        self.source_preferences
+            .insert(track_key.to_string(), source_id.to_string());
+        if let Err(err) = save_source_preferences(
+            &self.manual_dir.with_file_name("sources.json"),
+            &self.source_preferences,
+        ) {
+            warn!(%err, "Cannot save preferred lyrics source");
         }
     }
 
     fn enqueue_fetch(&self, mut req: FetchReq) {
+        req.preferred_source_id = self
+            .source_preferences
+            .get(&req.track_key)
+            .cloned()
+            .unwrap_or_default();
         req.generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.tx.send(req);
     }
@@ -218,6 +255,7 @@ impl LyricsManager {
         self.enqueue_fetch(FetchReq {
             generation: 0,
             track_key: self.last_requested_key.clone(),
+            preferred_source_id: String::new(),
             artist: self.last_artist.clone(),
             title: self.last_title.clone(),
             dur_sec: self.last_dur_sec,
@@ -251,10 +289,12 @@ impl LyricsManager {
     }
 
     pub fn open_manual_dir(&self) {
-        let _ = fs::create_dir_all(&self.manual_dir);
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(&self.manual_dir)
-            .spawn();
+        if let Err(err) = fs::create_dir_all(&self.manual_dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| crate::launcher::shell_launch(&self.manual_dir.to_string_lossy(), false))
+        {
+            warn!(%err, "Cannot open the manual lyrics folder");
+        }
     }
 
     pub fn import_manual_lrc(&mut self, source_file: &str) -> anyhow::Result<String> {
@@ -309,11 +349,10 @@ impl LyricsManager {
         let cache_count = self.cache_entries_count;
         let manual_dir_str = self.manual_dir.to_string_lossy().to_string();
 
-        if !media.has_media
-            || media.title.trim().is_empty()
-            || !self.is_allowed_app(&media.app_id, &media.app_name)
-        {
-            if !self.last_requested_key.is_empty() {
+        // A player can drop its session or metadata on stop and restore the track on play.
+        let track_available = media.has_media && !media.title.trim().is_empty();
+        if !track_available || !self.is_allowed_app(&media.app_id, &media.app_name) {
+            if track_available && !self.last_requested_key.is_empty() {
                 self.clear_current();
             }
             return LyricsInfo {
@@ -346,6 +385,7 @@ impl LyricsManager {
             self.enqueue_fetch(FetchReq {
                 generation: 0,
                 track_key: track_key.clone(),
+                preferred_source_id: String::new(),
                 artist: clean_artist,
                 title: clean_title,
                 dur_sec: self.last_dur_sec,
@@ -432,6 +472,7 @@ impl LyricsManager {
 
         LyricsInfo {
             has_lyrics: true,
+            track_key,
             current_line,
             next_line,
             active_index: active_idx.map(|i| i as i32).unwrap_or(-1),
@@ -490,10 +531,59 @@ impl LyricsManager {
     }
 
     fn is_allowed_app(&self, app_id: &str, app_name: &str) -> bool {
-        self.whitelist
-            .iter()
-            .any(|entry| matches_lyrics_whitelist(entry, app_id, app_name))
+        if self.whitelist.iter().any(|entry| {
+            lyrics_pid_entry(entry).is_none() && matches_lyrics_whitelist(entry, app_id, app_name)
+        }) {
+            return true;
+        }
+        self.whitelist.iter().any(|entry| {
+            lyrics_pid_entry(entry)
+                .is_some_and(|(exe, _)| exe.is_empty() || matches_media_exe(exe, app_id, app_name))
+        }) && matches_lyrics_pid(&self.whitelist, app_id, app_name, &running_audio_apps())
     }
+}
+
+fn lyrics_pid_entry(entry: &str) -> Option<(&str, u32)> {
+    let (exe, pid) = entry.rsplit_once(':').unwrap_or(("", entry));
+    Some((exe.trim(), pid.trim().parse().ok()?))
+}
+
+fn matches_media_exe(exe: &str, app_id: &str, app_name: &str) -> bool {
+    let exe = exe.to_ascii_lowercase();
+    let stem = exe.trim_end_matches(".exe");
+    !stem.is_empty()
+        && (app_name
+            .trim()
+            .to_ascii_lowercase()
+            .trim_end_matches(".exe")
+            == stem
+            || app_id
+                .split(['\\', '/', '.', '!'])
+                .any(|part| part.eq_ignore_ascii_case(stem)))
+}
+
+fn matches_lyrics_pid(
+    entries: &[String],
+    app_id: &str,
+    app_name: &str,
+    apps: &[RunningAudioApp],
+) -> bool {
+    let mut matches = apps
+        .iter()
+        .filter(|app| matches_media_exe(&app.exe_name, app_id, app_name));
+    let Some(app) = matches.next() else {
+        return false;
+    };
+    // shortcut: GSMTC does not expose a PID, require one matching audio process until the session can be attributed directly.
+    matches.next().is_none()
+        && entries.iter().any(|entry| {
+            lyrics_pid_entry(entry).is_some_and(|(exe, pid)| {
+                let exe = exe.to_ascii_lowercase();
+                pid == app.pid
+                    && (exe.is_empty()
+                        || exe.trim_end_matches(".exe") == app.exe_name.trim_end_matches(".exe"))
+            })
+        })
 }
 
 fn line_bounds(lines: &[LyricLineItem], index: usize, fallback_ms: u64) -> (u64, u64) {
@@ -761,6 +851,31 @@ fn clear_miss(cache_dir: &Path, provider: &str, artist: &str, title: &str) {
     }
 }
 
+fn read_source_preferences(path: &Path) -> HashMap<String, String> {
+    match fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|err| {
+            warn!(%err, "Cannot read preferred lyrics sources");
+            HashMap::new()
+        }),
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                warn!(%err, "Cannot read preferred lyrics sources");
+            }
+            HashMap::new()
+        }
+    }
+}
+
+fn save_source_preferences(
+    path: &Path,
+    preferences: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, serde_json::to_vec(preferences)?)?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
 fn fetch_all_sources(
     cache_dir: &Path,
     manual_dir: &Path,
@@ -814,33 +929,25 @@ fn fetch_all_sources(
         track_key: req.track_key.clone(),
         artist: req.artist.clone(),
         title: req.title.clone(),
-        active_source_id: previous.active_source_id.clone(),
-        source_manually_selected: previous.source_manually_selected,
+        active_source_id: String::new(),
+        preferred_source_id: req.preferred_source_id.clone(),
         has_manual_file,
         status_note,
         sources,
     };
-    if !initial
-        .sources
-        .iter()
-        .any(|source| source.id == initial.active_source_id)
-    {
-        initial.source_manually_selected = false;
-    }
-    if !initial.source_manually_selected {
-        initial.active_source_id = initial
-            .sources
-            .first()
-            .map(|source| source.id.clone())
-            .unwrap_or_default();
-    }
-
     {
         let mut current = shared_cache.lock().unwrap();
-        if generation.load(Ordering::Acquire) == req.generation {
-            *current = initial;
-            let _ = notify_tx.send(());
+        if generation.load(Ordering::Acquire) != req.generation {
+            return;
         }
+        if current.track_key == req.track_key && !current.preferred_source_id.is_empty() {
+            initial
+                .preferred_source_id
+                .clone_from(&current.preferred_source_id);
+        }
+        initial.update_active_source();
+        *current = initial;
+        let _ = notify_tx.send(());
     }
 
     let readable_stem = readable_filename(&req.artist, &req.title);
@@ -876,65 +983,63 @@ fn fetch_all_sources(
 
         handles.push(std::thread::spawn(move || {
             let result = (|| -> Option<SourceLyrics> {
-                // Human-readable YASB-style cache filename: "Artist - Title [provider].lrc"
-                let cache_name = if lang_mode == "original" {
-                    format!("{rstem_c} [{pid_s}].lrc")
-                } else {
-                    format!("{rstem_c} [{pid_s}_{lang_mode}].lrc")
-                };
-                let legacy_cache_file = cdir.join(&cache_name);
-                // Keep old line-only caches usable while refreshing rich providers' word timing.
-                let cache_name = if matches!(
+                let rich = matches!(
                     pid_s.as_str(),
                     "portato" | "unison" | "binilyrics" | "better_lyrics"
-                ) {
-                    cache_name.replace("].lrc", "_timed_v1].lrc")
-                } else {
-                    cache_name
+                );
+                let path_for = |lang: &str, timed: bool| {
+                    let suffix = if lang == "original" {
+                        String::new()
+                    } else {
+                        format!("_{lang}")
+                    };
+                    let version = if timed { "_timed_v1" } else { "" };
+                    cdir.join(format!("{rstem_c} [{pid_s}{suffix}{version}].lrc"))
                 };
-                let cache_file = cdir.join(cache_name);
-
+                let cache_file = path_for(&lang_mode, rich);
                 if force {
                     clear_miss(&cdir, &pid_s, &art, &tit);
-                    let _ = fs::remove_file(&cache_file);
                 }
 
-                // 1. Check persistent local cache first
-                if cache_on && !force {
-                    if let Ok(cached_raw) = fs::read_to_string(&cache_file) {
-                        let lines = parse_lrc(&cached_raw);
-                        if validate_lyrics_lines(&lines) {
-                            return Some(SourceLyrics {
+                // Publish usable lyrics before a refresh, even if duration arrived late offline.
+                if cache_on {
+                    let mut candidates = vec![cache_file.clone()];
+                    if rich {
+                        candidates.push(path_for(&lang_mode, false));
+                    }
+                    if lang_mode != "original" {
+                        if rich {
+                            candidates.push(path_for("original", true));
+                        }
+                        candidates.push(path_for("original", false));
+                    }
+                    for path in candidates {
+                        let Ok(raw) = fs::read_to_string(&path) else {
+                            continue;
+                        };
+                        let lines = parse_lrc(&raw);
+                        if !validate_lyrics_lines(&lines) {
+                            continue;
+                        }
+                        publish_source(
+                            &cache_c,
+                            &generation_c,
+                            req_generation,
+                            &track_key,
+                            SourceLyrics {
                                 id: pid_s.clone(),
                                 label: lbl_s.clone(),
                                 origin: "cache".into(),
                                 lines,
-                            });
-                        } else {
-                            let _ = fs::remove_file(&cache_file);
+                            },
+                            &notify_c,
+                        );
+                        if !force && path == cache_file {
+                            return None;
                         }
+                        break;
                     }
-                    if legacy_cache_file != cache_file {
-                        if let Ok(raw) = fs::read_to_string(&legacy_cache_file) {
-                            let lines = parse_lrc(&raw);
-                            if validate_lyrics_lines(&lines) {
-                                publish_source(
-                                    &cache_c,
-                                    &generation_c,
-                                    req_generation,
-                                    &track_key,
-                                    SourceLyrics {
-                                        id: pid_s.clone(),
-                                        label: lbl_s.clone(),
-                                        origin: "cache".into(),
-                                        lines,
-                                    },
-                                    &notify_c,
-                                );
-                            }
-                        }
-                    }
-                    if is_recent_miss(&cdir, &pid_s, &art, &tit) {
+                    if !force && is_recent_miss(&cdir, &pid_s, &art, &tit) {
                         return None;
                     }
                 }
@@ -981,7 +1086,17 @@ fn fetch_all_sources(
                                 } else {
                                     format!("[ti:{tit}]\n[ar:{art}]\n{raw_lrc}")
                                 };
-                                let _ = fs::write(&cache_file, &with_meta);
+                                let tmp = cache_file.with_extension(format!(
+                                    "{}.{}.tmp",
+                                    std::process::id(),
+                                    req_generation
+                                ));
+                                if let Err(err) = fs::write(&tmp, with_meta)
+                                    .and_then(|_| fs::rename(&tmp, &cache_file))
+                                {
+                                    let _ = fs::remove_file(tmp);
+                                    warn!(%err, "Cannot update lyrics cache");
+                                }
                                 clear_miss(&cdir, &pid_s, &art, &tit);
                             }
                             Some(SourceLyrics {
@@ -1080,15 +1195,7 @@ fn publish_source(
     current
         .sources
         .sort_by_key(|item| source_priority(&item.id));
-    if !current.source_manually_selected
-        || !current
-            .sources
-            .iter()
-            .any(|item| item.id == current.active_source_id)
-    {
-        current.active_source_id = current.sources[0].id.clone();
-        current.source_manually_selected = false;
-    }
+    current.update_active_source();
     let source_count = current.sources.len();
     let artist = current.artist.clone();
     let title = current.title.clone();
@@ -2327,6 +2434,7 @@ mod tests {
         let req = FetchReq {
             generation: 1,
             track_key: "artist|song".into(),
+            preferred_source_id: String::new(),
             artist: "artist".into(),
             title: "song".into(),
             dur_sec: 120,
@@ -2378,6 +2486,55 @@ mod tests {
         assert_eq!(upgraded.sources[0].id, "portato");
         assert_eq!(upgraded.sources[0].lines[0].text, "la la");
         assert_eq!(upgraded.sources[0].lines[0].words[0].start_utf16, Some(3));
+
+        // A new MusicBee session may report the duration after the first fetch starts.
+        let plain = directory.join("artist - song [lrclib].lrc");
+        fs::write(&plain, legacy).unwrap();
+        let (mut mgr, requests) = manager_without_worker();
+        mgr.whitelist = celestia_protocol::config::LyricsConfig::default().whitelist;
+        mgr.source_preferences
+            .insert(req.track_key.clone(), "lrclib".into());
+        let mut media = MediaInfo {
+            has_media: true,
+            is_playing: true,
+            app_id: "MusicBee.exe".into(),
+            artist: "artist".into(),
+            title: "song".into(),
+            ..MediaInfo::default()
+        };
+        mgr.resolve(&media);
+        assert_eq!(requests.try_recv().unwrap().track_key, req.track_key);
+        media.duration_ms = 120_000;
+        mgr.resolve(&media);
+        let refresh = requests.try_recv().unwrap();
+        assert!(refresh.force_refresh);
+        fetch_all_sources(
+            &directory,
+            &directory.join("manual"),
+            &backoff,
+            &refresh,
+            &mgr.cache,
+            &mgr.generation,
+            &notify,
+        );
+        assert_eq!(mgr.resolve(&media).source_id, "lrclib");
+        assert_eq!(fs::read_to_string(&plain).unwrap(), legacy);
+        assert_eq!(mgr.cache.lock().unwrap().sources[0].lines[0].text, "la la");
+        let translated = FetchReq {
+            language_mode: "translation".into(),
+            ..req
+        };
+        *cache.lock().unwrap() = CachedTrackLyrics::default();
+        fetch_all_sources(
+            &directory,
+            &directory.join("manual"),
+            &backoff,
+            &translated,
+            &cache,
+            &generation,
+            &notify,
+        );
+        assert_eq!(cache.lock().unwrap().sources.len(), 5);
         assert!(backoff
             .lock()
             .unwrap()
@@ -2537,6 +2694,32 @@ mod tests {
         assert!(!matches_lyrics_whitelist("foobar2000", "", "foo"));
     }
 
+    #[test]
+    fn lyrics_pid_requires_the_only_matching_audio_process() {
+        let spotify = |pid| RunningAudioApp {
+            pid,
+            exe_name: "spotify".into(),
+            device_name: String::new(),
+            active: true,
+            peak: 0.0,
+        };
+        let allowed = |entry: &str, apps: &[RunningAudioApp]| {
+            matches_lyrics_pid(
+                &[entry.into()],
+                "SpotifyAB.SpotifyMusic_id!Spotify",
+                "Spotify",
+                apps,
+            )
+        };
+        assert!(allowed("Spotify.exe:12", &[spotify(12)]));
+        assert!(allowed("12", &[spotify(12)]));
+        assert!(!allowed("spotify:12", &[spotify(13)]));
+        assert!(!allowed("spotify:12", &[]));
+        assert!(!allowed("spotify:12", &[spotify(12), spotify(13)]));
+        assert!(!allowed("spot:12", &[spotify(12)]));
+        assert!(!allowed("other:12", &[spotify(12)]));
+    }
+
     fn manager_without_worker() -> (LyricsManager, mpsc::Receiver<FetchReq>) {
         let (tx, rx) = mpsc::channel();
         (
@@ -2546,6 +2729,7 @@ mod tests {
                 generation: Arc::new(AtomicU64::new(0)),
                 cache_dir: PathBuf::new(),
                 manual_dir: PathBuf::new(),
+                source_preferences: HashMap::new(),
                 last_requested_key: String::new(),
                 last_artist: String::new(),
                 last_title: String::new(),
@@ -2562,6 +2746,32 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn same_track_reuses_lyrics_after_media_session_disappears() {
+        let (mut mgr, requests) = manager_without_worker();
+        let mut media = MediaInfo {
+            has_media: true,
+            is_playing: true,
+            title: "song".into(),
+            app_id: "spotify.exe".into(),
+            ..MediaInfo::default()
+        };
+        mgr.resolve(&media);
+        let request = requests.try_recv().unwrap();
+        *mgr.cache.lock().unwrap() = CachedTrackLyrics {
+            track_key: request.track_key,
+            sources: vec![source("lrclib")],
+            ..CachedTrackLyrics::default()
+        };
+        assert!(mgr.resolve(&media).has_lyrics);
+        assert!(!mgr.resolve(&MediaInfo::default()).has_lyrics);
+        let title = std::mem::take(&mut media.title);
+        assert!(!mgr.resolve(&media).has_lyrics);
+        media.title = title;
+        assert!(mgr.resolve(&media).has_lyrics);
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
@@ -2716,7 +2926,7 @@ mod tests {
         let cache = Arc::new(Mutex::new(CachedTrackLyrics {
             track_key: "artist|song".into(),
             active_source_id: "unison".into(),
-            source_manually_selected: true,
+            preferred_source_id: "unison".into(),
             sources: vec![source("unison")],
             ..CachedTrackLyrics::default()
         }));
@@ -2734,6 +2944,67 @@ mod tests {
 
         let current = cache.lock().unwrap();
         assert_eq!(current.active_source_id, "unison");
-        assert!(current.source_manually_selected);
+        assert_eq!(current.preferred_source_id, "unison");
+    }
+
+    #[test]
+    fn remembers_explicit_sources_per_track_and_uses_them_when_available() {
+        let dir =
+            std::env::temp_dir().join(format!("celestia-lyrics-sources-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sources.json");
+        let (mut mgr, requests) = manager_without_worker();
+        mgr.manual_dir = dir.join("manual");
+        mgr.cache_enabled = false;
+        let mut media = MediaInfo {
+            has_media: true,
+            title: "First".into(),
+            artist: "Artist".into(),
+            app_id: "spotify.exe".into(),
+            ..MediaInfo::default()
+        };
+        for (title, id) in [("First", "unison"), ("Second", "lrclib")] {
+            media.title = title.into();
+            mgr.resolve(&media);
+            let req = requests.try_recv().unwrap();
+            *mgr.cache.lock().unwrap() = CachedTrackLyrics {
+                track_key: req.track_key.clone(),
+                sources: vec![source("portato"), source(id)],
+                ..CachedTrackLyrics::default()
+            };
+            mgr.select_source(&req.track_key, id);
+            mgr.select_source(&req.track_key, "unavailable");
+            mgr.select_source("old|track", "portato");
+            assert_eq!(mgr.resolve(&media).source_id, id);
+        }
+        let (mut reopened, requests) = manager_without_worker();
+        reopened.source_preferences = read_source_preferences(&path);
+        assert_eq!(reopened.source_preferences.len(), 2);
+        for (title, id) in [("First", "unison"), ("Second", "lrclib")] {
+            media.title = title.into();
+            reopened.resolve(&media);
+            let req = requests.try_recv().unwrap();
+            assert_eq!(req.preferred_source_id, id);
+            *reopened.cache.lock().unwrap() = CachedTrackLyrics {
+                track_key: req.track_key.clone(),
+                preferred_source_id: req.preferred_source_id,
+                ..CachedTrackLyrics::default()
+            };
+            let (notify, _updates) = mpsc::channel();
+            for (arrived, expected) in [("portato", "portato"), (id, id)] {
+                publish_source(
+                    &reopened.cache,
+                    &reopened.generation,
+                    req.generation,
+                    &req.track_key,
+                    source(arrived),
+                    &notify,
+                );
+                assert_eq!(reopened.resolve(&media).source_id, expected);
+            }
+        }
+        assert_eq!(read_source_preferences(&path), reopened.source_preferences);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

@@ -44,10 +44,9 @@ extern "C" __declspec(dllexport) int celestia_run_ui(int argc, char *argv[]) {
     IpcClient ipcClient;
     WinSurfaceHelper surfaceHelper;
 
-    QObject::connect(&ipcClient, &IpcClient::shutdownRequested, &app, [&]() {
-        surfaceHelper.unregisterAllAppBars();
-        ipcClient.stop();
-        app.quit();
+    // Drawers veto ordinary window closes. Core shutdown must still reach aboutToQuit.
+    QObject::connect(&ipcClient, &IpcClient::shutdownRequested, &app, [] {
+        QCoreApplication::exit(0);
     });
 
     QObject::connect(&app, &QCoreApplication::aboutToQuit, [&]() {

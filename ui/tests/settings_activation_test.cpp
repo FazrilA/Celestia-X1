@@ -31,7 +31,7 @@ private slots:
         } changes(hwnd);
         qApp->installNativeEventFilter(&changes);
         const QRectF pill(50.2, 12.2, 100.4, 32.4);
-        surface.setLyricsMask(&lyrics, pill, {});
+        surface.setSurfaceMask(&lyrics, pill, {});
         QVERIFY(lyrics.mask().contains(pill.toAlignedRect()));
         QVERIFY(!lyrics.mask().contains(QPoint(400, 400)));
         const auto nativeRegion = CreateRectRgn(0, 0, 0, 0);
@@ -42,7 +42,7 @@ private slots:
         changes.count = 0;
         for (bool expanded : {true, false, true, false}) {
             surface.setLyricsLayerMode(&lyrics, "always_on_top", expanded);
-            surface.setLyricsMask(&lyrics, pill, {});
+            surface.setSurfaceMask(&lyrics, pill, {});
             QCOMPARE(lyrics.winId(), reinterpret_cast<WId>(hwnd));
             QVERIFY(lyrics.isVisible());
         }

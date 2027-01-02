@@ -117,6 +117,7 @@ struct MediaSession {
     last_known_playing: bool,
     optimistic_play: Option<(bool, Instant)>,
     optimistic_seek: Option<(u64, Instant)>,
+    last_raw_pos_ms: u64,
     last_timeline_pos_ms: u64,
     last_timeline_utc: i64,
     last_timeline_at: Instant,
@@ -245,6 +246,7 @@ impl MediaSession {
             last_known_playing: false,
             optimistic_play: None,
             optimistic_seek: None,
+            last_raw_pos_ms: 0,
             last_timeline_pos_ms: 0,
             last_timeline_utc: 0,
             last_timeline_at: Instant::now(),
@@ -293,6 +295,7 @@ impl MediaSession {
                 self.cached_artist.clear();
                 self.cached_duration_ms = 0;
                 self.force_props_refresh = true;
+                self.was_playing = false;
                 return MediaInfo::default();
             }
         };
@@ -358,8 +361,7 @@ impl MediaSession {
         } else {
             Duration::from_secs(5)
         };
-        let track_jumped_back =
-            raw_pos_ms < self.last_timeline_pos_ms && self.last_timeline_pos_ms > 4_000;
+        let track_jumped_back = raw_pos_ms < self.last_raw_pos_ms && self.last_raw_pos_ms > 4_000;
         let need_props = self.force_props_refresh
             || app_raw != self.cached_app_raw
             || is_playing != self.was_playing
@@ -369,21 +371,22 @@ impl MediaSession {
             || self.cached_props_at.elapsed() >= props_ttl;
 
         if need_props {
-            let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|op| op.get()) else {
+            if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|op| op.get()) {
+                self.cached_title = props
+                    .Title()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default();
+                self.cached_artist = props
+                    .Artist()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default();
+                self.cached_app_raw = app_raw.clone();
+                self.cached_duration_ms = duration_ms;
+                self.cached_props_at = Instant::now();
+                self.force_props_refresh = false;
+            } else if app_raw != self.cached_app_raw {
                 return MediaInfo::default();
-            };
-            self.cached_title = props
-                .Title()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default();
-            self.cached_artist = props
-                .Artist()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default();
-            self.cached_app_raw = app_raw.clone();
-            self.cached_duration_ms = duration_ms;
-            self.cached_props_at = Instant::now();
-            self.force_props_refresh = false;
+            }
         }
 
         let title = self.cached_title.clone();
@@ -399,8 +402,10 @@ impl MediaSession {
             .map(|d| (d.as_nanos() / 100) as i64 + WINRT_EPOCH_OFFSET_100NS)
             .unwrap_or(0);
         let has_valid_utc = last_updated_utc > WINRT_EPOCH_OFFSET_100NS && now_winrt_100ns > 0;
+        // The resumed playback anchor can differ from the last sample published by the player.
         let timeline_changed =
-            raw_pos_ms != self.last_timeline_pos_ms || last_updated_utc != self.last_timeline_utc;
+            raw_pos_ms != self.last_raw_pos_ms || last_updated_utc != self.last_timeline_utc;
+        self.last_raw_pos_ms = raw_pos_ms;
 
         let track_key = format!("{app_name}|{title}|{artist}");
         if track_key != self.last_track_key {
@@ -449,9 +454,6 @@ impl MediaSession {
             self.frozen_pos_ms = clamped;
             clamped
         } else {
-            if timeline_changed {
-                self.frozen_pos_ms = raw_pos_ms;
-            }
             self.frozen_pos_ms
         };
         self.was_playing = is_playing;
@@ -535,6 +537,7 @@ impl MediaSession {
             let _ = op.get();
         }
         self.last_timeline_pos_ms = position_ms;
+        self.last_raw_pos_ms = position_ms;
         self.last_timeline_utc = 0;
         self.last_timeline_at = Instant::now();
         self.frozen_pos_ms = position_ms;

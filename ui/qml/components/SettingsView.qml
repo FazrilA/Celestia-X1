@@ -134,6 +134,7 @@ Item {
     }
 
     readonly property var lyrCfg: Core.lyricsConfig || ({})
+    property string manualLyricsPathDraft: ""
     readonly property var vizCfg: Core.visualizerConfig || ({})
     readonly property var hkCfg: Core.hotkeysConfig || ({})
     readonly property var globalShortcutItems: [
@@ -324,6 +325,7 @@ Item {
         case 9: return tab9Loader.item
         case 10: return typographyLoader.item
         case 11: return cheatSheetLoader.item
+        case 12: return internetUsageLoader.item
         default: return null
         }
     }
@@ -360,15 +362,26 @@ Item {
                         { label: "Wallpaper" },
                         { label: "Bar Layout" },
                         { label: "Popups & Drawers" },
-                        { label: "Cheat sheet", tab: 11 }
+                        { label: "Cheat sheet", tab: 11 },
+                        { label: "Internet Usage", tab: 12 }
                     ]
                     delegate: StyledRect {
+                        id: tabButton
                         required property var modelData
                         required property int index
                         readonly property int tabIndex: modelData.tab === undefined ? index : modelData.tab
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         radius: 7
+                        border.width: activeFocus ? 2 : 0
+                        border.color: root.currentTab === tabIndex ? Theme.textOnAccent : Theme.accent
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.PageTab
+                        Accessible.name: modelData.label
+                        Accessible.selected: root.currentTab === tabIndex
+                        Accessible.onPressAction: root.currentTab = tabIndex
+                        Keys.onReturnPressed: root.currentTab = tabIndex
+                        Keys.onSpacePressed: root.currentTab = tabIndex
                         color: root.currentTab === tabIndex
                                ? Theme.accent
                                : (stTabMa.containsMouse ? Theme.surfaceContainerHigh : "transparent")
@@ -388,7 +401,10 @@ Item {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.currentTab = tabIndex
+                            onClicked: {
+                                tabButton.forceActiveFocus(Qt.MouseFocusReason)
+                                root.currentTab = tabIndex
+                            }
                         }
                     }
                 }
@@ -1888,9 +1904,14 @@ Item {
                                     id: manualLrcPathInput
                                     anchors.fill: parent; anchors.leftMargin: 7; anchors.rightMargin: 7
                                     verticalAlignment: TextInput.AlignVCenter
+                                    text: root.manualLyricsPathDraft
+                                    onTextEdited: root.manualLyricsPathDraft = text
                                     font.family: SettingsFonts.body; font.pixelSize: SettingsFonts.bodySize; color: Theme.textPrimary; clip: true
                                     onAccepted: {
-                                        if (text.trim().length > 0) { Core.importManualLyrics(text.trim()); text = "" }
+                                        if (text.trim().length > 0) {
+                                            Core.importManualLyrics(text.trim())
+                                            root.manualLyricsPathDraft = ""
+                                        }
                                     }
                                     SettingsText {
                                         anchors.verticalCenter: parent.verticalCenter
@@ -1908,7 +1929,7 @@ Item {
                                     onClicked: {
                                         if (manualLrcPathInput.text.trim().length > 0) {
                                             Core.importManualLyrics(manualLrcPathInput.text.trim())
-                                            manualLrcPathInput.text = ""
+                                            root.manualLyricsPathDraft = ""
                                         }
                                     }
                                 }
@@ -2269,7 +2290,7 @@ Item {
             }
             }
         }
-        Loader { id: tab3Loader; objectName: "settingsTab3Loader"; Layout.fillWidth: true; Layout.fillHeight: true; visible: root.currentTab === 3; active: root.currentTab === 3 || item !== null; sourceComponent: tab3Component }
+        Loader { id: tab3Loader; objectName: "settingsTab3Loader"; Layout.fillWidth: true; Layout.fillHeight: true; visible: root.currentTab === 3; active: visible; sourceComponent: tab3Component }
 
         // =================================================================
         // TAB 4: CRYPTO WATCHLIST MANAGER
@@ -3029,6 +3050,15 @@ Item {
             active: root.currentTab === 10
             visible: active
             source: "SettingsTypographyView.qml"
+        }
+        Loader {
+            id: internetUsageLoader
+            objectName: "settingsInternetUsageLoader"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            active: root.currentTab === 12
+            visible: active
+            source: "InternetUsageView.qml"
         }
         Component {
             id: cheatSheetComponent

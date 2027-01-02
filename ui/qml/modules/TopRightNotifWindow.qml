@@ -17,6 +17,8 @@ Window {
     readonly property string screenName: targetScreen ? targetScreen.name : ""
     readonly property var presentation: Core.presentationConfig || ({})
     readonly property string position: validPosition(presentation.notification_position)
+    readonly property bool floating: presentation.notification_style === "floating"
+    readonly property int popupGap: floating ? 12 : 0
     readonly property string animationStyle: {
         const style = presentation.notification_animation
         return ["morph", "slide", "fade", "scale", "bounce"].indexOf(style) >= 0 ? style : "morph"
@@ -37,9 +39,10 @@ Window {
         const ww = m.workWidth === undefined ? m.width : m.workWidth
         const wh = m.workHeight === undefined ? m.height : m.workHeight
         // rcWork can already include Celestia's AppBar reservation.
-        return { left: Math.ceil(Math.max(surfaceInsets.left, wx)), top: Math.ceil(Math.max(surfaceInsets.top, wy)),
-            right: Math.ceil(Math.max(surfaceInsets.right, m.width - wx - ww)),
-            bottom: Math.ceil(Math.max(surfaceInsets.bottom, m.height - wy - wh)) }
+        return { left: popupGap + Math.ceil(Math.max(surfaceInsets.left, wx)),
+            top: popupGap + Math.ceil(Math.max(surfaceInsets.top, wy)),
+            right: popupGap + Math.ceil(Math.max(surfaceInsets.right, m.width - wx - ww)),
+            bottom: popupGap + Math.ceil(Math.max(surfaceInsets.bottom, m.height - wy - wh)) }
     }
     readonly property var layoutBounds: ({ x: layoutInsets.left, y: layoutInsets.top,
         width: Math.max(1, screenMetrics.width - layoutInsets.left - layoutInsets.right),
@@ -52,6 +55,22 @@ Window {
     property bool seeded: false
 
     readonly property bool hasHeroImage: !!(currentNotif && currentNotif.image_path && currentNotif.image_path.length > 0)
+    readonly property url appIconUrl: {
+        const id = currentNotif && !currentNotif.is_test ? currentNotif.aumid : ""
+        return id && /^[\w.!{}-]+$/.test(id)
+            ? "image://appicon/" + encodeURIComponent("shell:AppsFolder\\" + id) : ""
+    }
+    readonly property url artworkUrl: {
+        if (!currentNotif) return ""
+        if (currentNotif.logo_path) return WinSurface.toFileUrl(currentNotif.logo_path)
+        if (hasHeroImage || currentNotif.is_test || !Core.hasMedia) return appIconUrl
+        const title = (Core.mediaTitle || "").trim().toLowerCase()
+        const app = (Core.mediaApp || "").trim().toLowerCase()
+        return title && app && app === (currentNotif.app || "").trim().toLowerCase()
+            && [currentNotif.title, ...(currentNotif.body || "").split("\n")]
+                .some(text => (text || "").trim().toLowerCase() === title)
+            ? (Core.mediaThumbnailUrl || appIconUrl) : appIconUrl
+    }
     readonly property bool hasQuickReply: !!(currentNotif && !currentNotif.is_test && currentNotif.reply_input_id && currentNotif.reply_input_id.length > 0)
     readonly property var notifActions: (currentNotif && !currentNotif.is_test && currentNotif.actions) ? currentNotif.actions : []
     readonly property int cardWidth: Math.max(1, Math.min(356, Math.floor(layoutBounds.width)))
@@ -70,7 +89,7 @@ Window {
     // Choose the axis from the fully opened panels, not each intermediate size.
     readonly property var avoidedPosition: avoidDrawers && targetRects.length
         ? SurfaceLayout.avoid({ x: targetAnchor.x, y: targetAnchor.y, width: cardWidth, height: cardHeight },
-                              SurfaceLayout.pixelObstacles(targetRects), layoutBounds, 0)
+                              SurfaceLayout.pixelObstacles(targetRects), layoutBounds, popupGap)
         : targetAnchor
     property real anchorX: anchorPoint.x
     property real anchorY: anchorPoint.y
@@ -99,7 +118,7 @@ Window {
     // intermediate rectangle onto free space, keeping the return animation.
     readonly property var visualPosition: obstacles.length && visualWidth > 0 && visualHeight > 0
         ? SurfaceLayout.avoid({ x: animatedX, y: animatedY, width: visualWidth, height: visualHeight },
-                              obstacles, layoutBounds, 0)
+                              obstacles, layoutBounds, popupGap)
         : ({x: animatedX, y: animatedY})
     readonly property real visualX: visualPosition.x
     readonly property real visualY: visualPosition.y
@@ -283,6 +302,19 @@ Window {
         nextGapTimer.restart()
     }
 
+    function refreshPopup(item, itemsById) {
+        const next = itemsById.get(String(item.id))
+        if (!next || item.is_test) return item
+        if (item.aumid !== next.aumid || item.app !== next.app || item.title !== next.title
+                || item.body !== next.body || item.time_hm !== next.time_hm) return next
+        // A transient XML/cache miss must not erase artwork or revive stale actions.
+        return Object.assign({}, next, {
+            logo_path: next.logo_path || item.logo_path,
+            logo_circle: next.logo_path ? next.logo_circle : item.logo_circle,
+            image_path: next.image_path || item.image_path
+        })
+    }
+
     function processNotificationsList() {
         const list = Core.notifications || []
         if (!seeded) {
@@ -300,15 +332,23 @@ Window {
 
         let newOnes = []
         let updatedMap = Object.assign({}, knownIds)
+        const itemsById = new Map()
         for (let i = 0; i < list.length; ++i) {
             const item = list[i]
             const key = String(item.id)
+            itemsById.set(key, item)
             if (!updatedMap[key]) {
                 updatedMap[key] = true
                 newOnes.push(item)
             }
         }
         knownIds = updatedMap
+        if (expanded && currentNotif && !currentNotif.is_test) {
+            currentNotif = refreshPopup(currentNotif, itemsById)
+        }
+        if (pendingQueue.length > 0) {
+            pendingQueue = pendingQueue.map(item => refreshPopup(item, itemsById))
+        }
 
         if (newOnes.length === 0) return
         if (Core.dndEnabled || Core.fullscreenActive) return
@@ -358,7 +398,7 @@ Window {
             if (level === "error" && notifWin.pendingQueue.length < 4)
                 notifWin.enqueueLocalNotification("Celestia-X1 error", message)
         }
-        function onStateChanged() {
+        function onNotificationsChanged() {
             notifWin.processNotificationsList()
         }
         function onLayoutConfigChanged() {
@@ -442,18 +482,45 @@ Window {
                     radius: (notifWin.currentNotif && notifWin.currentNotif.logo_circle) ? 16 : 9
                     color: Theme.surfaceContainerHigh
 
-                    RoundedImage {
-                        id: toastAvatar
+                    // Recreate the avatar texture when the popup's masked layer is rebuilt.
+                    Loader {
+                        id: avatarLoader
                         anchors.fill: parent
-                        radius: (notifWin.currentNotif && notifWin.currentNotif.logo_circle) ? 16 : 9
-                        source: (notifWin.currentNotif && notifWin.currentNotif.logo_path && notifWin.currentNotif.logo_path.length > 0)
-                                ? WinSurface.toFileUrl(notifWin.currentNotif.logo_path)
-                                : ""
+                        active: notifWin.visible && notifWin.visualWidth > 0
+                        sourceComponent: RoundedImage {
+                            id: toastAvatar
+                            objectName: "notificationArtwork"
+                            radius: (notifWin.currentNotif && notifWin.currentNotif.logo_circle) ? 16 : 9
+                            property url failedUrl: ""
+                            property bool retried: false
+                            Connections {
+                                target: notifWin
+                                function onArtworkUrlChanged() {
+                                    toastAvatar.retried = false
+                                    toastAvatar.failedUrl = ""
+                                }
+                            }
+                            source: failedUrl.toString() === notifWin.artworkUrl.toString()
+                                ? notifWin.appIconUrl : notifWin.artworkUrl
+                            function useFallbackIfFailed() {
+                                if (status === Image.Error && source.toString() !== notifWin.appIconUrl.toString())
+                                    failedUrl = source
+                            }
+                            onStatusChanged: if (status === Image.Error) Qt.callLater(useFallbackIfFailed)
+                            Timer {
+                                interval: 800
+                                running: notifWin.wantsVisible && toastAvatar.failedUrl.toString() !== "" && !toastAvatar.retried
+                                onTriggered: {
+                                    toastAvatar.retried = true
+                                    toastAvatar.failedUrl = ""
+                                }
+                            }
+                        }
                     }
 
                     FluentIcon {
                         anchors.centerIn: parent
-                        visible: toastAvatar.status !== Image.Ready
+                        visible: !avatarLoader.item || avatarLoader.item.status !== Image.Ready
                         glyph: "\uEA8F"
                         size: 14
                         color: Theme.accent
@@ -551,12 +618,14 @@ Window {
                 radius: 11
                 color: Theme.surfaceContainer
 
-                RoundedImage {
+                Loader {
                     anchors.fill: parent
-                    radius: 11
-                    source: notifWin.hasHeroImage
-                            ? WinSurface.toFileUrl(notifWin.currentNotif.image_path)
-                            : ""
+                    active: notifWin.visible && notifWin.visualWidth > 0 && notifWin.hasHeroImage
+                    sourceComponent: RoundedImage {
+                        objectName: "notificationHero"
+                        radius: 11
+                        source: notifWin.hasHeroImage ? WinSurface.toFileUrl(notifWin.currentNotif.image_path) : ""
+                    }
                 }
             }
 

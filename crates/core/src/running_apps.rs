@@ -29,13 +29,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
     GW_OWNER, HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
     MSG, SC_MINIMIZE, SC_RESTORE, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_SYSCOMMAND, WNDCLASSW, WS_CHILD,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_POPUP,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_ENDSESSION, WM_SYSCOMMAND,
+    WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
+    WS_POPUP,
 };
 
 static WINDOWS_DIRTY: AtomicBool = AtomicBool::new(true);
 static FS_CHECK_DIRTY: AtomicBool = AtomicBool::new(true);
 static SHELLHOOK_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SESSION_END: OnceLock<SyncSender<SyncSender<()>>> = OnceLock::new();
 
 fn is_system_task_manager(name: &str, path: &str, system_root: &str) -> bool {
     let expected = format!(
@@ -68,6 +70,12 @@ unsafe extern "system" fn shell_hook_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_ENDSESSION {
+        if let Some(requests) = SESSION_END.get() {
+            finish_windows_session(wparam, requests);
+        }
+        return LRESULT(0);
+    }
     let sh_msg = SHELLHOOK_MSG.load(Ordering::Relaxed);
     if sh_msg != 0 && msg == sh_msg {
         // Mask HSHELL_HIGHBIT (0x8000) so HSHELL_RUDEAPPACTIVATED & HSHELL_FLASH match cleanly.
@@ -87,16 +95,41 @@ unsafe extern "system" fn shell_hook_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+fn finish_windows_session(confirmed: WPARAM, requests: &SyncSender<SyncSender<()>>) {
+    if confirmed.0 != 0 {
+        let (saved, ack) = mpsc::sync_channel(1);
+        if requests.try_send(saved).is_ok() {
+            // Give Core time to save without holding up Windows shutdown indefinitely.
+            let _ = ack.recv_timeout(std::time::Duration::from_millis(1500));
+        }
+    }
+}
+
+#[test]
+fn confirmed_end_session_requests_a_final_save() {
+    let (requests, pending) = mpsc::sync_channel(1);
+    finish_windows_session(WPARAM(0), &requests);
+    assert!(matches!(pending.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    std::thread::scope(|scope| {
+        scope.spawn(|| finish_windows_session(WPARAM(1), &requests));
+        let ack = pending
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        ack.send(()).unwrap();
+    });
+}
+
 /// Starts a lightweight event-driven window watcher matching YASB's architecture:
 /// - `RegisterShellHookWindow` tracks top-level window create/destroy/activate/title-redraw
 ///   with ZERO global accessibility hooks (avoids WinUI 3 / Task Manager UIA churn on scroll/tab/close).
 /// - Narrow WinEvent hooks ONLY for foreground, minimize/restore, and UWP cloak/uncloak
 ///   (explicitly omitting `EVENT_OBJECT_CREATE/DESTROY/SHOW/HIDE/LOCATIONCHANGE/NAMECHANGE`).
-pub fn start_window_event_watcher() {
+pub fn start_window_event_watcher(session_end: SyncSender<SyncSender<()>>) {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    let _ = SESSION_END.set(session_end);
     std::thread::Builder::new()
         .name("celestia-win-events".into())
         .spawn(|| unsafe {

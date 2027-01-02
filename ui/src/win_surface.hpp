@@ -39,6 +39,8 @@ public:
     /// Return raw HWND values of all registered shell windows.
     Q_INVOKABLE QVariantList registeredHwnds() const;
 
+    Q_INVOKABLE QQuickItem *prepareWorkspaceSlide(QQuickItem *layer, bool incoming);
+
     /// Return whether a global desktop point is inside a shell window.
     Q_INVOKABLE bool pointInsideWindow(QWindow *window, int x, int y) const;
 
@@ -62,7 +64,7 @@ public:
     Q_INVOKABLE void unregisterAppBar(QWindow *window);
 
     /// Release all registered AppBars on shutdown.
-    Q_INVOKABLE void unregisterAllAppBars();
+    void unregisterAllAppBars();
 
     /// Configure a Desktop Widget window pinned to HWND_BOTTOM (behind apps, above wallpaper)
     /// or temporarily lifted during Edit Mode so it can be dragged freely.
@@ -87,7 +89,7 @@ public:
     Q_INVOKABLE void setLyricsClickThrough(QWindow *window, bool enabled);
 
     /// Exclude retained backing space without clipping the animated lyrics content.
-    Q_INVOKABLE void setLyricsMask(QWindow *window, const QRectF &pill, const QRectF &panel);
+    Q_INVOKABLE void setSurfaceMask(QWindow *window, const QRectF &primary, const QRectF &secondary);
 
     /// Convert a local file path to a `file:///` URL string for QML Loader.
     Q_INVOKABLE QString toFileUrl(const QString &localPath) const;
@@ -113,10 +115,10 @@ public:
     Q_INVOKABLE void clearWindowThumbnail(QWindow *destWindow);
 
     Q_INVOKABLE QVariantMap taskbarMenu(QWindow *bar, QVariantList windows);
-    Q_INVOKABLE bool openTaskbarRecent(QWindow *popout, int index);
+    Q_INVOKABLE QString taskbarRecentTarget(QWindow *popout, int index);
 
     /// Returns true while a native Win32 context menu (`#32768`) or small app tray popup menu is open.
-    Q_INVOKABLE bool isNativeMenuOrPopupOpen(QWindow *ignoreWindow) const;
+    Q_INVOKABLE bool isNativeMenuOrPopupOpen(uint pid) const;
     Q_INVOKABLE void cancelNativeMenu() const;
     Q_INVOKABLE bool cursorInWindow(QWindow *window) const;
 
@@ -137,14 +139,21 @@ public:
 signals:
     void shellSurfaceCreated(QWindow *window);
     void outsideMousePressed(int x, int y);
+    void taskbarGeometryChanged();
 
 private:
+    virtual QImage workspaceImage(QScreen *screen, const QRect &area) const;
     bool eventFilter(QObject *object, QEvent *event) override;
     void queueLayerCheck();
+    void queueTaskbarGeometryChange();
     void arrangeLayers(bool repairOnly);
     static void CALLBACK layerReordered(HWINEVENTHOOK hook, DWORD event, HWND window,
         LONG object, LONG child, DWORD thread, DWORD time);
     HWINEVENTHOOK m_layerReorderHook{nullptr};
+    HWINEVENTHOOK m_taskbarVisibilityHook{nullptr};
+    HWINEVENTHOOK m_taskbarLocationHook{nullptr};
+    bool m_taskbarGeometryQueued{false};
+    bool m_shuttingDown{false};
     bool m_arrangingLayers{false};
     bool m_layerCheckQueued{false};
     bool m_lowMemoryRenderLoop{false};

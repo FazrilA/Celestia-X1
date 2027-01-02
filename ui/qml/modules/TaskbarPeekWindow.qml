@@ -13,6 +13,7 @@ Window {
 
     property bool shown: false
     property var groupWindows: []
+    property var windowOrder: []
     property int selectedIndex: 0
     property real requestedAnchorY: 200
     property bool thumbReady: false
@@ -66,8 +67,27 @@ Window {
     width: cardW
     height: cardH
 
+    function windowKey(win) {
+        return JSON.stringify([win.hwnd, win.pid || 0, win.process_created || "", win.exe_path || ""])
+    }
+
+    function moveWindow(from, to) {
+        if (from < 0 || to < 0 || from >= groupWindows.length || to >= groupWindows.length || from === to) return false
+        const selected = windowKey(currentWin)
+        const windows = groupWindows.slice()
+        windows.splice(to, 0, windows.splice(from, 1)[0])
+        const keys = windows.map(windowKey)
+        const scrollOffset = windowList.contentY - windowList.originY
+        windowOrder = windowOrder.filter(key => keys.indexOf(key) < 0).concat(keys)
+        groupWindows = windows
+        selectedIndex = keys.indexOf(selected)
+        windowList.forceLayout()
+        windowList.contentY = windowList.originY + Math.max(0, Math.min(scrollOffset, windowList.contentHeight - windowList.height))
+        return true
+    }
+
     function showForGroup(windowsJson, anchorCoord) {
-        if (Core.fullscreenActive) return
+        if (Core.fullscreenActive || windowList.pressedIndex >= 0) return
         let arr = []
         try { arr = JSON.parse(windowsJson) } catch (e) { arr = [] }
         if (!Array.isArray(arr) || arr.length === 0) {
@@ -75,6 +95,8 @@ Window {
             return
         }
         hideTimer.stop()
+        const saved = windowOrder.map(key => arr.find(win => windowKey(win) === key)).filter(win => win)
+        arr = saved.concat(arr.filter(win => windowOrder.indexOf(windowKey(win)) < 0))
 
         // Prefer active window inside group as default preview
         let sel = 0
@@ -90,10 +112,11 @@ Window {
     }
 
     function scheduleHide() {
-        hideTimer.restart()
+        if (windowList.pressedIndex < 0) hideTimer.restart()
     }
 
     function hideNow() {
+        windowList.endGesture()
         hideTimer.stop()
         thumbRefreshTimer.stop()
         WinSurface.clearWindowThumbnail(peekWin)
@@ -147,6 +170,10 @@ Window {
     Connections {
         target: Core
         function onLayoutConfigChanged() { if (peekWin.shown) peekWin.syncPosition() }
+        function onRunningWindowsChanged() {
+            const live = (Core.runningWindows || []).map(peekWin.windowKey)
+            peekWin.windowOrder = peekWin.windowOrder.filter(key => live.indexOf(key) >= 0)
+        }
     }
 
     onSelectedIndexChanged: {
@@ -164,7 +191,7 @@ Window {
         id: hideTimer
         interval: 260
         onTriggered: {
-            if (!peekHover.hovered) {
+            if (!peekHover.hovered && windowList.pressedIndex < 0) {
                 peekWin.hideNow()
             }
         }
@@ -191,7 +218,7 @@ Window {
             onHoveredChanged: {
                 if (hovered) {
                     hideTimer.stop()
-                } else {
+                } else if (windowList.pressedIndex < 0) {
                     hideTimer.restart()
                 }
             }
@@ -303,6 +330,8 @@ Window {
 
         // YASB-Style Multi-Window Group Switcher List (when 2+ windows belong to this app/profile!)
         ListView {
+            id: windowList
+            objectName: "taskbarPeekWindowList"
             visible: peekWin.isGrouped
             anchors.left: parent.left
             anchors.right: parent.right
@@ -315,10 +344,63 @@ Window {
             spacing: 3
             boundsBehavior: Flickable.StopAtBounds
             model: peekWin.groupWindows
+            property int pressedIndex: -1
+            property int dropIndex: -1
+            property bool reordering: false
+            property point pointer
+
+            function updateDrop() {
+                if (pointer.x < 0 || pointer.x >= width || pointer.y < 0 || pointer.y >= height) {
+                    dropIndex = -1
+                    return
+                }
+                dropIndex = Math.min(count - 1, Math.floor((pointer.y + contentY - originY + spacing / 2) / 28))
+            }
+
+            function endGesture() {
+                pressedIndex = -1
+                dropIndex = -1
+                reordering = false
+                if (peekWin.shown && !peekHover.hovered) hideTimer.restart()
+            }
+
+            function focusRow(index) {
+                positionViewAtIndex(index, ListView.Contain)
+                const item = itemAtIndex(index)
+                if (item) item.forceActiveFocus()
+            }
+
+            Timer {
+                interval: 60
+                repeat: true
+                running: windowList.reordering && windowList.dropIndex >= 0
+                onTriggered: {
+                    const list = windowList
+                    const delta = list.pointer.y < 12 ? -8 : list.pointer.y > list.height - 12 ? 8 : 0
+                    if (!delta) return
+                    list.contentY = Math.max(list.originY, Math.min(list.originY + Math.max(0, list.contentHeight - list.height), list.contentY + delta))
+                    list.updateDrop()
+                }
+            }
 
             delegate: StyledRect {
+                id: windowRow
+                objectName: "taskbarPeekWindowRow_" + index
                 required property var modelData
                 required property int index
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Button
+                Accessible.name: modelData.title || modelData.exe_name
+                Accessible.description: "Drag to reorder. Alt+Up or Alt+Down moves this window in the list."
+                Keys.onPressed: function(event) {
+                    if (!(event.modifiers & Qt.AltModifier) || (event.key !== Qt.Key_Up && event.key !== Qt.Key_Down)) return
+                    event.accepted = true
+                    const target = index + (event.key === Qt.Key_Up ? -1 : 1)
+                    if (target >= 0 && target < windowList.count) {
+                        Qt.callLater(peekWin.moveWindow, index, target)
+                        Qt.callLater(windowList.focusRow, target)
+                    }
+                }
                 width: ListView.view.width
                 height: 25
                 radius: 7
@@ -326,16 +408,57 @@ Window {
                 color: isSel
                        ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.25)
                        : (gwMa.containsMouse ? Theme.surfaceContainerHigh : Theme.surfaceContainer)
-                border.width: isSel ? 1 : 0
+                border.width: isSel || activeFocus ? 1 : 0
                 border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.55)
+                opacity: windowList.reordering && index === windowList.pressedIndex ? 0.55 : 1
+
+                Rectangle {
+                    visible: windowList.reordering && windowList.dropIndex === index && index !== windowList.pressedIndex
+                    width: parent.width
+                    height: 2
+                    y: index > windowList.pressedIndex ? parent.height - height : 0
+                    radius: 1
+                    color: Theme.accent
+                }
 
                 MouseArea {
                     id: gwMa
+                    objectName: "taskbarPeekWindowMouse_" + index
                     anchors.fill: parent
                     hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onEntered: peekWin.selectedIndex = index
+                    preventStealing: true
+                    property point startPoint
+                    property bool dragged: false
+                    cursorShape: windowList.reordering ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+                    onEntered: if (windowList.pressedIndex < 0) peekWin.selectedIndex = index
+                    onPressed: function(mouse) {
+                        dragged = false
+                        windowList.cancelFlick()
+                        windowList.pressedIndex = index
+                        startPoint = mapToItem(windowList, mouse.x, mouse.y)
+                        hideTimer.stop()
+                    }
+                    onPositionChanged: function(mouse) {
+                        if (!pressed) return
+                        windowList.pointer = mapToItem(windowList, mouse.x, mouse.y)
+                        const p = windowList.pointer
+                        if (!dragged && Math.abs(p.x - startPoint.x) + Math.abs(p.y - startPoint.y) < Math.max(8, Qt.styleHints.startDragDistance)) return
+                        dragged = true
+                        windowList.reordering = true
+                        windowList.updateDrop()
+                    }
+                    onCanceled: windowList.endGesture()
+                    onReleased: function(mouse) {
+                        if (dragged) {
+                            windowList.pointer = mapToItem(windowList, mouse.x, mouse.y)
+                            windowList.updateDrop()
+                            // Defer replacing the array until the pressed delegate finishes its events.
+                            Qt.callLater(peekWin.moveWindow, windowList.pressedIndex, windowList.dropIndex)
+                        }
+                        windowList.endGesture()
+                    }
                     onClicked: {
+                        if (dragged) return
                         Core.activateWindow(modelData.hwnd)
                         peekWin.hideNow()
                     }
@@ -377,6 +500,7 @@ Window {
                         }
                         MouseArea {
                             id: gwCloseMa
+                            objectName: "taskbarPeekWindowClose_" + windowRow.index
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor

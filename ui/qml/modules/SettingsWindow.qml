@@ -26,7 +26,8 @@ Window {
         { tab: 6, title: "Hotkeys",         sub: "Global shortcuts & Win-key takeover",          glyph: "\uE765" },
         { tab: 7, title: "Wallpaper",       sub: "Folder gallery, transitions & auto-rotate",    glyph: "\uEB9F" },
         { tab: 10, title: "Settings Text",  sub: "Fonts and sizes for this window only",          glyph: "\uE8D2" },
-        { tab: 11, title: "Cheat sheet",    sub: "Shell shortcuts and keyboard navigation",      glyph: "\uE765" }
+        { tab: 11, title: "Cheat sheet",    sub: "Shell shortcuts and keyboard navigation",      glyph: "\uE765" },
+        { tab: 12, title: "Internet Usage", sub: "Connection, usage history and live traffic",   glyph: "\uE774" }
     ]
 
     readonly property var currentNav: {
@@ -37,7 +38,7 @@ Window {
     }
 
     readonly property bool isMax: visibility === Window.Maximized
-    property rect normalGeometry: Qt.rect(0, 0, 960, 670)
+    property rect normalGeometry: Qt.rect(0, 0, width, height)
     property real titleDragStartX: 0
     property real titleDragStartY: 0
     property bool titleDragWasMaximized: false
@@ -50,7 +51,7 @@ Window {
     flags: Qt.Window | Qt.FramelessWindowHint
 
     width: 960
-    height: 670
+    height: 730
     minimumWidth: 740
     minimumHeight: 520
 
@@ -61,11 +62,11 @@ Window {
         }
         if (!visible) {
             const sx = targetScreen ? targetScreen.virtualX : 0
-            const sy = targetScreen ? targetScreen.virtualY : 0
             const sw = targetScreen ? targetScreen.width : Screen.width
-            const sh = targetScreen ? targetScreen.height : Screen.height
+            const m = WinSurface.monitorMetrics(settingsWin, targetScreen ? targetScreen.name : "", false)
+            height = Math.max(minimumHeight, Math.min(height, Math.floor(m.workHeight) - 16))
             x = sx + Math.round((sw - width) * 0.5)
-            y = sy + Math.round((sh - height) * 0.5)
+            y = m.y + m.workY + Math.max(0, Math.round((m.workHeight - height) * 0.5))
             visible = true
         }
         if (visibility === Window.Minimized) {
@@ -311,6 +312,7 @@ Window {
                         spacing: 4
 
                         SettingsText {
+                            id: preferencesHeading
                             Layout.leftMargin: 10
                             Layout.bottomMargin: 6
                             text: "PREFERENCES"
@@ -323,16 +325,26 @@ Window {
                         Repeater {
                             model: settingsWin.navItems
                             delegate: StyledRect {
+                                id: navButton
                                 required property var modelData
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: Math.min(38, Math.floor((parent.height - 78) / settingsWin.navItems.length))
+                                Layout.preferredHeight: Math.min(38, Math.floor((parent.height - preferencesHeading.implicitHeight - 6
+                                    - (sidebarFooter.visible ? sidebarFooter.implicitHeight : 0)
+                                    - parent.spacing * (settingsWin.navItems.length + 2)) / settingsWin.navItems.length))
                                 radius: 10
                                 readonly property bool active: settingsWin.activeTab === modelData.tab
                                 color: active
                                        ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22)
                                        : (navMa.containsMouse ? Theme.surfaceContainerHigh : "transparent")
-                                border.width: active ? 1 : 0
-                                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+                                border.width: activeFocus ? 2 : active ? 1 : 0
+                                border.color: activeFocus ? Theme.accent : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.45)
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.PageTab
+                                Accessible.name: modelData.title
+                                Accessible.selected: active
+                                Accessible.onPressAction: settingsWin.activeTab = modelData.tab
+                                Keys.onReturnPressed: settingsWin.activeTab = modelData.tab
+                                Keys.onSpacePressed: settingsWin.activeTab = modelData.tab
 
                                 RowLayout {
                                     anchors.fill: parent
@@ -360,7 +372,10 @@ Window {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: settingsWin.activeTab = modelData.tab
+                                    onClicked: {
+                                        navButton.forceActiveFocus(Qt.MouseFocusReason)
+                                        settingsWin.activeTab = modelData.tab
+                                    }
                                 }
                             }
                         }
@@ -369,7 +384,9 @@ Window {
 
                         // Sidebar Footer
                         Column {
-                            visible: parent.height >= 575
+                            id: sidebarFooter
+                            objectName: "settingsSidebarFooter"
+                            visible: parent.height >= 520
                             Layout.leftMargin: 10
                             spacing: 2
                             SettingsText { text: "Celestia-X1"; font.bold: true; color: Theme.textSecondary }
@@ -394,6 +411,7 @@ Window {
 
                     // Section Header Banner
                     RowLayout {
+                        visible: settingsWin.activeTab !== 12
                         Layout.fillWidth: true
                         Layout.fillHeight: false
                         spacing: 12

@@ -118,18 +118,20 @@ QtObject {
         leftPopoutWidth: leftPopout.visible ? leftPopout.visualWidth : 0
         leftPopoutHeight: leftPopout.visible ? leftPopout.visualHeight : 0
         leftPopoutCornerRadius: 20
-        notifWidth: topRightNotif.visible ? topRightNotif.visualWidth : 0
-        notifHeight: topRightNotif.visible ? topRightNotif.visualHeight : 0
+        readonly property bool mergePopup: topRightNotif.visible && !topRightNotif.floating
+        notifWidth: mergePopup ? topRightNotif.visualWidth : 0
+        notifHeight: mergePopup ? topRightNotif.visualHeight : 0
         notifCornerRadius: 20
         notifX: topRightNotif.visualX
         notifY: topRightNotif.visualY
-        notifOpacity: topRightNotif.visible ? topRightNotif.surfaceOpacity : 0
-        notifNeighbors: (topRightNotif.visible && topRightNotif.avoidDrawers) ? root.popupObstacles : []
+        notifOpacity: mergePopup ? topRightNotif.surfaceOpacity : 0
+        notifNeighbors: (mergePopup && topRightNotif.avoidDrawers) ? root.popupObstacles : []
         barGroupRects: leftBar.groupRects
     }
 
     property var leftBar: LeftBarWindow {
         targetScreen: root.primaryScreen
+        onWorkspaceRequested: (index, delta) => screenFrame.switchWorkspace(index, delta)
         activePopoutSection: bottomLauncher.open ? "search" : (launchpadWin.open ? "launchpad" : (leftPopout.expanded ? leftPopout.section : ""))
         osdActive: rightOsd.shown
         avoidRects: root.notificationRect
@@ -278,7 +280,7 @@ QtObject {
 
     // Caelestia-Shell Top-Right Morphing Notification Popup (liquid-merged with ScreenFrame!)
     property var topRightNotif: TopRightNotifWindow {
-        surfaceRadii: screenFrame.notificationRadii
+        surfaceRadii: floating ? Qt.vector4d(20, 20, 20, 20) : screenFrame.notificationRadii
         targetScreen: root.primaryScreen
         avoidRects: root.popupObstacles
         targetRects: root.drawerRects(true).concat(root.tooltipObstacle).concat(root.previewRect)

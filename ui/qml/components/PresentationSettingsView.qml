@@ -199,6 +199,14 @@ Flickable {
         SettingsCard {
             title: "NOTIFICATIONS"
 
+            ChoiceButtons {
+                value: root.setting("notification_style", "attached")
+                options: [
+                    { value: "attached", label: "Attached" },
+                    { value: "floating", label: "Floating" }
+                ]
+                onEdited: function(val) { root.patchSetting("notification_style", val) }
+            }
             PositionGrid {
                 value: root.setting("notification_position", "top_right")
                 onEdited: function(val) { root.patchSetting("notification_position", val) }

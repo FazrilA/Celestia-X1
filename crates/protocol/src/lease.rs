@@ -16,6 +16,9 @@ pub struct RuntimeLease {
     pub original_taskbar_appbar_state: u32,
     pub primary_tray_was_visible: bool,
     pub secondary_trays_were_visible: bool,
+    /// Physical monitor bounds and the original bottom work-area edge, for crash recovery.
+    #[serde(default)]
+    pub taskbar_edges: Vec<[i32; 5]>,
 }
 
 impl RuntimeLease {
@@ -33,6 +36,7 @@ impl RuntimeLease {
             original_taskbar_appbar_state,
             primary_tray_was_visible,
             secondary_trays_were_visible,
+            taskbar_edges: Vec::new(),
         }
     }
 

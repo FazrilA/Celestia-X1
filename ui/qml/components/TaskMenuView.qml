@@ -84,10 +84,12 @@ ListView {
                     return
                 }
                 if (row.recent) {
-                    if (!WinSurface.openTaskbarRecent(menu.panel, row.index)) {
+                    const target = WinSurface.taskbarRecentTarget(menu.panel, row.index)
+                    if (!target) {
                         row.failed = true
                         return
                     }
+                    Core.launchApp(target)
                 } else {
                     const w = row.entry
                     Core.closeWindowChecked(w.hwnd, w.pid, w.exe_path, w.process_created)

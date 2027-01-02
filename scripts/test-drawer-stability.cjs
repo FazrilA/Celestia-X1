@@ -22,10 +22,14 @@ function drawer(edge, width, height) {
         WinSurface: { monitorMetrics: () => metrics, placeFlushOnScreen() {} },
     });
     state.drawerWin = state;
-    for (const name of ['isSideDrawer', 'collapsedWidth', 'collapsedHeight', 'surfaceOpen']) {
+    for (const name of ['isSideDrawer', 'collapsedWidth', 'collapsedHeight', 'surfaceOpen',
+        'mediaControlsHeight', 'largeMediaCardHeight', 'whitelistHeight', 'audioPickerHeight', 'backingHeight']) {
         Object.defineProperty(state, name, { get: () => vm.runInContext(property(name), state) });
     }
     vm.runInContext(source.match(/function syncPosition\(\) {[\s\S]*?\n {4}}/)[0], state);
+    for (const fn of source.match(/function panel[XY]\([wh]\) {[\s\S]*?\n {4}}/g)) vm.runInContext(fn, state);
+    state.Qt = { callLater() {} };
+    state.updateInputMask = () => {};
     return { state, metrics };
 }
 
@@ -119,15 +123,15 @@ test('tray waits for native menu completion before checking the cursor, but expl
             expanded: true, section: 'tray', Core: { setPopoutState() {} },
             focusGuardTimer: { stop() {} }, hoverAutoCloseTimer: { stop() {} },
             trayMenuWatchTimer: { start() {}, stop() {} }, trayMenuGraceTimer: { restart() {}, stop() {} },
-            WinSurface: { isNativeMenuOrPopupOpen: () => open, cursorInWindow: () => inside,
+            WinSurface: { isNativeMenuOrPopupOpen: pid => pid === 42 && open, cursorInWindow: () => inside,
                 cancelNativeMenu() { cancels++; } },
         });
         state.popoutWin = state;
         for (const name of ['close', 'beginTrayContextMenuHold', 'finishTrayContextMenuHold']) {
-            vm.runInContext(qml.match(new RegExp(`function ${name}\\(\\) {[\\s\\S]*?\\n {4}}`))[0], state);
+            vm.runInContext(qml.match(new RegExp(`function ${name}\\([^)]*\\) {[\\s\\S]*?\\n {4}}`))[0], state);
         }
         const tick = vm.runInContext(`() => ${handler}`, state);
-        state.beginTrayContextMenuHold();
+        state.beginTrayContextMenuHold(42);
         tick();
         tick();
         assert.equal(cancels, 0, 'hover outside must not cancel an open menu');
@@ -189,8 +193,13 @@ test('notification owns its fill and shares only liquid geometry with the frame'
                 state.visible = vm.runInContext(expression(popup, 'visible', 4), state);
                 for (const [binding, prop] of [['notifWidth', 'width'], ['notifHeight', 'height'],
                     ['notifOpacity', 'opacity']]) {
-                    assert.equal(vm.runInNewContext(expression(bindings, binding, 8), { topRightNotif: state }),
-                        state.visible ? vm.runInContext(expression(mask, prop, 8), state) : 0);
+                    for (const floating of [false, true]) {
+                        state.floating = floating;
+                        const scope = { topRightNotif: state };
+                        scope.mergePopup = vm.runInNewContext(expression(bindings, 'readonly property bool mergePopup', 8), scope);
+                        assert.equal(vm.runInNewContext(expression(bindings, binding, 8), scope),
+                            state.visible && !floating ? vm.runInContext(expression(mask, prop, 8), state) : 0);
+                    }
                 }
                 for (const axis of ['X', 'Y']) {
                     assert.equal(vm.runInNewContext(expression(bindings, 'notif' + axis, 8), { topRightNotif: state }),

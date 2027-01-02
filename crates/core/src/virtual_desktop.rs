@@ -5,6 +5,7 @@
 //! to determine occupied desktops, with a graceful keyboard fallback (`Win+Ctrl+Left/Right`)
 //! if a future Windows Update alters internal COM GUIDs.
 
+use celestia_protocol::config::BarPosition;
 use celestia_protocol::ipc::{RunningWindowItem, VirtualDesktopItem};
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -130,6 +131,20 @@ struct DesktopEntry {
     id: GUID,
     name: String,
     ptr: *mut IVirtualDesktopRaw,
+}
+
+// Windows' horizontal animation composites a taskbar strip even when Explorer's tray is hidden.
+pub fn use_native_slide(edge: BarPosition, taskbar_hidden: bool) -> bool {
+    !taskbar_hidden && matches!(edge, BarPosition::Top | BarPosition::Bottom)
+}
+
+#[test]
+fn only_horizontal_companion_uses_native_slide() {
+    use BarPosition::*;
+    for edge in [Left, Right, Top, Bottom] {
+        assert!(!use_native_slide(edge, true));
+        assert_eq!(use_native_slide(edge, false), matches!(edge, Top | Bottom));
+    }
 }
 
 pub struct VirtualDesktopController {
@@ -338,13 +353,13 @@ impl VirtualDesktopController {
         }
     }
 
-    pub fn switch_to_index(&mut self, index_1based: u32) {
+    pub fn switch_to_index(&mut self, index_1based: u32, native_slide: bool) {
         if index_1based == 0 {
             return;
         }
         let Some(mgr) = self.internal else {
             let delta = (index_1based as i32) - (self.fallback_index as i32);
-            self.cycle(delta);
+            self.cycle(delta, native_slide);
             return;
         };
 
@@ -352,21 +367,17 @@ impl VirtualDesktopController {
             let entries = Self::enumerate_raw(mgr);
             let target_idx = (index_1based - 1) as usize;
             if let Some(target) = entries.get(target_idx) {
-                // Use native Windows 11 smooth slide animation (`SwitchDesktopWithAnimation`):
-                // Vtable slot 21 on Win11 23H2 (< 26100), slot 22 on Win11 24H2 (>= 26100).
-                let anim_slot = if self.os_build >= 26100 {
-                    22usize
-                } else {
-                    21usize
+                let animated = native_slide && {
+                    // SwitchDesktopWithAnimation on Win11 23H2 / 24H2.
+                    let slot = if self.os_build >= 26100 { 22 } else { 21 };
+                    let vtbl = *(mgr as *const *const unsafe extern "system" fn(
+                        *mut c_void,
+                        *mut IVirtualDesktopRaw,
+                    )
+                        -> HRESULT);
+                    (*vtbl.add(slot))(mgr as *mut c_void, target.ptr).is_ok()
                 };
-                let vtbl_raw = *(mgr as *const *const unsafe extern "system" fn(
-                    *mut c_void,
-                    *mut IVirtualDesktopRaw,
-                )
-                    -> HRESULT);
-                let switch_anim_fn = *vtbl_raw.add(anim_slot);
-                let hr = switch_anim_fn(mgr as *mut c_void, target.ptr);
-                if hr.is_err() {
+                if !animated {
                     let _ = ((*(*mgr).vtbl).switch_desktop)(mgr as *mut c_void, target.ptr);
                 }
             }
@@ -565,7 +576,7 @@ impl VirtualDesktopController {
         }
     }
 
-    pub fn cycle(&mut self, delta: i32) {
+    pub fn cycle(&mut self, delta: i32, native_slide: bool) {
         if delta == 0 {
             return;
         }
@@ -580,7 +591,7 @@ impl VirtualDesktopController {
             if target == cur {
                 return;
             }
-            self.switch_to_index((target + 1) as u32);
+            self.switch_to_index((target + 1) as u32, native_slide);
         } else {
             send_win_ctrl_arrow(delta > 0);
             if delta > 0 {

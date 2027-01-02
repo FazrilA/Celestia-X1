@@ -7,8 +7,7 @@
 //!   and custom dynamic tray icons match Windows 11 & YASB 100% live!
 //! - Filters out Windows built-in Volume / Network / Battery / Explorer privacy-mic indicators
 //!   (avoiding the confusing "File Explorer" folder entry!).
-//! - Calls `SetForegroundWindow(target)` before dispatching `WM_RBUTTONUP` / `NIN_CONTEXTMENU`
-//!   so native Windows tray right-click menus ALWAYS auto-dismiss cleanly when clicking desktop!
+//! - Relays tray callbacks using the application's registered notification icon version.
 
 use crate::running_apps::process_info_for_pid;
 use celestia_protocol::ipc::TrayAppItem;
@@ -35,11 +34,11 @@ use windows::Win32::UI::Shell::{
     NIM_SETVERSION, NIN_SELECT, NIS_HIDDEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowExW, GetCursorPos, GetIconInfo, GetMessageW, GetWindowThreadProcessId, IsWindow,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-    SendNotifyMessageW, SetForegroundWindow, SetPropW, SetTimer, SetWindowPos, TranslateMessage,
-    HICON, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetCursorPos,
+    GetIconInfo, GetMessageW, GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW,
+    SendNotifyMessageW, SetPropW, SetTimer, SetWindowPos, TranslateMessage, HICON, HWND_BROADCAST,
+    HWND_TOPMOST, ICONINFO, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     WM_ACTIVATEAPP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_TIMER, WM_USER, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW,
@@ -182,6 +181,14 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
 
 fn pack_i32(low: i32, high: i32) -> isize {
     (((low as u32) & 0xFFFF) | (((high as u32) & 0xFFFF) << 16)) as i32 as isize
+}
+
+fn right_click_events(version: u32) -> &'static [u32] {
+    if version >= 4 {
+        &[NIN_CONTEXTMENU_MSG]
+    } else {
+        &[WM_RBUTTONDOWN, WM_RBUTTONUP]
+    }
 }
 
 /// Converts a live Windows `HICON` (e.g. Discord's dynamic green/muted voice icon!) into a
@@ -402,10 +409,10 @@ fn handle_tray_copydata(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 )
             });
 
+            let mtype = tray_data.message_type;
+            let mut changed = false;
             if !is_builtin {
                 if let Some(shared) = GLOBAL_TRAY.get() {
-                    let mut changed = false;
-                    let mtype = tray_data.message_type;
                     if mtype == NIM_DELETE.0 {
                         let mut g = shared.lock().unwrap();
                         if let Some(old) = g.icons.remove(&key) {
@@ -519,6 +526,8 @@ fn handle_tray_copydata(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                                 }
                                 if mtype == NIM_SETVERSION.0 {
                                     entry.version = nid.u_timeout_or_version;
+                                } else if mtype == NIM_ADD.0 {
+                                    entry.version = 0;
                                 }
                                 if (nid.u_flags & NIF_TIP.0) != 0 {
                                     let tip = wide_buf_to_string(&nid.sz_tip);
@@ -543,7 +552,14 @@ fn handle_tray_copydata(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
             }
 
-            return forward_to_explorer(hwnd, msg, wparam, lparam);
+            let explorer = forward_to_explorer(hwnd, msg, wparam, lparam);
+            // Explorer can reject a duplicate ADD during TaskbarCreated. The app must still
+            // see our successful ADD so it sends SETVERSION and uses matching callback arguments.
+            return if changed && (mtype == NIM_ADD.0 || mtype == NIM_SETVERSION.0) {
+                LRESULT(1)
+            } else {
+                explorer
+            };
         } else if cds.dw_data == 3
             && (cds.cb_data as usize) >= std::mem::size_of::<WinNotifyIconIdentifier>()
         {
@@ -573,20 +589,32 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Some(shared) = GLOBAL_TRAY.get() {
+                shared.lock().unwrap().monitor_hwnd = 0;
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
         WM_TIMER => {
             let tid = wparam.0;
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            // Only repair the order if tray clients would actually find another listener first.
+            let first = FindWindowExW(
+                HWND::default(),
+                HWND::default(),
+                windows::core::w!("Shell_TrayWnd"),
+                PCWSTR::null(),
             );
+            if first.ok() != Some(hwnd) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             // Staged one-shot startup discovery timers (fixes empty tray right after Celestia boot!):
             //   Timer 2 (450ms)  : initial TaskbarCreated after GetMessageW pump & Z-order are ready
             //   Timer 3 (1800ms) : auto-retry if still empty (e.g. TaskbarGuard settled or slow apps)
@@ -842,16 +870,13 @@ impl SysTrayMonitor {
         };
         let target = HWND(icon.hwnd as usize as *mut c_void);
         unsafe {
-            if target.0.is_null() || !IsWindow(target).as_bool() {
+            let mut pid = 0;
+            if target.0.is_null()
+                || GetWindowThreadProcessId(target, Some(&mut pid)) == 0
+                || pid != icon.pid
+            {
                 return;
             }
-            if icon.pid != 0 {
-                let _ = AllowSetForegroundWindow(icon.pid);
-            } else {
-                let _ = AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);
-            }
-
-            let _ = SetForegroundWindow(target);
 
             if icon.callback_msg == 0 {
                 crate::running_apps::activate_or_toggle_window(icon.hwnd);
@@ -874,10 +899,8 @@ impl SysTrayMonitor {
 
             match button {
                 "right" => {
-                    send_cb(WM_RBUTTONDOWN);
-                    send_cb(WM_RBUTTONUP);
-                    if icon.version >= 3 {
-                        send_cb(NIN_CONTEXTMENU_MSG);
+                    for &event in right_click_events(icon.version) {
+                        send_cb(event);
                     }
                 }
                 "double" => {
@@ -904,8 +927,54 @@ impl Drop for SysTrayMonitor {
         let raw = self.shared.lock().unwrap().monitor_hwnd;
         if raw != 0 {
             unsafe {
-                let _ = PostMessageW(HWND(raw as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let hwnd = HWND(raw as *mut c_void);
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == std::process::id() {
+                    let _ = SendMessageTimeoutW(
+                        hwnd,
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        100,
+                        None,
+                    );
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_retires_its_window_before_returning() {
+        use crate::running_apps::tests::{fixture, on_private_desktop};
+        on_private_desktop(|| unsafe {
+            let hwnd = fixture(WS_POPUP, HWND::default());
+            let monitor = SysTrayMonitor {
+                shared: Arc::new(Mutex::new(SharedTrayState {
+                    icons: HashMap::new(),
+                    icon_dir: PathBuf::new(),
+                    real_explorer_tray: 0,
+                    monitor_hwnd: hwnd.0 as isize,
+                    wm_taskbar_created: 0,
+                    notify_tx: std::sync::mpsc::channel().0,
+                })),
+            };
+            drop(monitor);
+            assert!(!IsWindow(hwnd).as_bool());
+        });
+    }
+
+    #[test]
+    fn right_click_uses_one_menu_gesture_for_each_tray_version() {
+        for version in [0, 3] {
+            assert_eq!(right_click_events(version), [WM_RBUTTONDOWN, WM_RBUTTONUP]);
+        }
+        assert_eq!(right_click_events(4), [NIN_CONTEXTMENU_MSG]);
     }
 }

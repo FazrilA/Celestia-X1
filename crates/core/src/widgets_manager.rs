@@ -287,11 +287,14 @@ impl WidgetsManager {
     }
 
     pub fn open_widgets_folder(&self) {
-        let _ = fs::create_dir_all(&self.widgets_dir);
-        let _ = Command::new("explorer.exe")
-            .arg(&self.widgets_dir)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        if let Err(err) = fs::create_dir_all(&self.widgets_dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| {
+                crate::launcher::shell_launch(&self.widgets_dir.to_string_lossy(), false)
+            })
+        {
+            warn!(%err, "Cannot open the widgets folder");
+        }
     }
 
     fn scan_custom_widgets(&mut self) {

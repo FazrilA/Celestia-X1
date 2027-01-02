@@ -15,8 +15,9 @@ Window {
     property bool expanded: false
     property vector4d surfaceRadii: Qt.vector4d(20, 20, 20, 20)
     property var backgroundOccluders: []
-    readonly property bool surfaceOpen: expanded || reveal > 0
+    readonly property bool surfaceOpen: expanded || reveal > 0 || pendingSection !== null
     property string section: "clock"
+    property var pendingSection: null
     property int desktopMenuIndex: 1
     property string desktopMenuName: "Desktop 1"
     property string moveAppGroupKey: ""
@@ -26,6 +27,7 @@ Window {
     property real requestedAnchorY: 360
     property bool justOpened: false
     property bool trayMenuHold: false
+    property int trayMenuPid: 0
     property bool trayMenuSeenNative: false
     property double lastClosedMs: 0
     property string lastClosedSection: ""
@@ -174,12 +176,14 @@ Window {
     // Share the reveal fraction across section and edge changes, including reversals.
     property real reveal: expanded ? 1 : 0
     Behavior on reveal { NumberAnimation { duration: popoutWin.expanded ? 210 : 170; easing.type: Easing.OutCubic } }
+    onRevealChanged: if (reveal === 0 && pendingSection) Qt.callLater(openPendingSection)
     readonly property real visualWidth: targetWidth * (isHorizontalBar ? 1 : reveal)
     readonly property real visualHeight: targetHeight * (isHorizontalBar ? reveal : 1)
     readonly property real visualCenter: clampedCenter
 
     screen: targetScreen
-    visible: (expanded || surfaceOpen) && !Core.fullscreenActive
+    visible: surfaceOpen && !Core.fullscreenActive
+    onVisibleChanged: if (!visible && pendingSection) close()
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
 
@@ -189,21 +193,15 @@ Window {
     y: targetScreen ? targetScreen.virtualY : 0
 
     function openDesktopMenu(idx, name, anchorY) {
-        desktopMenuIndex = idx
-        desktopMenuName = name
-        openOrToggle("desktop_menu", anchorY)
+        openOrToggle("desktop_menu", anchorY, { index: idx, name: name })
     }
 
     function openMoveApp(groupKey, anchorY) {
-        moveAppGroupKey = groupKey
-        openOrToggle("move_app", anchorY)
+        openOrToggle("move_app", anchorY, groupKey)
     }
 
     function openTaskMenu(menu, anchorCoord) {
-        taskPage = ""
-        taskMenu = menu
-        openOrToggle("task_menu", anchorCoord)
-        innerPanel.forceActiveFocus()
+        openOrToggle("task_menu", anchorCoord, menu)
     }
 
     onTargetHeightChanged: if (expanded && section === "task_menu") syncPosition()
@@ -211,6 +209,7 @@ Window {
     function openSectionFromHover(nextSection, anchorCoord) {
         if (Core.fullscreenActive) return
         if (nextSection === "settings") {
+            close()
             openSettingsWindowRequested(1)
             return
         }
@@ -223,7 +222,7 @@ Window {
         showSection(nextSection, anchorCoord)
     }
 
-    function openOrToggle(nextSection, anchorCoord) {
+    function openOrToggle(nextSection, anchorCoord, data) {
         if (Core.fullscreenActive) return
         if (nextSection === "settings") {
             close()
@@ -235,23 +234,51 @@ Window {
             close()
             return
         }
-        if (nextSection !== "task_menu" && !expanded && lastClosedSection === nextSection && (Date.now() - lastClosedMs) < 380) {
+        if (nextSection !== "task_menu" && !expanded && !pendingSection && lastClosedSection === nextSection && (Date.now() - lastClosedMs) < 380) {
             lastClosedSection = ""
             return
         }
-        showSection(nextSection, anchorCoord)
+        showSection(nextSection, anchorCoord, data)
     }
 
-    function showSection(nextSection, anchorCoord) {
+    function showSection(nextSection, anchorCoord, data) {
+        const request = { section: nextSection, anchor: anchorCoord, data: data }
+        if (reveal > 0 && (!expanded || section !== nextSection)) {
+            close()
+            pendingSection = request
+            return
+        }
+        openSection(request)
+    }
+
+    function openPendingSection() {
+        if (pendingSection && !expanded && reveal === 0 && !Core.fullscreenActive)
+            openSection(pendingSection)
+        else
+            pendingSection = null
+    }
+
+    function openSection(request) {
         lastClosedSection = ""
-        section = nextSection
-        requestedAnchorY = anchorCoord
+        if (request.section === "desktop_menu") {
+            desktopMenuIndex = request.data.index
+            desktopMenuName = request.data.name
+        } else if (request.section === "move_app") {
+            moveAppGroupKey = request.data
+        } else if (request.section === "task_menu") {
+            taskPage = ""
+            taskMenu = request.data
+        }
+        section = request.section
+        requestedAnchorY = request.anchor
         syncPosition()
         justOpened = true
         expanded = true
+        pendingSection = null
         focusGuardTimer.restart()
         Core.setPopoutState(true, section)
         WinSurface.focusShellWindow(popoutWin)
+        if (section === "task_menu") innerPanel.forceActiveFocus()
     }
 
     onClosing: event => {
@@ -260,6 +287,7 @@ Window {
     }
 
     function close() {
+        pendingSection = null
         if (!expanded) return
         if (trayMenuHold) WinSurface.cancelNativeMenu()
         lastClosedMs = Date.now()
@@ -274,7 +302,8 @@ Window {
         Core.setPopoutState(false, "")
     }
 
-    function beginTrayContextMenuHold() {
+    function beginTrayContextMenuHold(pid) {
+        trayMenuPid = pid
         trayMenuHold = true
         trayMenuSeenNative = false
         trayMenuGraceTimer.restart()
@@ -352,7 +381,7 @@ Window {
     onActiveChanged: {
         if (active && trayMenuHold) return
         // Auto-dismiss cleanly when clicking on desktop or another app window
-        if (!active && expanded && !justOpened && !trayMenuHold) {
+        if (!active && (expanded || pendingSection) && !justOpened && !trayMenuHold) {
             close()
         }
     }
@@ -369,7 +398,7 @@ Window {
         repeat: true
         onTriggered: {
             if (!popoutWin.expanded || !popoutWin.trayMenuHold) { stop(); return }
-            if (WinSurface.isNativeMenuOrPopupOpen(popoutWin)) {
+            if (WinSurface.isNativeMenuOrPopupOpen(popoutWin.trayMenuPid)) {
                 popoutWin.trayMenuSeenNative = true
                 trayMenuGraceTimer.stop()
                 return
@@ -686,10 +715,19 @@ Window {
         id: trayComp
         TrayMenuView {
             onCloseRequested: popoutWin.close()
-            onContextMenuOpening: popoutWin.beginTrayContextMenuHold()
+            onContextMenuOpening: pid => popoutWin.beginTrayContextMenuHold(pid)
         }
     }
     Component { id: diskComp; DiskView { onCloseRequested: popoutWin.close() } }
-    Component { id: trafficComp; TrafficView { onCloseRequested: popoutWin.close() } }
+    Component {
+        id: trafficComp
+        TrafficView {
+            onCloseRequested: popoutWin.close()
+            onOpenInternetUsageRequested: {
+                popoutWin.close()
+                popoutWin.openSettingsWindowRequested(12)
+            }
+        }
+    }
     Component { id: wallpaperComp; WallpaperView { onCloseRequested: popoutWin.close() } }
 }

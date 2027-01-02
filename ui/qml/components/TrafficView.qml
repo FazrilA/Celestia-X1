@@ -1,14 +1,17 @@
 import QtQuick
+import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import CelestiaUI
+import "TrafficFormat.js" as TrafficFormat
 
 // Live Network Traffic Monitor Popout (YASB Traffic parity):
 // - Real-time Download & Upload speeds (KB/s / MB/s), Peak rates, Session Totals,
-//   24-point dual sparkline graph, Reset Session, and Windows Network Settings shortcut!
+//   24-point dual sparkline graph, usage history, and session controls.
 Item {
     id: root
 
     signal closeRequested()
+    signal openInternetUsageRequested()
 
     readonly property var tr: Core.traffic || ({})
     readonly property real downKbps: tr.down_kbps || 0
@@ -21,8 +24,7 @@ Item {
     readonly property var upHist: tr.up_history || []
 
     function fmtRate(kbps) {
-        if (kbps >= 1024) return (kbps / 1024.0).toFixed(2) + " MB/s"
-        return kbps.toFixed(kbps >= 100 ? 0 : 1) + " KB/s"
+        return TrafficFormat.rate(kbps)
     }
 
     function fmtTotal(mb) {
@@ -208,7 +210,6 @@ Item {
             }
         }
 
-        // Actions: Reset Session + Windows Network Status
         RowLayout {
             Layout.fillWidth: true
             spacing: 6
@@ -235,6 +236,29 @@ Item {
                         root.closeRequested()
                     }
                 }
+            }
+
+            Button {
+                id: usageButton
+                objectName: "trafficInternetUsage"
+                Layout.preferredWidth: 96
+                Layout.preferredHeight: 30
+                text: "Internet Usage"
+                hoverEnabled: true
+                contentItem: Text {
+                    text: usageButton.text
+                    font.pixelSize: 10
+                    color: Theme.textPrimary
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: StyledRect {
+                    radius: 8
+                    color: usageButton.hovered || usageButton.down ? Theme.surfaceContainerHigh : Theme.surfaceContainer
+                    border.width: usageButton.visualFocus ? 1 : 0
+                    border.color: Theme.accent
+                }
+                onClicked: root.openInternetUsageRequested()
             }
 
             StyledRect {

@@ -52,8 +52,6 @@ use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RPC_C_AUTHN_WINNT: u32 = 10;
@@ -479,35 +477,6 @@ impl ControlCenter {
     /// Non-blocking (<0.01ms): dispatches target brightness to persistent native WMI/DDC worker.
     pub fn set_brightness(&mut self, percent: u32) -> u32 {
         self.brightness.set_async(percent)
-    }
-
-    pub fn open_settings_uri(&self, uri: &str) {
-        let trimmed = uri.trim();
-        let verb = to_wide("open");
-        let resolved = if trimmed.eq_ignore_ascii_case("taskmgr")
-            || trimmed.eq_ignore_ascii_case("taskmgr.exe")
-        {
-            std::path::PathBuf::from(
-                std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
-            )
-            .join("System32")
-            .join("Taskmgr.exe")
-            .to_string_lossy()
-            .into_owned()
-        } else {
-            trimmed.to_string()
-        };
-        let target = to_wide(&resolved);
-        unsafe {
-            let _ = ShellExecuteW(
-                None,
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(target.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
     }
 
     /// Native Windows Power Menu actions: "lock", "sleep", "restart", "shutdown".

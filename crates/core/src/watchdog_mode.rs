@@ -22,15 +22,72 @@ use windows::Win32::System::Threading::{
     OpenEventW, OpenProcess, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE, INFINITE,
     PROCESS_SYNCHRONIZE, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
-use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_SETSTATE, ABS_ALWAYSONTOP, APPBARDATA};
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE,
+    APPBARDATA,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNA,
-    WS_EX_LAYERED,
+    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNA, WS_EX_LAYERED,
 };
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn set_taskbar_state(state: u32) -> bool {
+    let Some(hwnd) = crate::taskbar::find_explorer_primary_tray() else {
+        return false;
+    };
+    unsafe {
+        let mut data = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            lParam: LPARAM(state as isize),
+            ..Default::default()
+        };
+        // GETSTATE returns zero both for the normal state and an unavailable shell.
+        if SHAppBarMessage(ABM_GETTASKBARPOS, &mut data) == 0 {
+            return false;
+        }
+        // Windows 7+ no longer reports ABS_ALWAYSONTOP in GETSTATE.
+        let target = state & ABS_AUTOHIDE;
+        if SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 & ABS_AUTOHIDE != target {
+            SHAppBarMessage(ABM_SETSTATE, &mut data);
+        }
+        SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 & ABS_AUTOHIDE == target
+    }
+}
+
+fn keep_taskbar_autohide(
+    original: u32,
+    mut set_state: impl FnMut(u32) -> bool,
+    wait: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    if !set_state(original | ABS_AUTOHIDE) {
+        let _ = set_state(original);
+        return None;
+    }
+    let crashed = wait();
+    if set_state(original) {
+        crashed
+    } else {
+        None
+    }
+}
+
+unsafe fn await_release(parent: HANDLE, ready: HANDLE, release: HANDLE) -> Option<bool> {
+    if SetEvent(ready).is_err() {
+        return None;
+    }
+    let result = WaitForMultipleObjects(&[parent, release], false, INFINITE);
+    if result == WAIT_OBJECT_0 {
+        Some(true)
+    } else if result.0 == WAIT_OBJECT_0.0 + 1 {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 unsafe fn uncloak_hwnd(hwnd: HWND) {
@@ -74,39 +131,35 @@ unsafe extern "system" fn show_secondary_tray_proc(hwnd: HWND, _lparam: LPARAM) 
     BOOL(1)
 }
 
-fn restore_windows_taskbar(lease_path: &PathBuf) {
+fn restore_windows_taskbar(lease_path: &PathBuf) -> bool {
     let lease = RuntimeLease::read(lease_path).ok();
+    if let Some(lease) = &lease {
+        crate::taskbar::recover_work_areas(lease);
+    }
     let target_state = lease
         .as_ref()
         .map(|l| l.original_taskbar_appbar_state)
         .unwrap_or(ABS_ALWAYSONTOP);
 
+    let restored = set_taskbar_state(target_state);
     unsafe {
-        let primary_class = to_wide("Shell_TrayWnd");
-        if let Ok(primary_hwnd) = FindWindowW(PCWSTR(primary_class.as_ptr()), PCWSTR::null()) {
-            if !primary_hwnd.0.is_null() {
-                let mut abd = APPBARDATA {
-                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                    hWnd: primary_hwnd,
-                    lParam: LPARAM(target_state as isize),
-                    ..Default::default()
-                };
-                SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                uncloak_hwnd(primary_hwnd);
-            }
+        if let Some(primary_hwnd) = crate::taskbar::find_explorer_primary_tray() {
+            uncloak_hwnd(primary_hwnd);
         }
         let _ = EnumWindows(Some(show_secondary_tray_proc), LPARAM(0));
     }
 
-    let _ = std::fs::remove_file(lease_path);
+    if restored {
+        let _ = std::fs::remove_file(lease_path);
+    }
+    restored
 }
 
-pub fn run_watchdog_from_args() {
+pub fn run_watchdog_from_args() -> bool {
     let args: Vec<String> = env::args().collect();
 
     if args.iter().any(|a| a == "--restore-now") {
-        restore_windows_taskbar(&runtime_lease_path());
-        return;
+        return restore_windows_taskbar(&runtime_lease_path());
     }
 
     let mut parent_pid: Option<u32> = None;
@@ -128,47 +181,163 @@ pub fn run_watchdog_from_args() {
     }
 
     let Some(pid) = parent_pid else {
-        restore_windows_taskbar(&lease_path);
-        return;
+        return restore_windows_taskbar(&lease_path);
     };
+
+    let Ok(lease) = RuntimeLease::read(&lease_path) else {
+        return false;
+    };
+    if lease.owner_pid != pid {
+        return false;
+    }
 
     unsafe {
         let Ok(parent_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
-            restore_windows_taskbar(&lease_path);
-            return;
+            return restore_windows_taskbar(&lease_path);
         };
 
         let ready_name = to_wide(&format!("{WATCHDOG_READY_EVENT_PREFIX}{pid}"));
         let release_name = to_wide(&format!("{WATCHDOG_RELEASE_EVENT_PREFIX}{pid}"));
 
-        let release_handle = OpenEventW(
+        let Ok(release_handle) = OpenEventW(
             SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
             false,
             PCWSTR(release_name.as_ptr()),
-        )
-        .ok();
-
-        if let Ok(ready_handle) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ready_name.as_ptr()))
-        {
-            let _ = SetEvent(ready_handle);
-            let _ = CloseHandle(ready_handle);
-        }
-
-        let should_restore = if let Some(rel) = release_handle {
-            let handles: [HANDLE; 2] = [parent_handle, rel];
-            let wait_res = WaitForMultipleObjects(&handles, false, INFINITE);
-            let _ = CloseHandle(rel);
-            wait_res == WAIT_OBJECT_0
-        } else {
-            let handles: [HANDLE; 1] = [parent_handle];
-            let _ = WaitForMultipleObjects(&handles, false, INFINITE);
-            true
+        ) else {
+            let _ = CloseHandle(parent_handle);
+            return false;
+        };
+        let Ok(ready_handle) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ready_name.as_ptr()))
+        else {
+            let _ = CloseHandle(release_handle);
+            let _ = CloseHandle(parent_handle);
+            return false;
         };
 
+        // Explorer's AppBar reservation survives ShowWindow/SPI_SETWORKAREA alone.
+        let should_restore = keep_taskbar_autohide(
+            lease.original_taskbar_appbar_state,
+            set_taskbar_state,
+            || await_release(parent_handle, ready_handle, release_handle),
+        );
+        let _ = CloseHandle(ready_handle);
+        let _ = CloseHandle(release_handle);
         let _ = CloseHandle(parent_handle);
 
-        if should_restore {
-            restore_windows_taskbar(&lease_path);
+        if should_restore != Some(false) {
+            return restore_windows_taskbar(&lease_path);
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn an_unavailable_explorer_cannot_report_success_for_original_state_zero() {
+        crate::running_apps::tests::on_private_desktop(|| {
+            assert!(!set_taskbar_state(0));
+            assert!(!set_taskbar_state(ABS_AUTOHIDE));
+        });
+    }
+
+    #[test]
+    fn keeper_releases_the_native_reservation_before_ready_and_restores_all_original_flags() {
+        for original in [
+            0,
+            ABS_ALWAYSONTOP,
+            ABS_AUTOHIDE,
+            ABS_ALWAYSONTOP | ABS_AUTOHIDE,
+        ] {
+            for crashed in [false, true] {
+                let states = RefCell::new(Vec::new());
+                let result = keep_taskbar_autohide(
+                    original,
+                    |state| {
+                        states.borrow_mut().push(state);
+                        true
+                    },
+                    || {
+                        assert_eq!(*states.borrow(), [original | ABS_AUTOHIDE]);
+                        Some(crashed)
+                    },
+                );
+                assert_eq!(result, Some(crashed));
+                assert_eq!(*states.borrow(), [original | ABS_AUTOHIDE, original]);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_autohide_cannot_arm_the_keeper_and_attempts_original_state_recovery() {
+        let mut states = Vec::new();
+        let result = keep_taskbar_autohide(
+            ABS_ALWAYSONTOP,
+            |state| {
+                states.push(state);
+                state == ABS_ALWAYSONTOP
+            },
+            || panic!("a failed taskbar transition must not signal ready"),
+        );
+        assert_eq!(result, None);
+        assert_eq!(states, [ABS_ALWAYSONTOP | ABS_AUTOHIDE, ABS_ALWAYSONTOP]);
+    }
+
+    #[test]
+    fn failed_original_state_recovery_is_not_reported_as_a_normal_release() {
+        let mut states = Vec::new();
+        let result = keep_taskbar_autohide(
+            0,
+            |state| {
+                states.push(state);
+                state == ABS_AUTOHIDE
+            },
+            || Some(false),
+        );
+        assert_eq!(result, None);
+        assert_eq!(states, [ABS_AUTOHIDE, 0]);
+    }
+
+    #[test]
+    fn keeper_recovers_original_state_when_readiness_or_wait_fails() {
+        let mut states = Vec::new();
+        assert_eq!(
+            keep_taskbar_autohide(
+                0,
+                |state| {
+                    states.push(state);
+                    true
+                },
+                || None
+            ),
+            None
+        );
+        assert_eq!(states, [ABS_AUTOHIDE, 0]);
+    }
+
+    #[test]
+    fn release_wait_distinguishes_exit_release_and_invalid_handles() {
+        use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+        unsafe {
+            let parent = CreateEventW(None, true, false, PCWSTR::null()).unwrap();
+            let ready = CreateEventW(None, true, false, PCWSTR::null()).unwrap();
+            let release = CreateEventW(None, true, false, PCWSTR::null()).unwrap();
+            assert_eq!(await_release(parent, HANDLE::default(), release), None);
+            SetEvent(parent).unwrap();
+            assert_eq!(await_release(parent, ready, release), Some(true));
+            assert_eq!(WaitForSingleObject(ready, 0), WAIT_OBJECT_0);
+            ResetEvent(parent).unwrap();
+            ResetEvent(ready).unwrap();
+            SetEvent(release).unwrap();
+            assert_eq!(await_release(parent, ready, release), Some(false));
+            assert_eq!(WaitForSingleObject(ready, 0), WAIT_OBJECT_0);
+            assert_eq!(await_release(HANDLE::default(), ready, release), None);
+            for handle in [parent, ready, release] {
+                CloseHandle(handle).unwrap();
+            }
         }
     }
 }
