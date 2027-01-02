@@ -1,5 +1,7 @@
 # Celestia-X1
 
+**English** · [Bahasa Indonesia](README.id.md)
+
 Celestia-X1 is a Windows 11 shell companion written in Rust and Qt Quick/QML. It can run beside the Windows taskbar or replace it with its own configurable shell bar. The Windows installer defaults to `C:\Program Files\Celestia-X1`; user settings and custom widgets stay in the current user's configuration directory.
 
 ## Features
@@ -127,6 +129,10 @@ The Rust suite includes tests that start temporary helper processes, but its fix
 - `scripts/`: source checks, tests, build and packaging workflows.
 - `docs/agent-context/`: architecture, component map, build/test commands, and known limits.
 
-## License
+## License and Credits
 
-Celestia-X1 is licensed under GPL-3.0-or-later. See `LICENSE`.
+Celestia-X1 is licensed under GPL-3.0-or-later. See `LICENSE`. Third-party components keep their own licenses.
+
+- [Caelestia Shell](https://github.com/caelestia-dots/shell) inspired the dashboard and frame design. [YASB](https://github.com/amnweb/yasb) informed widget behavior and Launchpad metadata import. The crypto module credits a custom YASB widget as its starting point.
+- [Qt](https://www.qt.io/licensing/) supplies the UI framework. Segoe Fluent Icons is provided by Windows. This source tree ships neither the Windows font nor Qt binaries.
+- Rust dependencies include [windows-rs](https://github.com/microsoft/windows-rs) and [win-nightlight-lib](https://crates.io/crates/win-nightlight-lib). Before distributing binaries, review the exact dependency licenses, include the applicable notices, and provide corresponding source where required.
