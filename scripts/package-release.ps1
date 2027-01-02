@@ -64,8 +64,8 @@ Cara Install (Per-User; satu persetujuan admin saat install):
 2. Klik dua kali celestia-setup.exe di sebelah folder bundle.
 3. Di jendela setup, pilih folder instalasi lewat Browse.
 4. Aktifkan Auto-start jika diperlukan, lalu klik Install.
-5. Setujui UAC satu kali saat install agar helper Win-key takeover terdaftar.
-   Setelah itu shell dan Win-key takeover berjalan tanpa konfirmasi saat startup.
+5. Setujui UAC jika diminta untuk menyiapkan helper keyboard dan penghitung jaringan lokal.
+   Persetujuan juga dapat diperlukan bila proses instalasi lama perlu dibersihkan.
 
 Fitur Aman & Privasi:
 - Cuaca otomatis mendeteksi lokasi IP pengguna (bisa diganti manual di widget Weather).
@@ -80,9 +80,9 @@ Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Opt
 if ($Standalone) {
     $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     $setupPath = Join-Path $releaseDir "Celestia-X1-Setup-v$Version-Windows-x64.exe"
-    & $compiler /nologo /target:exe /platform:x64 /optimize+ /reference:System.IO.Compression.dll `
+    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /reference:System.IO.Compression.dll `
         /reference:System.IO.Compression.FileSystem.dll "/resource:$zipPath,bundle.zip" `
-        "/out:$setupPath" (Join-Path $PSScriptRoot 'StandaloneSetup.cs')
+        "/out:$setupPath" "/win32icon:$(Join-Path $RepoRoot 'assets/celestia.ico')" (Join-Path $PSScriptRoot 'StandaloneSetup.cs')
     if ($LASTEXITCODE -ne 0) { throw "Standalone setup compilation failed ($LASTEXITCODE)" }
     Write-Host "  Setup : $setupPath" -ForegroundColor Green
 }

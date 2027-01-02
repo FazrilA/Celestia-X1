@@ -120,7 +120,9 @@ pub fn open_drive_in_explorer(letter: &str) {
         .map(|c| c.to_ascii_uppercase())
         .unwrap_or('C');
     let path = format!("{ch}:\\");
-    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    if let Err(err) = crate::launcher::shell_launch(&path, false) {
+        tracing::warn!(%err, "Cannot open drive in Explorer");
+    }
 }
 
 #[cfg(test)]

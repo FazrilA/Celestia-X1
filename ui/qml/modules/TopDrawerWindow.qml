@@ -16,7 +16,158 @@ Window {
                                         || visualHeight !== collapsedHeight
     property int currentTab: 0
     property bool homeDetailsExpanded: false
-    property bool showAudioAppsPicker: false
+    property string audioAppsPicker: ""
+    onAudioAppsPickerChanged: if (audioAppsPicker.length > 0) syncAudioApps()
+
+    ListModel { id: runningAudioApps }
+
+    Connections {
+        target: Core
+        function onRunningAudioAppsChanged() {
+            if (drawerWin.audioAppsPicker.length > 0) drawerWin.syncAudioApps()
+        }
+    }
+
+    function syncAudioApps() {
+        const apps = Core.runningAudioApps
+        const pending = new Map(apps.map(app => [app.pid, app]))
+        for (let i = runningAudioApps.count - 1; i >= 0; --i) {
+            const row = runningAudioApps.get(i)
+            const app = pending.get(row.pid)
+            if (!app) runningAudioApps.remove(i)
+            else {
+                if (row.active !== app.active || row.exe_name !== app.exe_name || row.device_name !== app.device_name)
+                    runningAudioApps.set(i, app)
+                pending.delete(row.pid)
+            }
+        }
+        pending.forEach(app => runningAudioApps.append(app))
+    }
+
+    component AudioAppsButton: StyledRect {
+        id: appsButton
+        required property string picker
+        readonly property bool opened: drawerWin.audioAppsPicker === picker
+        objectName: picker + "AudioAppsButton"
+        Layout.preferredWidth: 24
+        Layout.preferredHeight: 22
+        radius: 6
+        color: opened ? Theme.accent : Theme.surfaceContainerHigh
+        FluentIcon {
+            anchors.centerIn: parent
+            glyph: appsButton.opened ? "\uE70E" : "\uE70D"
+            size: 10
+            color: appsButton.opened ? Theme.textOnAccent : Theme.textPrimary
+        }
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: drawerWin.audioAppsPicker = appsButton.opened ? "" : appsButton.picker
+        }
+    }
+
+    component AudioAppsList: ListView {
+        id: appsView
+        required property string picker
+        objectName: picker + "AudioAppsList"
+        visible: drawerWin.audioAppsPicker === picker
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        clip: true
+        spacing: 4
+        boundsBehavior: Flickable.StopAtBounds
+        model: runningAudioApps
+
+        Text {
+            anchors.centerIn: parent
+            visible: appsView.count === 0
+            text: "No active audio processes detected"
+            font.pixelSize: 10
+            color: Theme.textSecondary
+        }
+
+        delegate: StyledRect {
+            id: appRow
+            required property string exe_name
+            required property int pid
+            required property string device_name
+            required property bool active
+            width: ListView.view.width
+            height: 26
+            radius: 6
+            color: Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.72)
+
+            function addEntry(entry: string) {
+                if (appsView.picker === "visualizer") Core.addVisualizerWhitelist(entry)
+                else Core.addLyricsWhitelist(entry)
+            }
+
+            RowLayout {
+                id: appRowLayout
+                anchors.fill: parent
+                anchors.leftMargin: 8
+                anchors.rightMargin: 6
+                spacing: 6
+                Rectangle {
+                    Layout.preferredWidth: 6
+                    Layout.preferredHeight: 6
+                    radius: 3
+                    color: appRow.active ? Theme.success : Theme.textSecondary
+                    opacity: appRow.active ? 1 : 0.45
+                }
+                Text {
+                    objectName: "audioAppName"
+                    Layout.maximumWidth: appRowLayout.width * 0.45
+                    text: appRow.exe_name
+                    font.pixelSize: 11
+                    font.bold: true
+                    color: Theme.textPrimary
+                    elide: Text.ElideRight
+                }
+                Text {
+                    objectName: "audioAppPid"
+                    text: "PID " + appRow.pid
+                    font.pixelSize: 10
+                    color: Theme.accent
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: "• " + appRow.device_name
+                    font.pixelSize: 9
+                    color: Theme.textSecondary
+                    elide: Text.ElideRight
+                }
+                StyledRect {
+                    objectName: "audioAppAdd"
+                    Layout.preferredWidth: 44
+                    Layout.preferredHeight: 20
+                    radius: 5
+                    color: Theme.accent
+                    Text { anchors.centerIn: parent; text: "+ App"; font.pixelSize: 9; font.bold: true; color: Theme.textOnAccent }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: appRow.addEntry(appRow.exe_name)
+                    }
+                }
+                StyledRect {
+                    objectName: "audioPidAdd"
+                    Layout.preferredWidth: 42
+                    Layout.preferredHeight: 20
+                    radius: 5
+                    color: Theme.surfaceContainer
+                    border.width: 1
+                    border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.5)
+                    Text { anchors.centerIn: parent; text: "+ PID"; font.pixelSize: 9; font.bold: true; color: Theme.textPrimary }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: appRow.addEntry(appRow.exe_name + ":" + appRow.pid)
+                    }
+                }
+            }
+        }
+    }
 
     signal openSettingsRequested()
 
@@ -44,8 +195,12 @@ Window {
     }
     readonly property int edgeInset: hasDrawerFrameEdge ? Math.max(4, Core.borderThickness) : 0
     readonly property string mediaStyle: Core.drawerMediaStyle || "default"
+    readonly property int mediaControlsHeight: 148
+    readonly property int largeMediaCardHeight: 184
+    readonly property int whitelistHeight: 174
+    readonly property int audioPickerHeight: 112
     readonly property int mediaCardHeight: {
-        if (mediaStyle === "pixel" || mediaStyle === "cover") return 184
+        if (mediaStyle === "pixel" || mediaStyle === "cover") return largeMediaCardHeight
         if (mediaStyle === "one_ui") return 174
         if (mediaStyle === "windows") return 166
         const vh = (Core.visualizerConfig && Core.visualizerConfig.max_height) ? Core.visualizerConfig.max_height : 44
@@ -64,10 +219,11 @@ Window {
     readonly property int expandedHeight: {
         if (currentTab === 1) return 396
         if (currentTab === 2) return 268
-        const baseMediaH = 148 + mediaCardHeight
-        const wlExtra = homeDetailsExpanded ? (showAudioAppsPicker ? 190 : 78) + 96 : 0
+        const baseMediaH = mediaControlsHeight + mediaCardHeight
+        const wlExtra = homeDetailsExpanded ? whitelistHeight + (audioAppsPicker.length > 0 ? audioPickerHeight : 0) : 0
         return baseMediaH + wlExtra
     }
+    readonly property int backingHeight: mediaControlsHeight + largeMediaCardHeight + whitelistHeight + audioPickerHeight
     readonly property string screenName: targetScreen ? targetScreen.name : ""
     property real shaderCenter: isSideDrawer ? ((targetScreen ? targetScreen.height : Screen.height) * 0.5)
                                              : ((targetScreen ? targetScreen.width : Screen.width) * 0.5)
@@ -139,20 +295,18 @@ Window {
         if (expanded && currentTab === 0) {
             styleSwitchGuard.restart()
             collapseTimer.stop()
-            Qt.callLater(syncPosition)
         }
     }
 
-    // FIXES Pixel / One UI / Win 11 / Cover cropping! Always re-sync Win32 HWND height AFTER expandedHeight finishes evaluating!
-    onExpandedHeightChanged: {
-        if (expanded && surfaceOpen) syncPosition()
-    }
+    onExpandedHeightChanged: if (expanded) Qt.callLater(updateInputMask)
     onDrawerEdgeChanged: {
         Qt.callLater(syncPosition)
     }
 
     property real visualWidth: expanded ? expandedWidth : collapsedWidth
     property real visualHeight: expanded ? expandedHeight : collapsedHeight
+    readonly property bool visualSizeSettled: visualWidth === (expanded ? expandedWidth : collapsedWidth)
+                                            && visualHeight === (expanded ? expandedHeight : collapsedHeight)
 
     Behavior on visualWidth { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
     Behavior on visualHeight { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
@@ -163,7 +317,7 @@ Window {
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
 
     width: surfaceOpen ? (expandedWidth + (isSideDrawer ? edgeInset : 0)) : (isSideDrawer ? (collapsedWidth + edgeInset + 2) : 96)
-    height: surfaceOpen ? (expandedHeight + (isSideDrawer ? 0 : edgeInset)) : (isSideDrawer ? 96 : (collapsedHeight + edgeInset + 2))
+    height: surfaceOpen ? (backingHeight + (isSideDrawer ? 0 : edgeInset)) : (isSideDrawer ? 96 : (collapsedHeight + edgeInset + 2))
     x: targetScreen ? targetScreen.virtualX : 0
     y: targetScreen ? targetScreen.virtualY : 0
 
@@ -177,27 +331,19 @@ Window {
             currentTab = tabIdx
             Core.setDashboardTab(tabIdx)
             expanded = true
-            syncPosition()
         }
     }
 
     function switchTab(tabIdx) {
         currentTab = tabIdx
         Core.setDashboardTab(tabIdx)
-        if (expanded) {
-            syncPosition()
-        }
     }
 
     function toggleHomeDetails() {
         homeDetailsExpanded = !homeDetailsExpanded
         if (!homeDetailsExpanded) {
-            showAudioAppsPicker = false
+            audioAppsPicker = ""
         }
-    }
-
-    function toggleAudioAppsPicker() {
-        showAudioAppsPicker = !showAudioAppsPicker
     }
 
     function submitWhitelistApp() {
@@ -224,8 +370,8 @@ Window {
     function syncPosition() {
         const m = WinSurface.monitorMetrics(drawerWin, screenName, Core.taskbarHidden)
         const ins = drawerWin.edgeInset
-        // Keep the previous clip inside the HWND until a shrinking tab finishes.
-        const panelHeight = Math.max(expandedHeight, Math.ceil(visualHeight))
+        // Keep the swapchain at one size while tabs, styles and pickers animate.
+        const panelHeight = backingHeight
         let targetW = 96
         let targetH = 16
         let localX = 0
@@ -264,12 +410,38 @@ Window {
         drawerWin.width = targetW
         drawerWin.height = targetH
         WinSurface.placeFlushOnScreen(drawerWin, screenName, localX, localY, targetW, targetH)
+        Qt.callLater(updateInputMask)
+    }
+
+    function panelX(w) {
+        if (drawerEdge === "left") return edgeInset
+        if (drawerEdge === "right") return Math.max(0, width - edgeInset - w)
+        return surfaceCenter - w * 0.5
+    }
+
+    function panelY(h) {
+        if (drawerEdge === "top") return edgeInset
+        if (drawerEdge === "bottom") return Math.max(0, height - edgeInset - h)
+        return surfaceCenter - h * 0.5
+    }
+
+    function updateInputMask() {
+        if (!visible) return
+        // Cover both ends of the animation without changing the native region every frame.
+        const w = Math.max(visualWidth, expanded ? expandedWidth : collapsedWidth)
+        const h = Math.max(visualHeight, expanded ? expandedHeight : collapsedHeight)
+        const x = drawerEdge === "left" ? 0 : panelX(w)
+        const y = drawerEdge === "top" ? 0 : panelY(h)
+        const area = surfaceOpen ? Qt.rect(x, y, w + (isSideDrawer ? edgeInset : 0),
+                                            h + (isSideDrawer ? 0 : edgeInset)) : Qt.rect(0, 0, width, height)
+        WinSurface.setSurfaceMask(drawerWin, area, Qt.rect(0, 0, 0, 0))
     }
 
     onExpandedChanged: {
         openDelayTimer.stop()
         collapseTimer.stop()
         Core.setDashboardOpen(expanded)
+        Qt.callLater(updateInputMask)
         if (expanded) WinSurface.enforceZOrder()
     }
 
@@ -279,7 +451,7 @@ Window {
     }
 
     onSurfaceOpenChanged: syncPosition()
-    onVisualHeightChanged: if (expanded && visualHeight === expandedHeight) syncPosition()
+    onVisualSizeSettledChanged: if (visualSizeSettled) Qt.callLater(updateInputMask)
 
     onVisibleChanged: {
         if (visible) {
@@ -359,17 +531,9 @@ Window {
     RoundedSurface {
         id: contentClip
         objectName: "surfaceBackground"
-        textureBounds: Qt.size(drawerWin.expandedWidth, Math.max(drawerWin.expandedHeight, height))
-        x: drawerWin.drawerEdge === "left"
-           ? drawerWin.edgeInset
-           : (drawerWin.drawerEdge === "right"
-              ? Math.max(0, drawerWin.width - drawerWin.edgeInset - drawerWin.visualWidth)
-               : drawerWin.surfaceCenter - drawerWin.visualWidth * 0.5)
-        y: drawerWin.drawerEdge === "top"
-           ? drawerWin.edgeInset
-           : (drawerWin.drawerEdge === "bottom"
-              ? Math.max(0, drawerWin.height - drawerWin.edgeInset - drawerWin.visualHeight)
-               : drawerWin.surfaceCenter - drawerWin.visualHeight * 0.5)
+        textureBounds: Qt.size(drawerWin.expandedWidth, drawerWin.backingHeight)
+        x: drawerWin.panelX(drawerWin.visualWidth)
+        y: drawerWin.panelY(drawerWin.visualHeight)
         width: Math.max(0, drawerWin.visualWidth)
         height: Math.max(0, drawerWin.visualHeight)
         color: "transparent"
@@ -703,12 +867,16 @@ Window {
                         color: Theme.surfaceContainer
                         clip: true
 
-                        RoundedImage {
+                        Loader {
                             id: pixelCover
                             anchors.fill: parent
-                            radius: 22
-                            cacheImage: false
-                            source: Core.hasMedia ? Core.mediaThumbnailUrl : ""
+                            active: visible && Core.hasMedia && Core.mediaThumbnailUrl.length > 0
+                            readonly property bool ready: item !== null && item.status === Image.Ready
+                            sourceComponent: RoundedImage {
+                                objectName: "pixelMediaArtwork"
+                                radius: 22
+                                source: Core.mediaThumbnailUrl
+                            }
                         }
 
                         // Rich dark Android Pixel gradient scrim over cover art
@@ -716,9 +884,9 @@ Window {
                             anchors.fill: parent
                             radius: 22
                             gradient: Gradient {
-                                GradientStop { position: 0.0; color: Qt.rgba(0.05, 0.06, 0.09, pixelCover.status === Image.Ready ? 0.56 : 0.85) }
-                                GradientStop { position: 0.52; color: Qt.rgba(0.05, 0.06, 0.09, pixelCover.status === Image.Ready ? 0.68 : 0.90) }
-                                GradientStop { position: 1.0; color: Qt.rgba(0.03, 0.04, 0.07, pixelCover.status === Image.Ready ? 0.88 : 0.95) }
+                                GradientStop { position: 0.0; color: Qt.rgba(0.05, 0.06, 0.09, pixelCover.ready ? 0.56 : 0.85) }
+                                GradientStop { position: 0.52; color: Qt.rgba(0.05, 0.06, 0.09, pixelCover.ready ? 0.50 : 0.90) }
+                                GradientStop { position: 1.0; color: Qt.rgba(0.03, 0.04, 0.07, pixelCover.ready ? 0.88 : 0.95) }
                             }
                         }
 
@@ -1335,7 +1503,7 @@ Window {
                         // Audio Visualizer App Whitelist Editor + Live Running Audio Apps (with PID!) Expander
                         StyledRect {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: drawerWin.showAudioAppsPicker ? 180 : 68
+                            Layout.preferredHeight: drawerWin.audioAppsPicker === "visualizer" ? 180 : 68
                             radius: Theme.radiusSmall
                             color: Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.80)
                             border.width: 1
@@ -1407,24 +1575,7 @@ Window {
                                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: drawerWin.submitWhitelistApp() }
                                     }
 
-                                    // Expander: Show Live Running Audio Apps + PIDs for exact scoping!
-                                    StyledRect {
-                                        Layout.preferredWidth: 24
-                                        Layout.preferredHeight: 22
-                                        radius: 6
-                                        color: drawerWin.showAudioAppsPicker ? Theme.accent : Theme.surfaceContainerHigh
-                                        FluentIcon {
-                                            anchors.centerIn: parent
-                                            glyph: drawerWin.showAudioAppsPicker ? "\uE70E" : "\uE70D"
-                                            size: 10
-                                            color: drawerWin.showAudioAppsPicker ? Theme.textOnAccent : Theme.textPrimary
-                                        }
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: drawerWin.toggleAudioAppsPicker()
-                                        }
-                                    }
+                                    AudioAppsButton { picker: "visualizer" }
                                 }
 
                                 // Whitelisted Chips Row
@@ -1465,90 +1616,14 @@ Window {
                                     }
                                 }
 
-                                // Expanded Live Running Audio Apps + PID Picker
-                                Rectangle {
-                                    visible: drawerWin.showAudioAppsPicker
-                                    Layout.fillWidth: true
-                                    height: 1
-                                    color: Qt.rgba(Theme.outline.r, Theme.outline.g, Theme.outline.b, 0.3)
-                                }
-
-                                ListView {
-                                    visible: drawerWin.showAudioAppsPicker
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    clip: true
-                                    spacing: 4
-                                    model: Core.runningAudioApps
-
-                                    Text {
-                                        anchors.centerIn: parent
-                                        visible: parent.count === 0
-                                        text: "No active audio processes detected"
-                                        font.pixelSize: 10
-                                        color: Theme.textSecondary
-                                    }
-
-                                    delegate: StyledRect {
-                                        required property var modelData
-                                        width: ListView.view.width
-                                        height: 26
-                                        radius: 6
-                                        color: Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.72)
-
-                                        RowLayout {
-                                            anchors.fill: parent
-                                            anchors.leftMargin: 8
-                                            anchors.rightMargin: 6
-                                            spacing: 6
-
-                                            Rectangle {
-                                                width: 6; height: 6; radius: 3
-                                                color: modelData.active ? Theme.success : Theme.textSecondary
-                                                opacity: modelData.active ? 1.0 : 0.45
-                                            }
-                                            Text {
-                                                text: modelData.exe_name
-                                                font.pixelSize: 11
-                                                font.bold: true
-                                                color: Theme.textPrimary
-                                            }
-                                            Text {
-                                                text: "PID " + modelData.pid
-                                                font.pixelSize: 10
-                                                color: Theme.accent
-                                            }
-                                            Text {
-                                                Layout.fillWidth: true
-                                                text: "• " + modelData.device_name
-                                                font.pixelSize: 9
-                                                color: Theme.textSecondary
-                                                elide: Text.ElideRight
-                                            }
-                                            StyledRect {
-                                                Layout.preferredWidth: 44; Layout.preferredHeight: 20; radius: 5
-                                                color: Theme.accent
-                                                Text { anchors.centerIn: parent; text: "+ App"; font.pixelSize: 9; font.bold: true; color: Theme.textOnAccent }
-                                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Core.addVisualizerWhitelist(modelData.exe_name) }
-                                            }
-                                            StyledRect {
-                                                Layout.preferredWidth: 42; Layout.preferredHeight: 20; radius: 5
-                                                color: Theme.surfaceContainer
-                                                border.width: 1
-                                                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.5)
-                                                Text { anchors.centerIn: parent; text: "+ PID"; font.pixelSize: 9; font.bold: true; color: Theme.textPrimary }
-                                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: Core.addVisualizerWhitelist(modelData.exe_name + ":" + modelData.pid) }
-                                            }
-                                        }
-                                    }
-                                }
+                                AudioAppsList { picker: "visualizer" }
                             }
                         }
 
                         // Lyrics App Whitelist Editor (only matching apps fetch lyrics)
                         StyledRect {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 88
+                            Layout.preferredHeight: drawerWin.audioAppsPicker === "lyrics" ? 200 : 88
                             radius: Theme.radiusSmall
                             color: Qt.rgba(Theme.surfaceContainer.r, Theme.surfaceContainer.g, Theme.surfaceContainer.b, 0.80)
                             border.width: 1
@@ -1602,7 +1677,7 @@ Window {
 
                                             Text {
                                                 anchors.verticalCenter: parent.verticalCenter
-                                                text: "app or app id"
+                                                text: "app, app id or app:PID"
                                                 font.pixelSize: 10
                                                 color: Theme.textSecondary
                                                 opacity: 0.65
@@ -1619,6 +1694,8 @@ Window {
                                         FluentIcon { anchors.centerIn: parent; glyph: "\uE710"; size: 10; color: Theme.textOnAccent }
                                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: drawerWin.submitLyricsWhitelistApp() }
                                     }
+
+                                    AudioAppsButton { picker: "lyrics" }
                                 }
 
                                 ListView {
@@ -1665,6 +1742,7 @@ Window {
                                         }
                                     }
                                 }
+                                AudioAppsList { picker: "lyrics" }
                             }
                         }
                     }

@@ -132,7 +132,7 @@ class IpcClient : public QObject {
     Q_PROPERTY(QVariantMap wallpaperConfig READ wallpaperConfig NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap wallpapers READ wallpapers NOTIFY stateChanged)
     Q_PROPERTY(QVariantList calendarEvents READ calendarEvents NOTIFY stateChanged)
-    Q_PROPERTY(QVariantList runningAudioApps READ runningAudioApps NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList runningAudioApps READ runningAudioApps NOTIFY runningAudioAppsChanged)
     Q_PROPERTY(QStringList visualizerWhitelist READ visualizerWhitelist NOTIFY stateChanged)
     Q_PROPERTY(QStringList lyricsWhitelist READ lyricsWhitelist NOTIFY stateChanged)
     Q_PROPERTY(bool widgetsEditMode READ widgetsEditMode NOTIFY stateChanged)
@@ -179,6 +179,7 @@ class IpcClient : public QObject {
     Q_PROPERTY(QVariantList disks READ disks NOTIFY stateChanged)
     Q_PROPERTY(QString primaryDiskDrive READ primaryDiskDrive NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap traffic READ traffic NOTIFY trafficChanged)
+    Q_PROPERTY(QVariantMap internetUsage READ internetUsage NOTIFY internetUsageChanged)
     Q_PROPERTY(QVariantList launcherResults READ launcherResults NOTIFY launcherResultsChanged)
     Q_PROPERTY(QVariantList spectrumBars READ spectrumBars NOTIFY spectrumChanged)
     Q_PROPERTY(QString lastToast READ lastToast NOTIFY toastReceived)
@@ -353,6 +354,7 @@ public:
     QVariantList disks() const { return m_disks; }
     QString primaryDiskDrive() const { return m_primaryDiskDrive; }
     QVariantMap traffic() const { return m_traffic; }
+    QVariantMap internetUsage() const { return m_internetUsage; }
     QVariantList launcherResults() const { return m_launcherResults; }
     QVariantList spectrumBars() const { return m_spectrumBars; }
     QString lastToast() const { return m_lastToast; }
@@ -453,6 +455,9 @@ public:
     Q_INVOKABLE void openDrivePath(const QString &letter);
     Q_INVOKABLE void setPrimaryDiskDrive(const QString &letter);
     Q_INVOKABLE void resetTrafficSession();
+    Q_INVOKABLE void watchInternetUsage(int days);
+    Q_INVOKABLE bool startUsageHelper();
+    Q_INVOKABLE int clearUsageHistory();
     Q_INVOKABLE void selectLyricsSource(const QString &sourceId);
     Q_INVOKABLE void refreshLyrics();
     Q_INVOKABLE void clearLyricsCache();
@@ -504,7 +509,10 @@ public:
     Q_INVOKABLE void quitShell();
 
 signals:
+    void runningAudioAppsChanged();
     void connectedChanged();
+    void internetUsageChanged();
+    void usageClearFinished(int requestId, bool success);
     void stateChanged();
     void presentationConfigChanged();
     void bluetoothDevicesChanged();
@@ -591,7 +599,7 @@ private:
     double m_barIconScale{1.0};
     QString m_barClockStyle{QStringLiteral("stacked")};
     QString m_barWidgetStyle{QStringLiteral("filled")};
-    bool m_reserveWorkArea{true};
+    bool m_reserveWorkArea{false};
     bool m_borderEnabled{true};
     int m_borderThickness{8};
     int m_innerRadius{20};
@@ -708,6 +716,7 @@ private:
     qint64 m_lyricsLineStartMs{0};
     qint64 m_lyricsLineEndMs{0};
     QString m_lyricsSourceId;
+    QString m_lyricsTrackKey;
     QString m_lyricsSource;
     QString m_lyricsOrigin;
     bool m_lyricsHasManualFile{false};
@@ -728,6 +737,8 @@ private:
     QVariantList m_disks;
     QString m_primaryDiskDrive{QStringLiteral("C")};
     QVariantMap m_traffic;
+    QVariantMap m_internetUsage;
+    int m_usageClearRequestId{0};
     QVariantList m_launcherResults;
     QString m_latestLauncherQuery;
     QVariantList m_spectrumBars;

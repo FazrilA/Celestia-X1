@@ -120,6 +120,8 @@ pub struct LyricSourceItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LyricsInfo {
     pub has_lyrics: bool,
+    #[serde(default)]
+    pub track_key: String,
     pub current_line: String,
     pub next_line: String,
     pub active_index: i32,
@@ -251,6 +253,8 @@ pub struct DiskDriveItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrafficInfo {
+    #[serde(default)]
+    pub available: bool,
     pub down_kbps: f32,
     pub up_kbps: f32,
     pub peak_down_kbps: f32,
@@ -264,6 +268,7 @@ pub struct TrafficInfo {
 impl Default for TrafficInfo {
     fn default() -> Self {
         Self {
+            available: false,
             down_kbps: 0.0,
             up_kbps: 0.0,
             peak_down_kbps: 0.0,
@@ -274,6 +279,34 @@ impl Default for TrafficInfo {
             up_history: vec![0.0; 24],
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageBytes {
+    pub download: u64,
+    pub upload: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageBucket {
+    pub start: String,
+    pub end: String,
+    pub bytes: Option<UsageBytes>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUsage {
+    pub name: String,
+    pub icon: String,
+    pub download: u64,
+    pub upload: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageConnection {
+    pub kind: String,
+    pub name: String,
+    pub adapter: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,6 +631,20 @@ pub enum CoreToUi<'a> {
         perf: Cow<'a, PerfMetrics>,
         traffic: Cow<'a, TrafficInfo>,
     },
+    InternetUsage {
+        days: u16,
+        buckets: Vec<UsageBucket>,
+        connection: UsageConnection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apps: Option<Vec<AppUsage>>,
+        #[serde(default)]
+        app_status: String,
+        storage_error: bool,
+    },
+    ClearUsageResult {
+        request_id: u32,
+        success: bool,
+    },
     ToggleLauncher,
     TriggerShortcut {
         action: String,
@@ -905,7 +952,15 @@ pub enum UiToCore {
         letter: String,
     },
     ResetTrafficSession,
+    WatchInternetUsage {
+        days: u16,
+    },
+    ClearUsageHistory {
+        request_id: u32,
+    },
     SelectLyricsSource {
+        #[serde(default)]
+        track_key: String,
         source_id: String,
     },
     RefreshLyrics,

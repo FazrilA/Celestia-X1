@@ -1,68 +1,99 @@
-//! On-Demand Native Windows Performance Monitor (CPU %, RAM GB/%, Network KB/s + 24-pt history).
-//! Only samples when the user opens the Performance tab (0% CPU idle when closed).
+//! Shared Windows counters for live performance, traffic and daily usage.
 
-use celestia_protocol::ipc::{PerfMetrics, TrafficInfo};
+use crate::internet_usage::{add_bytes, load_json, save, UsageHistory};
+use anyhow::Context;
+use celestia_protocol::ipc::{PerfMetrics, TrafficInfo, UsageBytes};
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{
+    GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows::Win32::System::Threading::GetSystemTimes;
 
-fn record(history: &mut [f32], value: f32) {
-    history.rotate_left(1);
-    *history.last_mut().unwrap() = value;
+const HISTORY_LEN: usize = 24;
+type AdapterOctets = HashMap<u64, (bool, UsageBytes)>;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct TrafficSession {
+    bytes: UsageBytes,
+    peak_down_kbps: f32,
+    peak_up_kbps: f32,
 }
 
-#[test]
-fn rolling_history_reuses_the_protocol_buffer_in_chronological_order() {
-    let mut perf = PerfMetrics::default();
-    let ptr = perf.cpu_history.as_ptr();
-    for i in 0..50 {
-        record(&mut perf.cpu_history, i as f32);
+impl TrafficSession {
+    fn update_totals(&self, traffic: &mut TrafficInfo) {
+        let mb = |bytes: u64| (bytes as f64 * 10.0 / 1048576.0).round() as f32 / 10.0;
+        traffic.session_down_mb = mb(self.bytes.download);
+        traffic.session_up_mb = mb(self.bytes.upload);
+        traffic.peak_down_kbps = self.peak_down_kbps;
+        traffic.peak_up_kbps = self.peak_up_kbps;
     }
-    assert_eq!(perf.cpu_history.as_ptr(), ptr);
-    assert_eq!(
-        perf.cpu_history,
-        (26..50).map(|n| n as f32).collect::<Vec<_>>()
-    );
 }
 
 pub struct PerfMonitor {
     prev_idle: u64,
     prev_kernel: u64,
     prev_user: u64,
-    prev_net_in: u64,
-    prev_net_out: u64,
-    prev_net_time: Instant,
-    session_down_bytes: u64,
-    session_up_bytes: u64,
+    prev_net: AdapterOctets,
+    prev_net_time: u64,
+    history_baseline: Option<AdapterOctets>,
+    pub usage: UsageHistory,
+    session: TrafficSession,
+    session_dirty: bool,
+    session_load_failed: bool,
+    last_session_save: Instant,
+    down_hist: VecDeque<f32>,
+    up_hist: VecDeque<f32>,
+    cpu_hist: VecDeque<f32>,
+    ram_hist: VecDeque<f32>,
     latest: PerfMetrics,
     latest_traffic: TrafficInfo,
 }
 
 impl PerfMonitor {
     pub fn new() -> Self {
+        let mut mon = Self::with_usage(
+            UsageHistory::new(),
+            read_network_octets().unwrap_or_default(),
+        );
+        mon.sample();
+        mon
+    }
+
+    fn with_usage(usage: UsageHistory, prev_net: AdapterOctets) -> Self {
         let (idle, kernel, user) = read_cpu_times();
-        let (net_in, net_out) = read_network_octets();
-        let mut mon = Self {
+        let loaded = load_json::<TrafficSession>(usage.session_path().as_deref());
+        if let Err(err) = &loaded {
+            tracing::warn!(%err, "Could not read Network Traffic session");
+        }
+        let session_load_failed = loaded.is_err();
+        let session = loaded.unwrap_or_default();
+        let mut latest_traffic = TrafficInfo::default();
+        session.update_totals(&mut latest_traffic);
+        Self {
             prev_idle: idle,
             prev_kernel: kernel,
             prev_user: user,
-            prev_net_in: net_in,
-            prev_net_out: net_out,
-            prev_net_time: Instant::now(),
-            session_down_bytes: 0,
-            session_up_bytes: 0,
+            prev_net,
+            prev_net_time: unsafe { GetTickCount64() },
+            history_baseline: None,
+            usage,
+            session,
+            session_dirty: false,
+            session_load_failed,
+            last_session_save: Instant::now(),
+            down_hist: VecDeque::from(vec![0.0; HISTORY_LEN]),
+            up_hist: VecDeque::from(vec![0.0; HISTORY_LEN]),
+            cpu_hist: VecDeque::from(vec![0.05; HISTORY_LEN]),
+            ram_hist: VecDeque::from(vec![0.05; HISTORY_LEN]),
             latest: PerfMetrics::default(),
-            latest_traffic: TrafficInfo::default(),
-        };
-        mon.latest.cpu_history.fill(0.05);
-        mon.latest.ram_history.fill(0.05);
-        mon.sample();
-        mon
+            latest_traffic,
+        }
     }
 
     pub fn latest(&self) -> PerfMetrics {
@@ -73,52 +104,100 @@ impl PerfMonitor {
         self.latest_traffic.clone()
     }
 
-    pub fn reset_traffic_session(&mut self) {
-        self.session_down_bytes = 0;
-        self.session_up_bytes = 0;
-        self.latest_traffic = TrafficInfo::default();
+    fn save_session(&self, session: &TrafficSession) -> anyhow::Result<()> {
+        let path = self
+            .usage
+            .session_path()
+            .context("Network Traffic storage unavailable")?;
+        save(&path, session)
     }
 
-    /// Fast (<0.2ms) network traffic sampler for the Left Bar Traffic widget & Popout.
-    pub fn sample_traffic(&mut self) -> TrafficInfo {
-        self.update_traffic();
-        self.latest_traffic()
-    }
-
-    fn update_traffic(&mut self) {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.prev_net_time).as_secs_f64();
-        if elapsed < 0.25 {
-            return;
+    pub fn flush_traffic(&mut self) {
+        self.usage.flush();
+        if self.session_dirty && !self.session_load_failed {
+            self.last_session_save = Instant::now();
+            match self.save_session(&self.session) {
+                Ok(()) => self.session_dirty = false,
+                Err(err) => tracing::warn!(%err, "Could not save Network Traffic session"),
+            }
         }
-        let (net_in, net_out) = read_network_octets();
-        let d_in = net_in.saturating_sub(self.prev_net_in);
-        let d_out = net_out.saturating_sub(self.prev_net_out);
-        self.prev_net_in = net_in;
-        self.prev_net_out = net_out;
+    }
+
+    pub fn reset_traffic_session(&mut self) -> anyhow::Result<()> {
+        let empty = TrafficSession::default();
+        self.save_session(&empty)?;
+        self.session = empty;
+        self.session_load_failed = false;
+        self.session_dirty = false;
+        self.last_session_save = Instant::now();
+        self.down_hist = VecDeque::from(vec![0.0; HISTORY_LEN]);
+        self.up_hist = VecDeque::from(vec![0.0; HISTORY_LEN]);
+        self.latest_traffic = TrafficInfo::default();
+        Ok(())
+    }
+
+    pub fn clear_usage_history(&mut self) -> anyhow::Result<()> {
+        self.clear_usage_at(read_network_octets().unwrap_or_default())
+    }
+
+    fn clear_usage_at(&mut self, counters: AdapterOctets) -> anyhow::Result<()> {
+        self.usage.clear()?;
+        self.history_baseline = Some(counters);
+        Ok(())
+    }
+
+    pub fn sample_traffic(&mut self) -> TrafficInfo {
+        let today = chrono::Local::now().date_naive();
+        self.usage.advance(today);
+        let Some(counters) = read_network_octets() else {
+            self.latest_traffic.available = false;
+            return self.latest_traffic.clone();
+        };
+        let now = unsafe { GetTickCount64() };
+        let elapsed = now.saturating_sub(self.prev_net_time) as f64 / 1000.0;
+        let delta = self.record_traffic(today, counters);
         self.prev_net_time = now;
+        let rate =
+            |bytes| ((bytes as f64 / 1024.0 / elapsed.max(0.001)) * 10.0).round() as f32 / 10.0;
+        let down_kbps = rate(delta.download);
+        let up_kbps = rate(delta.upload);
 
-        // Guard against interface reset spikes (> 2 GB in 1 sec)
-        let d_in_safe = if d_in > 2_000_000_000 { 0 } else { d_in };
-        let d_out_safe = if d_out > 2_000_000_000 { 0 } else { d_out };
+        self.session.peak_down_kbps = self.session.peak_down_kbps.max(down_kbps);
+        self.session.peak_up_kbps = self.session.peak_up_kbps.max(up_kbps);
+        if self.session_dirty && self.last_session_save.elapsed().as_secs() >= 60 {
+            self.flush_traffic();
+        }
 
-        self.session_down_bytes = self.session_down_bytes.saturating_add(d_in_safe);
-        self.session_up_bytes = self.session_up_bytes.saturating_add(d_out_safe);
+        if self.down_hist.len() >= HISTORY_LEN {
+            self.down_hist.pop_front();
+        }
+        self.down_hist.push_back(down_kbps);
 
-        let down_kbps = ((d_in_safe as f64 / 1024.0 / elapsed) * 10.0).round() as f32 / 10.0;
-        let up_kbps = ((d_out_safe as f64 / 1024.0 / elapsed) * 10.0).round() as f32 / 10.0;
+        if self.up_hist.len() >= HISTORY_LEN {
+            self.up_hist.pop_front();
+        }
+        self.up_hist.push_back(up_kbps);
 
-        let traffic = &mut self.latest_traffic;
-        traffic.down_kbps = down_kbps;
-        traffic.up_kbps = up_kbps;
-        traffic.peak_down_kbps = traffic.peak_down_kbps.max(down_kbps);
-        traffic.peak_up_kbps = traffic.peak_up_kbps.max(up_kbps);
-        traffic.session_down_mb =
-            ((self.session_down_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() as f32 / 10.0;
-        traffic.session_up_mb =
-            ((self.session_up_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() as f32 / 10.0;
-        record(&mut traffic.down_history, down_kbps);
-        record(&mut traffic.up_history, up_kbps);
+        self.session.update_totals(&mut self.latest_traffic);
+        self.latest_traffic.available = true;
+        self.latest_traffic.down_kbps = down_kbps;
+        self.latest_traffic.up_kbps = up_kbps;
+        self.latest_traffic.down_history = self.down_hist.iter().copied().collect();
+        self.latest_traffic.up_history = self.up_hist.iter().copied().collect();
+        self.latest_traffic.clone()
+    }
+
+    fn record_traffic(&mut self, today: chrono::NaiveDate, counters: AdapterOctets) -> UsageBytes {
+        let delta = network_delta(&self.prev_net, &counters);
+        let usage = self
+            .history_baseline
+            .take()
+            .map_or(delta, |baseline| network_delta(&baseline, &counters));
+        self.usage.record(today, usage);
+        self.prev_net = counters;
+        add_bytes(&mut self.session.bytes, delta);
+        self.session_dirty |= delta != UsageBytes::default();
+        delta
     }
 
     pub fn sample(&mut self) -> PerfMetrics {
@@ -143,22 +222,31 @@ impl PerfMonitor {
         // 2. RAM GB & %
         let (ram_used_gb, ram_total_gb, ram_pct) = read_memory();
 
-        // 3. Network Down / Up KB/s (reuses shared traffic sampler without double-counting!)
-        self.update_traffic();
-        self.latest.cpu_percent = cpu_pct;
-        self.latest.ram_used_gb = ram_used_gb;
-        self.latest.ram_total_gb = ram_total_gb;
-        self.latest.ram_percent = ram_pct;
-        self.latest.net_down_kbps = self.latest_traffic.down_kbps;
-        self.latest.net_up_kbps = self.latest_traffic.up_kbps;
-        record(
-            &mut self.latest.cpu_history,
-            (cpu_pct as f32 / 100.0).clamp(0.04, 1.0),
-        );
-        record(
-            &mut self.latest.ram_history,
-            (ram_pct as f32 / 100.0).clamp(0.04, 1.0),
-        );
+        let traffic = &self.latest_traffic;
+
+        // Push sparkline history
+        if self.cpu_hist.len() >= HISTORY_LEN {
+            self.cpu_hist.pop_front();
+        }
+        self.cpu_hist
+            .push_back((cpu_pct as f32 / 100.0).clamp(0.04, 1.0));
+
+        if self.ram_hist.len() >= HISTORY_LEN {
+            self.ram_hist.pop_front();
+        }
+        self.ram_hist
+            .push_back((ram_pct as f32 / 100.0).clamp(0.04, 1.0));
+
+        self.latest = PerfMetrics {
+            cpu_percent: cpu_pct,
+            ram_used_gb,
+            ram_total_gb,
+            ram_percent: ram_pct,
+            net_down_kbps: traffic.down_kbps,
+            net_up_kbps: traffic.up_kbps,
+            cpu_history: self.cpu_hist.iter().copied().collect(),
+            ram_history: self.ram_hist.iter().copied().collect(),
+        };
         self.latest.clone()
     }
 }
@@ -199,29 +287,185 @@ fn read_memory() -> (f32, f32, u32) {
     (0.0, 0.0, 0)
 }
 
-fn read_network_octets() -> (u64, u64) {
+fn network_delta(previous: &AdapterOctets, counters: &AdapterOctets) -> UsageBytes {
+    let mut total = UsageBytes::default();
+    for (id, (active, current)) in counters {
+        if let Some((was_active, old)) = previous.get(id) {
+            if !active && !was_active {
+                continue;
+            }
+            add_bytes(
+                &mut total,
+                UsageBytes {
+                    download: current.download.saturating_sub(old.download),
+                    upload: current.upload.saturating_sub(old.upload),
+                },
+            );
+        }
+    }
+    total
+}
+
+pub(crate) fn physical_adapter(row: &MIB_IF_ROW2) -> bool {
+    !matches!(row.Type, 24 | 131) && row.InterfaceAndOperStatusFlags._bitfield & 0x01 != 0
+}
+
+fn read_network_octets() -> Option<AdapterOctets> {
     let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-    let mut total_in = 0u64;
-    let mut total_out = 0u64;
+    let mut counters = AdapterOctets::new();
     unsafe {
         if GetIfTable2(&mut table_ptr).is_ok() && !table_ptr.is_null() {
             let count = (*table_ptr).NumEntries as usize;
             let rows: &[MIB_IF_ROW2] =
                 std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count);
             for row in rows {
-                // Skip loopback (24) and virtual/tunnel adapters that aren't operational
-                if row.Type == 24 || row.OperStatus != IfOperStatusUp {
-                    continue;
-                }
-                if row.InterfaceAndOperStatusFlags._bitfield & 0x01 == 0 {
+                if !physical_adapter(row) {
                     // Not a hardware interface -> skip duplicate virtual counters
                     continue;
                 }
-                total_in = total_in.saturating_add(row.InOctets);
-                total_out = total_out.saturating_add(row.OutOctets);
+                // Read the final counters when an adapter goes down between samples.
+                counters.insert(
+                    row.InterfaceLuid.Value,
+                    (
+                        row.OperStatus == IfOperStatusUp,
+                        UsageBytes {
+                            download: row.InOctets,
+                            upload: row.OutOctets,
+                        },
+                    ),
+                );
             }
             FreeMibTable(table_ptr as *const _);
+            return Some(counters);
         }
     }
-    (total_in, total_out)
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(download: u64, upload: u64) -> UsageBytes {
+        UsageBytes { download, upload }
+    }
+
+    #[test]
+    fn physical_adapter_deltas_survive_churn_and_direction_resets() {
+        let previous = HashMap::from([
+            (1, (true, bytes(80, 100))),
+            (2, (true, bytes(500, 20))),
+            (4, (false, bytes(2, 3))),
+            (5, (false, bytes(400, 500))),
+            (6, (true, bytes(90, 90))),
+        ]);
+        let next = HashMap::from([
+            (1, (true, bytes(3, 150))),
+            (2, (false, bytes(600, 1))),
+            (3, (true, bytes(1_000, 2_000))),
+            (4, (false, bytes(30, 50))),
+            (5, (true, bytes(450, 510))),
+        ]);
+        assert_eq!(network_delta(&previous, &next), bytes(150, 60));
+        let later = HashMap::from([
+            (1, (true, bytes(3_000_000_003, 155))),
+            (3, (true, bytes(1_500, 2_010))),
+            (6, (true, bytes(100, 100))),
+        ]);
+        assert_eq!(network_delta(&next, &later), bytes(3_000_000_500, 15));
+        assert_eq!(network_delta(&later, &later), bytes(0, 0));
+    }
+
+    #[test]
+    fn restart_restores_exact_session_totals_and_peaks_but_not_old_rates() {
+        let file = crate::internet_usage::TestHistoryPath::new("session");
+        let today = "2026-12-31".parse().unwrap();
+        let counters = |down, up| HashMap::from([(1, (true, bytes(down, up)))]);
+        let open = |baseline| {
+            PerfMonitor::with_usage(UsageHistory::load(Some(file.0.clone()), today), baseline)
+        };
+        let mut first = open(counters(10, 20));
+        first.record_traffic(today, counters(1048587, 2097174));
+        first.session.peak_down_kbps = 71.5;
+        first.session.peak_up_kbps = 8.5;
+        first.flush_traffic();
+        let mut next = open(counters(9_000_000, 9_000_000));
+        let tr = next.latest_traffic();
+        assert_eq!((tr.session_down_mb, tr.session_up_mb), (1.0, 2.0));
+        assert_eq!((tr.peak_down_kbps, tr.peak_up_kbps), (71.5, 8.5));
+        assert_eq!((tr.down_kbps, tr.up_kbps), (0.0, 0.0));
+        next.record_traffic(today, counters(9_000_003, 9_000_004));
+        assert_eq!(next.session.bytes, bytes(1048580, 2097158));
+        next.clear_usage_at(counters(9_000_003, 9_000_004)).unwrap();
+        next.flush_traffic();
+        let mut after_clear = open(counters(0, 0));
+        assert_eq!(after_clear.session.bytes, next.session.bytes);
+        assert_eq!(after_clear.usage.buckets(7)[6].bytes, None);
+        after_clear.reset_traffic_session().unwrap();
+        let reset = open(counters(1, 1));
+        assert_eq!(reset.session.bytes, bytes(0, 0));
+        assert_eq!(reset.latest_traffic().peak_down_kbps, 0.0);
+    }
+
+    #[test]
+    fn failed_reset_keeps_pending_and_saved_session() {
+        let file = crate::internet_usage::TestHistoryPath::new("reset-error");
+        let today = "2026-12-31".parse().unwrap();
+        let load = || UsageHistory::load(Some(file.0.clone()), today);
+        let counters = |n| HashMap::from([(1, (true, bytes(n, n)))]);
+        let mut perf = PerfMonitor::with_usage(load(), counters(1));
+        perf.record_traffic(today, counters(10));
+        perf.flush_traffic();
+        perf.record_traffic(today, counters(20));
+        let obstruction = file.0.with_extension("session.json.tmp");
+        std::fs::create_dir(&obstruction).unwrap();
+        assert!(perf.reset_traffic_session().is_err());
+        std::fs::remove_dir(obstruction).unwrap();
+        assert_eq!(perf.session.bytes, bytes(19, 19));
+        assert_eq!(
+            PerfMonitor::with_usage(load(), counters(20)).session.bytes,
+            bytes(9, 9)
+        );
+        perf.flush_traffic();
+        assert_eq!(
+            PerfMonitor::with_usage(load(), counters(20)).session.bytes,
+            bytes(19, 19)
+        );
+    }
+
+    #[test]
+    fn clear_and_session_reset_keep_independent_baselines() {
+        let file = crate::internet_usage::TestHistoryPath::new("baseline");
+        let today = "2026-12-30".parse().unwrap();
+        let load = || UsageHistory::load(Some(file.0.clone()), today);
+        let counters = |value| HashMap::from([(1, (true, bytes(value, value)))]);
+        let mut perf = PerfMonitor::with_usage(load(), counters(100));
+        perf.record_traffic(today, counters(130));
+        perf.usage.flush();
+        assert_eq!(load().buckets(7)[6].bytes, Some(bytes(30, 30)));
+        let db = rusqlite::Connection::open(file.0.with_extension("db")).unwrap();
+        db.execute(
+            "INSERT INTO apps VALUES('2026-12-30','player.exe','Player',20,10)",
+            [],
+        )
+        .unwrap();
+        perf.reset_traffic_session().unwrap();
+        assert_eq!(load().app_rows(7)[0].download, 20);
+        assert_eq!(perf.usage.buckets(7)[6].bytes, Some(bytes(30, 30)));
+        perf.record_traffic(today, counters(150));
+        assert_eq!(perf.session.bytes.download, 20);
+        perf.latest_traffic.down_kbps = 12.5;
+        perf.clear_usage_at(counters(155)).unwrap();
+        assert!(load().app_rows(7).is_empty());
+        assert_eq!(perf.latest_traffic.down_kbps, 12.5);
+        assert_eq!(perf.session.bytes.download, 20);
+        assert_eq!(perf.usage.buckets(7)[6].bytes, None);
+        perf.usage.flush();
+        assert_eq!(load().buckets(7)[6].bytes, None);
+        perf.record_traffic(today, counters(160));
+        assert_eq!(perf.session.bytes.download, 30);
+        assert_eq!(perf.usage.buckets(7)[6].bytes, Some(bytes(5, 5)));
+        perf.usage.flush();
+        assert_eq!(load().buckets(7)[6].bytes, Some(bytes(5, 5)));
+    }
 }

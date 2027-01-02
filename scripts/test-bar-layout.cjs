@@ -28,3 +28,22 @@ test('same-row and invalid drops send no commands', () => {
     drop(-1, 0);
     drop(0, 1);
 });
+
+test('running-app wheel scrolling follows the ListView origin after model changes', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../ui/qml/modules/LeftBarWindow.qml'), 'utf8');
+    const taskbar = source.slice(source.indexOf('id: compTaskbar'));
+    const handler = taskbar.match(/onWheel: (function\(wheel\) \{[\s\S]*?\n {24}\})/)[1];
+    const makeWheel = vm.runInNewContext(`(barWin, taskbarList) => (${handler})`);
+    for (const horizontal of [false, true]) {
+        for (const origin of [-90, 0, 102]) {
+            const axis = horizontal ? 'X' : 'Y';
+            const list = { width: 70, height: 70, contentWidth: 358, contentHeight: 358,
+                originX: origin, originY: origin, contentX: origin, contentY: origin };
+            const wheel = makeWheel({ isHorizontal: horizontal, cancelPendingPeek() {} }, list);
+            for (let i = 0; i < 20; ++i) wheel({ angleDelta: { y: 120 } });
+            assert.equal(list['content' + axis], origin);
+            for (let i = 0; i < 20; ++i) wheel({ angleDelta: { y: -120 } });
+            assert.equal(list['content' + axis], origin + 288);
+        }
+    }
+});

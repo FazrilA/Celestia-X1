@@ -4,14 +4,14 @@ import CelestiaUI
 
 // Native Windows System Tray Popout (ONLY genuine Windows Notification Area icons!).
 // - Renders live dynamic HICON PNGs (e.g. Discord speaking/muted voice status!) with exe icon fallback
-// - Right-click closes popout cleanly so native Win32 context menu opens & auto-dismisses properly
+// - Right-click keeps the tray popout open while the app owns its context menu
 // - Hold Alt + Left-Click (or click Pin button / Middle-Click) to Pin directly onto the Left Vertical Bar
 // - Hover any icon to see its full native tooltip in the footer
 Item {
     id: root
 
     signal closeRequested()
-    signal contextMenuOpening()
+    signal contextMenuOpening(int pid)
     property string hoveredTooltip: ""
 
     // Stable in-place ListModel so scrolling NEVER resets to top or blinks on Core.stateChanged()!
@@ -41,6 +41,7 @@ Item {
             const iconSrc = resolveTrayIcon(it)
             const row = {
                 itemId: String(it.id || ""),
+                appPid: it.pid || 0,
                 appKey: String(it.app_key || ""),
                 appName: String(it.name || ""),
                 tooltipText: String(it.tooltip || ""),
@@ -49,6 +50,7 @@ Item {
             if (i < trayModel.count) {
                 const cur = trayModel.get(i)
                 if (cur.itemId !== row.itemId) trayModel.setProperty(i, "itemId", row.itemId)
+                if (cur.appPid !== row.appPid) trayModel.setProperty(i, "appPid", row.appPid)
                 if (cur.appKey !== row.appKey) trayModel.setProperty(i, "appKey", row.appKey)
                 if (cur.appName !== row.appName) trayModel.setProperty(i, "appName", row.appName)
                 if (cur.tooltipText !== row.tooltipText) trayModel.setProperty(i, "tooltipText", row.tooltipText)
@@ -102,6 +104,7 @@ Item {
 
             delegate: Item {
                 required property string itemId
+                required property int appPid
                 required property string appKey
                 required property string appName
                 required property string tooltipText
@@ -182,7 +185,7 @@ Item {
                         onClicked: function(mouse) {
                             if (mouse.button === Qt.RightButton) {
                                 WinSurface.cancelNativeMenu()
-                                root.contextMenuOpening()
+                                root.contextMenuOpening(appPid)
                                 Core.trayIconAction(itemId, "right")
                             } else if (mouse.button === Qt.MiddleButton || (mouse.button === Qt.LeftButton && (mouse.modifiers & Qt.AltModifier))) {
                                 Core.togglePinTrayApp(appKey)

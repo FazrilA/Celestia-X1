@@ -1,4 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import QtQml.Models
 import CelestiaUI
 import "../components/SurfaceLayout.js" as SurfaceLayout
 
@@ -150,17 +152,15 @@ Window {
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowTransparentForInput
 
-    x: targetScreen ? targetScreen.virtualX : 0
-    y: targetScreen ? targetScreen.virtualY : 0
-    width: targetScreen ? targetScreen.width : Screen.width
-    height: targetScreen ? targetScreen.height : Screen.height
+    onTargetScreenChanged: Qt.callLater(syncGeometry)
+
+    Connections {
+        target: WinSurface
+        function onTaskbarGeometryChanged() { Qt.callLater(frameWin.syncGeometry) }
+    }
 
     function syncGeometry() {
         const m = WinSurface.monitorMetrics(frameWin, screenName, Core.taskbarHidden)
-        frameWin.x = m.x
-        frameWin.y = m.y
-        frameWin.width = m.width
-        frameWin.height = m.height
         WinSurface.placeFlushOnScreen(frameWin, screenName, 0, 0, m.width, m.height)
     }
 
@@ -173,13 +173,15 @@ Window {
     Connections {
         target: Core
         function onLayoutConfigChanged() {
-            frameWin.syncGeometry()
+            Qt.callLater(frameWin.syncGeometry)
         }
     }
 
     Connections {
         target: frameWin.targetScreen
         ignoreUnknownSignals: true
+        function onAvailableGeometryChanged() { Qt.callLater(frameWin.syncGeometry) }
+        function onDesktopGeometryChanged() { Qt.callLater(frameWin.syncGeometry) }
         function onDevicePixelRatioChanged() { Qt.callLater(frameWin.syncGeometry) }
         function onGeometryChanged() { Qt.callLater(frameWin.syncGeometry) }
         function onWidthChanged() { Qt.callLater(frameWin.syncGeometry) }
@@ -195,6 +197,202 @@ Window {
     onLauncherHeightChanged: if (launcherHeight <= 0) WinSurface.requestWindowUpdate(frameWin)
     onLaunchpadHeightChanged: if (launchpadHeight <= 0) WinSurface.requestWindowUpdate(frameWin)
     onDrawerHeightChanged: if (drawerHeight <= 0) WinSurface.requestWindowUpdate(frameWin)
+
+    readonly property Item workspaceLayer: outgoing.item
+
+    component SlideLayer: Item {
+        property real progress: 0
+        readonly property int dx: outgoing.horizontal ? outgoing.direction * width : 0
+        readonly property int dy: outgoing.horizontal ? 0 : outgoing.direction * height
+        x: Math.round(progress * dx)
+        y: Math.round(progress * dy)
+        opacity: Math.min(1, (1 - progress) * 25)
+    }
+
+    // Only the primary frame drives navigation and the animation clock.
+    readonly property Instantiator workspaceOverlays: Instantiator {
+        id: overlays
+        model: Qt.application.screens.slice(1)
+        delegate: Window {
+            id: overlay
+            required property var modelData
+            required property int index
+            objectName: "workspaceOverlay"
+            transientParent: null
+            screen: modelData
+            x: modelData.virtualX
+            y: modelData.virtualY
+            width: modelData.width
+            height: modelData.height
+            flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                   | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+            color: "transparent"
+            visible: false
+            readonly property Item workspaceLayer: secondary.item
+            property bool ready: false
+            property bool needsPin: true
+
+            Component.onCompleted: {
+                WinSurface.configureShellWindow(overlay, true, true)
+                WinSurface.registerShellLayer(overlay, "workspace:" + index, "frame")
+            }
+            function prepare() {
+                secondary.active = true
+                if (WinSurface.prepareWorkspaceSlide(workspaceLayer, false)) show()
+                else secondary.active = false
+            }
+            function finish() {
+                if (!secondary.active) return
+                hide()
+                ready = false
+                secondary.active = false
+                WinSurface.releaseWindowResources(overlay)
+            }
+            onScreenChanged: if (visible) finish()
+            onFrameSwapped: {
+                if (!visible || ready || !outgoing.item) return
+                ready = true
+                outgoing.item.trySend()
+            }
+            Loader {
+                id: secondary
+                active: false
+                width: overlay.width
+                height: overlay.height
+                sourceComponent: SlideLayer {
+                    progress: outgoing.item ? outgoing.item.progress : 0
+                }
+            }
+        }
+    }
+
+    function switchWorkspace(index, delta) {
+        if ((outgoing.horizontal && !Core.taskbarHidden) || !visible
+                || Core.virtualDesktopBackend !== "Win11 Native COM") {
+            if (delta) Core.cycleDesktop(delta)
+            else Core.switchDesktop(index)
+            return
+        }
+        const desktops = Core.desktops
+        const current = desktops.findIndex(d => d.active) + 1
+        if (!current) return
+        const base = outgoing.queued || outgoing.destination || current
+        const next = delta ? Math.max(1, Math.min(desktops.length, base + delta)) : index
+        if (next < 1 || next > desktops.length || next === base) return
+        if (outgoing.active) {
+            outgoing.queued = next
+            return
+        }
+        outgoing.destination = next
+        outgoing.direction = next > current ? -1 : 1
+        outgoing.active = true
+        if (!WinSurface.prepareWorkspaceSlide(workspaceLayer, false)) {
+            outgoing.finish()
+            Core.switchDesktop(next)
+            return
+        }
+        for (let i = 0; i < overlays.count; ++i) overlays.objectAt(i).prepare()
+    }
+
+    // The desktop slides behind the stationary translucent bar and frame.
+    Loader {
+        id: outgoing
+        active: false
+        readonly property bool horizontal: frameWin.barEdge === "top" || frameWin.barEdge === "bottom"
+        property int destination: 0
+        property int direction: 0
+        property int queued: 0
+        anchors.fill: parent
+        clip: active
+
+        function finish() {
+            const next = queued
+            for (let i = 0; i < overlays.count; ++i) overlays.objectAt(i).finish()
+            active = false
+            destination = queued = 0
+            if (next && frameWin.visible) Qt.callLater(frameWin.switchWorkspace, next, 0)
+        }
+
+        sourceComponent: SlideLayer {
+            id: slide
+            property bool sent: false
+            property bool primaryReady: false
+            function trySend(force = false) {
+                if (sent || !outgoing.active || (!primaryReady && !force)) return
+                const unpinned = []
+                for (let i = 0; i < overlays.count; ++i) {
+                    const other = overlays.objectAt(i)
+                    if (!other.visible) continue
+                    if (!other.ready) {
+                        if (!force) {
+                            if (!waitForScreens.running) waitForScreens.start()
+                            return
+                        }
+                        other.finish()
+                    } else if (other.needsPin) unpinned.push(other)
+                }
+                if (unpinned.length) {
+                    // Windows may only create the desktop view once the HWND has been shown.
+                    Core.pinShellWindows(WinSurface.registeredHwnds())
+                    for (const other of unpinned) other.needsPin = false
+                }
+                sent = true
+                Core.switchDesktop(outgoing.destination)
+            }
+            Timer {
+                id: waitForScreens
+                interval: 120
+                onTriggered: slide.trySend(true)
+            }
+            Connections {
+                target: frameWin
+                function onFrameSwapped() { slide.primaryReady = true; slide.trySend() }
+                function onVisibleChanged() { if (!frameWin.visible) outgoing.finish() }
+                function onBarEdgeChanged() { outgoing.finish() }
+            }
+            Connections {
+                target: Core
+                function onStateChanged() {
+                    if (!slide.sent || settle.running || move.running) return
+                    const target = Core.desktops[outgoing.destination - 1]
+                    if (target && target.active) {
+                        timeout.stop()
+                        settle.start()
+                    }
+                }
+            }
+            Timer {
+                // Explorer updates the wallpaper after reporting the new active desktop.
+                id: settle
+                interval: 140
+                onTriggered: {
+                    const target = Core.desktops[outgoing.destination - 1]
+                    if (!target || !target.active) { outgoing.finish(); return }
+                    // Secondary overlays slide away over the live desktop, staying visible to stream capture.
+                    const incoming = WinSurface.prepareWorkspaceSlide(slide, true)
+                    if (incoming) {
+                        incoming.x = -slide.dx
+                        incoming.y = -slide.dy
+                    }
+                    move.start()
+                }
+            }
+            Timer {
+                id: timeout
+                interval: 650
+                running: true
+                onTriggered: { slide.trySend(true); outgoing.finish() }
+            }
+            NumberAnimation on progress {
+                id: move
+                running: false
+                to: 1
+                duration: 360
+                easing.type: Easing.InOutCubic
+                onFinished: outgoing.finish()
+            }
+        }
+    }
 
     ShaderEffect {
         id: frameShader

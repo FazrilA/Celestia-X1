@@ -1,14 +1,15 @@
-//! Native Material You inspired GUI wrapper around the transactional installer core.
+//! Cosmic Indigo native GUI around the transactional installer core.
 //!
 //! The window is drawn with GDI so the installer has no runtime dependency beyond the
 //! bundled Windows DLLs. All installation logic still lives in `main.rs`.
 
 use crate::{
     backup_manifest_path, default_install_dir, pick_folder_via_dialog, run_install, run_uninstall,
-    InstallManifest,
+    shell_path_text, with_operation_log, InstallManifest, OperationEvent,
 };
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 use windows::core::w;
@@ -18,17 +19,20 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawFocusRect, EndPaint, FillRect, GetPixel, GetStockObject,
-    InvalidateRect, LPtoDP, RestoreDC, SaveDC, SelectObject, SetBkColor, SetBkMode,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC,
+    GetMonitorInfoW, GetPixel, GetStockObject, InvalidateRect, LPtoDP, MonitorFromWindow,
+    ReleaseDC, RestoreDC, SaveDC, SelectClipRgn, SelectObject, SetBkColor, SetBkMode,
     SetDCBrushColor, SetMapMode, SetPixelV, SetTextColor, SetViewportExtEx, SetViewportOrgEx,
     SetWindowExtEx, SetWindowOrgEx, UpdateWindow, CLEARTYPE_QUALITY, DC_BRUSH, DEFAULT_CHARSET,
-    DRAW_TEXT_FORMAT, DT_CENTER, DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, MM_ANISOTROPIC,
-    MM_TEXT, OUT_TT_ONLY_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ,
+    MM_ANISOTROPIC, MM_TEXT, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_TT_ONLY_PRECIS,
+    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
+use windows::Win32::UI::Controls::{SetWindowTheme, EM_SETRECTNP};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -39,40 +43,45 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawMenuBar, EnableMenuItem,
-    GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetSystemMenu, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
-    IsWindow, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_GETSTATE,
-    BM_SETCHECK, BM_SETSTATE, BM_SETSTYLE, BST_FOCUS, BST_PUSHED, BS_AUTOCHECKBOX,
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CHILDID_SELF, CS_HREDRAW, CS_VREDRAW, DC_HASDEFID,
-    DM_GETDEFID, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, EVENT_OBJECT_LIVEREGIONCHANGED,
-    EVENT_OBJECT_VALUECHANGE, GWL_STYLE, HMENU, HTCAPTION, HTCLIENT, IDC_ARROW, IDYES,
-    MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, OBJID_CLIENT,
-    SC_CLOSE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW,
-    UISF_HIDEACCEL, WINDOW_STYLE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ENABLE, WM_ERASEBKGND,
-    WM_GETFONT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_PRINT, WM_PRINTCLIENT,
-    WM_QUERYUISTATE, WM_SETFOCUS, WM_SETFONT, WM_SETREDRAW, WM_SETTEXT, WM_SYSCOLORCHANGE,
-    WM_THEMECHANGED, WM_TIMER, WM_UPDATEUISTATE, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx,
+    DrawMenuBar, EnableMenuItem, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW,
+    GetScrollInfo, GetSystemMenu, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow, KillTimer, LoadCursorW,
+    LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer,
+    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK,
+    BM_GETSTATE, BM_SETCHECK, BM_SETSTATE, BM_SETSTYLE, BST_FOCUS, BST_PUSHED, BS_AUTOCHECKBOX,
+    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CHILDID_SELF, CS_HREDRAW, CS_VREDRAW, DC_HASDEFID, DI_NORMAL,
+    DM_GETDEFID, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+    EVENT_OBJECT_LIVEREGIONCHANGED, EVENT_OBJECT_VALUECHANGE, GWL_STYLE, HICON, HMENU, HTCAPTION,
+    HTCLIENT, IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR, MB_DEFBUTTON2, MB_ICONQUESTION,
+    MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, OBJID_CLIENT, SB_VERT, SCROLLINFO, SC_CLOSE,
+    SIF_ALL, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_MINIMIZE, SW_SHOW, UISF_HIDEACCEL, UISF_HIDEFOCUS, UIS_SET, WINDOW_STYLE, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CHANGEUISTATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DPICHANGED, WM_ENABLE, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_QUERYUISTATE, WM_SETFOCUS,
+    WM_SETFONT, WM_SETREDRAW, WM_SETTEXT, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
+    WM_UPDATEUISTATE, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-const WIN_W: i32 = 620;
-const WIN_H: i32 = 500;
+const WIN_W: i32 = 720;
+const WIN_H: i32 = 492;
 const TITLE_H: i32 = 58;
 
-const BG: COLORREF = COLORREF(0x00231814);
-const SURFACE: COLORREF = COLORREF(0x00302A25);
-const TEXT: COLORREF = COLORREF(0x00F4EDF0);
-const TEXT_MUTED: COLORREF = COLORREF(0x00BDB2B9);
-const ACCENT: COLORREF = COLORREF(0x00A6D5A8);
-const SURFACE_HOVER: COLORREF = COLORREF(0x00453D37);
-const SURFACE_PRESSED: COLORREF = COLORREF(0x00564A42);
-const OUTLINE: COLORREF = COLORREF(0x006D625A);
-const DISABLED_TEXT: COLORREF = COLORREF(0x00958C88);
-const ERROR: COLORREF = COLORREF(0x008787F2);
+const BG: COLORREF = COLORREF(0x00261411);
+const SURFACE: COLORREF = COLORREF(0x0032201B);
+const TEXT: COLORREF = COLORREF(0x00FFE7E5);
+const TEXT_MUTED: COLORREF = COLORREF(0x00CCAFA9);
+const ACCENT: COLORREF = COLORREF(0x00FF8C9B);
+const BLUE: COLORREF = COLORREF(0x00FFC965);
+const SUCCESS: COLORREF = COLORREF(0x00A8DC83);
+const SURFACE_HOVER: COLORREF = COLORREF(0x004B342D);
+const SURFACE_PRESSED: COLORREF = COLORREF(0x00563E36);
+const OUTLINE: COLORREF = COLORREF(0x00543A34);
+const DISABLED_TEXT: COLORREF = COLORREF(0x00988485);
+const ERROR: COLORREF = COLORREF(0x008571FF);
 
 const INSTALL: usize = 1;
 const EXIT: usize = 2;
@@ -85,41 +94,42 @@ const INSTALL_PATH: usize = 105;
 const STATUS: usize = 106;
 const INSTALL_PATH_LABEL: usize = 107;
 const STATUS_LABEL: usize = 108;
+const LOG_TOGGLE: usize = 109;
+const COPY_LOG: usize = 110;
+const LOG_TEXT: usize = 111;
+const LOG_LABEL: usize = 112;
 const WORK_TIMER: usize = 1;
+const FEEDBACK_TIMER: usize = 2;
+const LOG_LIMIT: usize = 256 * 1024;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_RESTORE_BUTTON_REDRAW: u32 = 0x8001;
 const BUTTON_HOT: usize = 1;
 const BUTTON_REDRAW_SUSPENDED: usize = 2;
 
-const CONTROLS: [(usize, &str, i32, i32, i32, i32); 7] = [
-    (BROWSE, "&Browse...", 452, TITLE_H + 136, 114, 32),
+const CONTROLS: [(usize, &str, i32, i32, i32, i32); 8] = [
+    (BROWSE, "&Browse...", 560, 178, 118, 34),
     (
         AUTOSTART,
         "&Start Celestia-X1 automatically when Windows starts",
-        42,
-        TITLE_H + 230,
-        536,
+        38,
+        246,
+        644,
         30,
     ),
-    (INSTALL, "&Install Celestia-X1", 42, TITLE_H + 345, 250, 46),
-    (
-        UNINSTALL,
-        "&Uninstall (keep config)",
-        310,
-        TITLE_H + 345,
-        268,
-        46,
-    ),
-    (EXIT, "E&xit", 42, TITLE_H + 410, 536, 38),
-    (MINIMIZE, "&Minimize", 520, 14, 34, 30),
-    (CLOSE, "&Close", 566, 14, 34, 30),
+    (INSTALL, "&Install Celestia-X1", 38, 380, 312, 44),
+    (UNINSTALL, "&Uninstall (keep config)", 368, 380, 314, 44),
+    (LOG_TOGGLE, "Sh&ow", 600, 450, 66, 28),
+    (COPY_LOG, "Copy &Log", 462, 450, 124, 28),
+    (MINIMIZE, "&Minimize", 620, 14, 34, 30),
+    (CLOSE, "&Close", 666, 14, 34, 30),
 ];
 
-const INFO_CONTROLS: [(usize, i32, i32, i32, i32); 4] = [
-    (INSTALL_PATH_LABEL, 58, TITLE_H + 122, 242, 18),
-    (INSTALL_PATH, 58, TITLE_H + 144, 382, 22),
-    (STATUS_LABEL, 58, TITLE_H + 280, 48, 40),
-    (STATUS, 110, TITLE_H + 280, 452, 40),
+const INFO_CONTROLS: [(usize, i32, i32, i32, i32); 5] = [
+    (INSTALL_PATH_LABEL, 98, 169, 420, 18),
+    (INSTALL_PATH, 98, 194, 446, 24),
+    (STATUS_LABEL, 80, 321, 48, 34),
+    (STATUS, 136, 321, 528, 34),
+    (LOG_LABEL, 54, 448, 380, 32),
 ];
 
 enum WorkerResult {
@@ -127,6 +137,7 @@ enum WorkerResult {
     Complete(Result<String>),
 }
 
+#[derive(Default)]
 struct AppState {
     install_dir: PathBuf,
     autostart: bool,
@@ -136,16 +147,47 @@ struct AppState {
     sandbox_root: Option<PathBuf>,
     uninstall_mode: bool,
     worker: Option<JoinHandle<WorkerResult>>,
+    log: String,
+    log_expanded: bool,
+    log_events: Option<Receiver<OperationEvent>>,
+    log_dirty: bool,
+    completed: bool,
+    activity: String,
+    progress_tick: u32,
 }
 
 impl AppState {
     fn control_enabled(&self, id: usize) -> bool {
-        if id == MINIMIZE {
+        if matches!(id, MINIMIZE | LOG_TOGGLE | LOG_TEXT) {
             return true;
+        }
+        if id == COPY_LOG {
+            return !self.log.is_empty();
         }
         !self.busy
             && (!self.uninstall_mode || matches!(id, UNINSTALL | EXIT | CLOSE))
             && (id != BROWSE || self.sandbox_root.is_none())
+    }
+
+    fn append_log(&mut self, message: &str) {
+        for line in message.lines() {
+            self.log.push_str(&format!(
+                "[{}] {}\r\n",
+                chrono::Local::now().format("%H:%M:%S"),
+                line
+            ));
+        }
+        if self.log.len() > LOG_LIMIT {
+            let excess = self.log.len() - LOG_LIMIT;
+            let cut = self
+                .log
+                .char_indices()
+                .find(|(i, c)| *i >= excess && *c == '\n')
+                .map(|(i, _)| i + 1)
+                .unwrap_or(self.log.len());
+            self.log.drain(..cut);
+        }
+        self.log_dirty = true;
     }
 }
 
@@ -230,9 +272,9 @@ fn button_colors(
     } else if primary {
         (
             if pressed {
-                COLORREF(0x008CB58E)
+                COLORREF(0x00D67887)
             } else if hot {
-                COLORREF(0x00BCE7BE)
+                COLORREF(0x00FFA8B4)
             } else {
                 ACCENT
             },
@@ -319,20 +361,24 @@ unsafe fn paint_button(hwnd: HWND, hdc: HDC, id: usize, hot: bool) {
 
 unsafe fn draw_button(hwnd: HWND, hdc: HDC, id: usize, hot: bool) {
     let saved = SaveDC(hdc);
-    let dpi = GetDpiForWindow(hwnd).max(96);
+    let dpi = control_dpi(hwnd);
     let px = |v| scale(v, dpi);
     let mut r = RECT::default();
     let _ = GetClientRect(hwnd, &mut r);
     let (width, height) = (r.right, r.bottom);
-    let bg = CreateSolidBrush(if matches!(id, MINIMIZE | CLOSE | BROWSE) {
-        SURFACE
-    } else {
-        BG
-    });
+    let bg = CreateSolidBrush(
+        if matches!(id, MINIMIZE | CLOSE | BROWSE | LOG_TOGGLE | COPY_LOG) {
+            SURFACE
+        } else {
+            BG
+        },
+    );
     FillRect(hdc, &r, bg);
     let _ = DeleteObject(bg);
     let state = SendMessageW(hwnd, BM_GETSTATE, WPARAM(0), LPARAM(0)).0 as u32;
     let enabled = IsWindowEnabled(hwnd).as_bool();
+    let ui_state = SendMessageW(hwnd, WM_QUERYUISTATE, WPARAM(0), LPARAM(0)).0 as u32;
+    let keyboard_focus = enabled && state & BST_FOCUS != 0 && ui_state & UISF_HIDEFOCUS == 0;
     let primary = STATE
         .lock()
         .unwrap()
@@ -342,11 +388,19 @@ unsafe fn draw_button(hwnd: HWND, hdc: HDC, id: usize, hot: bool) {
     let (fill, text) = button_colors(enabled, primary, id == CLOSE, hot, state & BST_PUSHED != 0);
     let body = rect(px(1), px(1), width - px(1), height - px(1));
     let mut flags = DT_SINGLELINE | DT_VCENTER;
-    if SendMessageW(hwnd, WM_QUERYUISTATE, WPARAM(0), LPARAM(0)).0 as u32 & UISF_HIDEACCEL != 0 {
+    if ui_state & UISF_HIDEACCEL != 0 {
         flags |= DT_HIDEPREFIX;
     }
     if id == AUTOSTART {
-        if hot && enabled {
+        if keyboard_focus {
+            rounded_rect(hdc, body, ACCENT, px(10));
+            rounded_rect(
+                hdc,
+                rect(px(3), px(3), width - px(3), height - px(3)),
+                SURFACE,
+                px(6),
+            );
+        } else if hot && enabled {
             rounded_rect(hdc, body, SURFACE, px(10));
         }
         let checked = SendMessageW(hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1;
@@ -386,10 +440,10 @@ unsafe fn draw_button(hwnd: HWND, hdc: HDC, id: usize, hot: bool) {
             (px(6) - 2 * inset).max(0),
         );
         if checked {
-            let glyph = font(16, FW_BOLD.0 as i32, dpi);
+            let glyph = icon_font(14, dpi);
             draw_text(
                 hdc,
-                "\u{2713}",
+                "\u{E73E}",
                 check,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER,
                 if enabled { BG } else { DISABLED_TEXT },
@@ -398,22 +452,50 @@ unsafe fn draw_button(hwnd: HWND, hdc: HDC, id: usize, hot: bool) {
             let _ = DeleteObject(glyph);
         }
     } else {
+        let inset = if keyboard_focus && primary {
+            px(4)
+        } else if keyboard_focus {
+            px(3)
+        } else {
+            px(2)
+        };
+        let inner = rect(inset, inset, width - inset, height - inset);
+        let diameter = (px(14) - 2 * (inset - px(1))).max(0);
         rounded_rect(
             hdc,
             body,
-            if primary || hot || !enabled {
+            if keyboard_focus {
+                ACCENT
+            } else if primary || hot || !enabled {
                 fill
             } else {
                 OUTLINE
             },
             px(14),
         );
-        rounded_rect(
-            hdc,
-            rect(px(2), px(2), width - px(2), height - px(2)),
-            fill,
-            (px(14) - 2 * (px(2) - px(1))).max(0),
-        );
+        if keyboard_focus && primary {
+            // Separate the lavender focus ring from the primary button's matching gradient.
+            rounded_rect(
+                hdc,
+                rect(px(2), px(2), width - px(2), height - px(2)),
+                BG,
+                px(12),
+            );
+        }
+        rounded_rect(hdc, inner, fill, diameter);
+        if primary && enabled {
+            gradient(
+                hdc,
+                inner,
+                fill,
+                if state & BST_PUSHED != 0 {
+                    ACCENT
+                } else {
+                    BLUE
+                },
+                diameter,
+            );
+        }
     }
     if matches!(id, MINIMIZE | CLOSE) {
         // Fluent glyphs keep the ribbon aligned with Shell Settings without changing accessible names.
@@ -447,7 +529,7 @@ unsafe fn draw_button(hwnd: HWND, hdc: HDC, id: usize, hot: bool) {
         );
         let _ = DeleteObject(glyph_font);
     } else {
-        let text_font = font(14, FW_SEMIBOLD.0 as i32, dpi);
+        let text_font = font(15, FW_SEMIBOLD.0 as i32, dpi);
         let mut label = [0u16; 128];
         let len = GetWindowTextW(hwnd, &mut label) as usize;
         draw_text(
@@ -455,6 +537,10 @@ unsafe fn draw_button(hwnd: HWND, hdc: HDC, id: usize, hot: bool) {
             &String::from_utf16_lossy(&label[..len]),
             if id == AUTOSTART {
                 rect(px(34), 0, width - px(4), height)
+            } else if id == COPY_LOG {
+                rect(px(38), 0, width - px(4), height)
+            } else if matches!(id, INSTALL | UNINSTALL | BROWSE) {
+                rect(px(24), 0, width, height)
             } else {
                 body
             },
@@ -463,11 +549,117 @@ unsafe fn draw_button(hwnd: HWND, hdc: HDC, id: usize, hot: bool) {
             text_font,
         );
         let _ = DeleteObject(text_font);
-    }
-    if enabled && state & BST_FOCUS != 0 {
-        let _ = DrawFocusRect(hdc, &rect(px(3), px(3), width - px(3), height - px(3)));
+        if let Some(icon) = match id {
+            INSTALL => Some("\u{E896}"),
+            UNINSTALL => Some("\u{E74D}"),
+            BROWSE => Some("\u{E8B7}"),
+            COPY_LOG => Some("\u{E8C8}"),
+            _ => None,
+        } {
+            let icon_font = icon_font(16, dpi);
+            let left = if matches!(id, INSTALL | UNINSTALL) {
+                px(38)
+            } else {
+                px(10)
+            };
+            draw_text(
+                hdc,
+                icon,
+                rect(left, 0, left + px(22), height),
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                text,
+                icon_font,
+            );
+            let _ = DeleteObject(icon_font);
+        }
     }
     let _ = RestoreDC(hdc, saved);
+}
+
+unsafe fn icon_font(height: i32, dpi: u32) -> HFONT {
+    CreateFontW(
+        -scale(height, dpi),
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY.0 as u32,
+        0,
+        w!("Segoe Fluent Icons"),
+    )
+}
+
+unsafe fn control_dpi(hwnd: HWND) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::GetParent;
+    let parent = GetParent(hwnd).unwrap_or(hwnd);
+    let mut bounds = RECT::default();
+    let _ = GetClientRect(parent, &mut bounds);
+    if bounds.right > 0 {
+        ((bounds.right * 96 + WIN_W / 2) / WIN_W) as u32
+    } else {
+        GetDpiForWindow(hwnd).max(96)
+    }
+}
+
+unsafe fn gradient(hdc: HDC, bounds: RECT, from: COLORREF, to: COLORREF, diameter: i32) {
+    let mut points = [
+        POINT {
+            x: bounds.left,
+            y: bounds.top,
+        },
+        POINT {
+            x: bounds.right,
+            y: bounds.bottom,
+        },
+        POINT {
+            x: bounds.left + diameter,
+            y: bounds.top + diameter,
+        },
+    ];
+    let _ = LPtoDP(hdc, &mut points);
+    let saved = SaveDC(hdc);
+    SetMapMode(hdc, MM_TEXT);
+    let _ = SetWindowOrgEx(hdc, 0, 0, None);
+    let _ = SetViewportOrgEx(hdc, 0, 0, None);
+    let bounds = rect(points[0].x, points[0].y, points[1].x, points[1].y);
+    let diameter = points[2].x - points[0].x;
+    let clip = CreateRoundRectRgn(
+        bounds.left,
+        bounds.top,
+        bounds.right + 1,
+        bounds.bottom + 1,
+        diameter,
+        diameter,
+    );
+    SelectClipRgn(hdc, clip);
+    let width = (bounds.right - bounds.left).max(1) as u32;
+    for x in 0..width {
+        let mut color = 0;
+        for shift in [0, 8, 16] {
+            color |= ((((from.0 >> shift) & 255) * (width - x) + ((to.0 >> shift) & 255) * x)
+                / width)
+                << shift;
+        }
+        SetDCBrushColor(hdc, COLORREF(color));
+        FillRect(
+            hdc,
+            &rect(
+                bounds.left + x as i32,
+                bounds.top,
+                bounds.left + x as i32 + 1,
+                bounds.bottom,
+            ),
+            windows::Win32::Graphics::Gdi::HBRUSH(GetStockObject(DC_BRUSH).0),
+        );
+    }
+    let _ = RestoreDC(hdc, saved);
+    let _ = DeleteObject(clip);
 }
 
 unsafe extern "system" fn button_proc(
@@ -619,8 +811,8 @@ unsafe fn layout_controls(hwnd: HWND, dpi: u32) {
             );
             if INFO_CONTROLS.iter().any(|c| c.0 == id) {
                 let text_font = font(
-                    if id == INSTALL_PATH_LABEL { 15 } else { 14 },
-                    if id == INSTALL_PATH_LABEL {
+                    15,
+                    if matches!(id, INSTALL_PATH_LABEL | LOG_LABEL) {
                         FW_SEMIBOLD
                     } else {
                         FW_NORMAL
@@ -641,6 +833,127 @@ unsafe fn layout_controls(hwnd: HWND, dpi: u32) {
             }
         }
     }
+    let (expanded, extra) = log_geometry(hwnd, dpi);
+    if !expanded && matches!(GetDlgCtrlID(GetFocus()) as usize, LOG_TEXT | COPY_LOG) {
+        if let Ok(toggle) = GetDlgItem(hwnd, LOG_TOGGLE as i32) {
+            let _ = SetFocus(toggle);
+        }
+    }
+    if let Ok(control) = GetDlgItem(hwnd, LOG_TEXT as i32) {
+        let _ = SetWindowPos(
+            control,
+            None,
+            scale(54, dpi),
+            scale(536, dpi),
+            scale(612, dpi),
+            scale((extra - 64).max(24), dpi),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let text_font = font(13, FW_NORMAL.0 as i32, dpi);
+        SendMessageW(control, WM_SETFONT, WPARAM(text_font.0 as usize), LPARAM(1));
+        if !SetWindowSubclass(control, Some(info_proc), LOG_TEXT, text_font.0 as usize).as_bool() {
+            SendMessageW(control, WM_SETFONT, WPARAM(0), LPARAM(0));
+            let _ = DeleteObject(text_font);
+        }
+        let _ = ShowWindow(control, if expanded { SW_SHOW } else { SW_HIDE });
+    }
+    if let Ok(control) = GetDlgItem(hwnd, COPY_LOG as i32) {
+        let _ = ShowWindow(control, if expanded { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+unsafe fn work_area(hwnd: Option<HWND>) -> RECT {
+    if let Some(hwnd) = hwnd {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            return info.rcWork;
+        }
+    }
+    let mut work = RECT::default();
+    if SystemParametersInfoW(
+        SPI_GETWORKAREA,
+        0,
+        Some((&mut work as *mut RECT).cast()),
+        Default::default(),
+    )
+    .is_err()
+    {
+        work = rect(
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN),
+        );
+    }
+    work
+}
+
+fn fit_dpi(work: RECT, dpi: u32) -> u32 {
+    dpi.min(((work.right - work.left - 24).max(1) * 96 / WIN_W) as u32)
+        .min(((work.bottom - work.top - 24).max(1) * 96 / (WIN_H + TITLE_H + 88)) as u32)
+        .max(72)
+}
+
+fn log_extra_height(available_height: i32, dpi: u32) -> i32 {
+    ((available_height - scale(WIN_H + TITLE_H + 24, dpi)) * 96 / dpi as i32).clamp(88, 210)
+}
+
+unsafe fn log_geometry(hwnd: HWND, dpi: u32) -> (bool, i32) {
+    let expanded = STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.log_expanded)
+        .unwrap_or(false);
+    let mut bounds = RECT::default();
+    let _ = GetClientRect(hwnd, &mut bounds);
+    (
+        expanded,
+        if expanded {
+            ((bounds.bottom * 96 + dpi as i32 / 2) / dpi as i32 - WIN_H - TITLE_H).max(88)
+        } else {
+            0
+        },
+    )
+}
+
+unsafe fn resize_for_log(hwnd: HWND) {
+    let work = work_area(Some(hwnd));
+    let dpi = fit_dpi(work, control_dpi_for_window(hwnd));
+    let expanded = STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.log_expanded)
+        .unwrap_or(false);
+    let extra = if expanded {
+        log_extra_height(work.bottom - work.top, dpi)
+    } else {
+        0
+    };
+    let mut bounds = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut bounds);
+    let height = scale(WIN_H + TITLE_H + extra, dpi);
+    let top = bounds.top.min(work.bottom - height).max(work.top);
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        bounds.left,
+        top,
+        scale(WIN_W, dpi),
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    layout_controls(hwnd, dpi);
+}
+
+unsafe fn control_dpi_for_window(hwnd: HWND) -> u32 {
+    let mut bounds = RECT::default();
+    let _ = GetClientRect(hwnd, &mut bounds);
+    ((bounds.right.max(1) * 96 + WIN_W / 2) / WIN_W).max(72) as u32
 }
 
 unsafe fn window_text(hwnd: HWND) -> String {
@@ -650,11 +963,12 @@ unsafe fn window_text(hwnd: HWND) -> String {
 }
 
 unsafe fn create_info_controls(hwnd: HWND, instance: HINSTANCE) -> Result<()> {
-    let dpi = GetDpiForWindow(hwnd).max(96);
+    let dpi = control_dpi_for_window(hwnd);
     for (id, x, y, width, height) in INFO_CONTROLS {
         let (class, label, style) = match id {
             INSTALL_PATH_LABEL => (w!("STATIC"), w!("INSTALL FOLDER"), 0),
             STATUS_LABEL => (w!("STATIC"), w!("Status:"), 0),
+            LOG_LABEL => (w!("STATIC"), w!("Installation Log"), 0),
             // Native edit values preserve literal ampersands that STATIC accessibility names strip.
             _ => (
                 w!("EDIT"),
@@ -671,7 +985,14 @@ unsafe fn create_info_controls(hwnd: HWND, instance: HINSTANCE) -> Result<()> {
             Default::default(),
             class,
             label,
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+            WS_CHILD
+                | WS_VISIBLE
+                | if id == INSTALL_PATH {
+                    WS_TABSTOP
+                } else {
+                    WINDOW_STYLE(0)
+                }
+                | WINDOW_STYLE(style),
             scale(x, dpi),
             scale(y, dpi),
             scale(width, dpi),
@@ -686,6 +1007,28 @@ unsafe fn create_info_controls(hwnd: HWND, instance: HINSTANCE) -> Result<()> {
                 .context("Could not style installer information");
         }
     }
+    let log = CreateWindowExW(
+        Default::default(),
+        w!("EDIT"),
+        w!(""),
+        WS_CHILD
+            | WS_TABSTOP
+            | WS_VSCROLL
+            | WINDOW_STYLE((ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32),
+        0,
+        0,
+        0,
+        0,
+        hwnd,
+        HMENU(LOG_TEXT as *mut _),
+        instance,
+        None,
+    )?;
+    let _ = SetWindowTheme(log, w!("DarkMode_Explorer"), None);
+    if !SetWindowSubclass(log, Some(info_proc), LOG_TEXT, 0).as_bool() {
+        return Err(windows::core::Error::from_win32()).context("Could not style installation log");
+    }
+    SendMessageW(log, 0x00C5, WPARAM(LOG_LIMIT), LPARAM(0));
     layout_controls(hwnd, dpi);
     Ok(())
 }
@@ -699,7 +1042,9 @@ unsafe extern "system" fn info_proc(
     owned_font: usize,
 ) -> LRESULT {
     match msg {
-        WM_PAINT | WM_PRINTCLIENT | WM_PRINT if matches!(id, INSTALL_PATH_LABEL | STATUS_LABEL) => {
+        WM_PAINT | WM_PRINTCLIENT | WM_PRINT
+            if matches!(id, INSTALL_PATH_LABEL | STATUS_LABEL | LOG_LABEL) =>
+        {
             let mut ps = PAINTSTRUCT::default();
             let painting = msg == WM_PAINT && wp.0 == 0;
             let hdc = if painting {
@@ -718,13 +1063,7 @@ unsafe extern "system" fn info_proc(
                 hdc,
                 &window_text(hwnd),
                 bounds,
-                DT_LEFT
-                    | DT_NOPREFIX
-                    | if id == INSTALL_PATH_LABEL {
-                        DT_SINGLELINE | DT_VCENTER
-                    } else {
-                        DT_WORDBREAK
-                    },
+                DT_LEFT | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER,
                 info_text_color(id),
                 text_font,
             );
@@ -736,13 +1075,21 @@ unsafe extern "system" fn info_proc(
         }
         WM_SETFONT => {
             let result = DefSubclassProc(hwnd, msg, wp, lp);
+            if id == STATUS {
+                center_status_text(hwnd);
+            }
             if owned_font != 0 && owned_font != wp.0 {
                 let _ = SetWindowSubclass(hwnd, Some(info_proc), id, 0);
                 let _ = DeleteObject(HFONT(owned_font as *mut _));
             }
             result
         }
-        WM_ERASEBKGND if matches!(id, INSTALL_PATH_LABEL | STATUS_LABEL) => LRESULT(1),
+        WM_SETTEXT if id == STATUS => {
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            center_status_text(hwnd);
+            result
+        }
+        WM_ERASEBKGND if matches!(id, INSTALL_PATH_LABEL | STATUS_LABEL | LOG_LABEL) => LRESULT(1),
         WM_NCDESTROY => {
             let _ = RemoveWindowSubclass(hwnd, Some(info_proc), id);
             let result = DefSubclassProc(hwnd, msg, wp, lp);
@@ -755,20 +1102,46 @@ unsafe extern "system" fn info_proc(
     }
 }
 
+unsafe fn center_status_text(hwnd: HWND) {
+    let dc = GetDC(hwnd);
+    if dc.is_invalid() {
+        return;
+    }
+    let saved = SaveDC(dc);
+    let font = HFONT(SendMessageW(hwnd, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _);
+    SelectObject(dc, font);
+    let mut bounds = RECT::default();
+    let _ = GetClientRect(hwnd, &mut bounds);
+    let mut measured = bounds;
+    let mut text = wide(&window_text(hwnd));
+    let length = text.len().saturating_sub(1);
+    windows::Win32::Graphics::Gdi::DrawTextW(
+        dc,
+        &mut text[..length],
+        &mut measured,
+        DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+    );
+    bounds.top = ((bounds.bottom - measured.bottom).max(0)) / 2;
+    SendMessageW(
+        hwnd,
+        EM_SETRECTNP,
+        WPARAM(0),
+        LPARAM((&bounds as *const RECT) as isize),
+    );
+    let _ = RestoreDC(dc, saved);
+    ReleaseDC(hwnd, dc);
+}
+
 fn info_text_color(id: usize) -> COLORREF {
     match id {
         INSTALL_PATH => TEXT,
+        LOG_LABEL => TEXT,
         INSTALL_PATH_LABEL => ACCENT,
-        STATUS
-            if STATE
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|s| s.status_is_error)
-                .unwrap_or(false) =>
-        {
-            ERROR
-        }
+        STATUS => match STATE.lock().unwrap().as_ref() {
+            Some(state) if state.status_is_error => ERROR,
+            Some(state) if state.completed => SUCCESS,
+            _ => ACCENT,
+        },
         _ => TEXT_MUTED,
     }
 }
@@ -779,6 +1152,111 @@ fn wide(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+unsafe fn sync_log_control(hwnd: HWND) {
+    let text = {
+        let mut guard = STATE.lock().unwrap();
+        let Some(state) = guard.as_mut() else { return };
+        if !state.log_dirty || !state.log_expanded {
+            return;
+        }
+        state.log_dirty = false;
+        state.log.clone()
+    };
+    let Ok(control) = GetDlgItem(hwnd, LOG_TEXT as i32) else {
+        return;
+    };
+    let old = window_text(control);
+    if old == text {
+        return;
+    }
+    let mut scroll = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_ALL,
+        ..Default::default()
+    };
+    let at_bottom = GetScrollInfo(control, SB_VERT, &mut scroll).is_err()
+        || scroll.nPos + scroll.nPage as i32 >= scroll.nMax;
+    let first = SendMessageW(control, 0x00CE, WPARAM(0), LPARAM(0)).0;
+    let mut start = 0u32;
+    let mut end = 0u32;
+    SendMessageW(
+        control,
+        0x00B0,
+        WPARAM((&mut start as *mut u32) as usize),
+        LPARAM((&mut end as *mut u32) as isize),
+    );
+    SendMessageW(control, WM_SETREDRAW, WPARAM(0), LPARAM(0));
+    let removed = if text.starts_with(&old) {
+        let end = old.encode_utf16().count();
+        SendMessageW(control, 0x00B1, WPARAM(end), LPARAM(end as isize));
+        let suffix = wide(&text[old.len()..]);
+        SendMessageW(control, 0x00C2, WPARAM(0), LPARAM(suffix.as_ptr() as isize));
+        String::new()
+    } else {
+        let prefix = text.lines().next().unwrap_or("");
+        let removed = old
+            .find(prefix)
+            .map(|i| old[..i].to_owned())
+            .unwrap_or_default();
+        let value = wide(&text);
+        let _ = SetWindowTextW(control, windows::core::PCWSTR(value.as_ptr()));
+        removed
+    };
+    if at_bottom {
+        let end = text.encode_utf16().count();
+        SendMessageW(control, 0x00B1, WPARAM(end), LPARAM(end as isize));
+        SendMessageW(control, 0x00B7, WPARAM(0), LPARAM(0));
+    } else {
+        let removed_chars = removed.encode_utf16().count() as u32;
+        SendMessageW(
+            control,
+            0x00B1,
+            WPARAM(start.saturating_sub(removed_chars) as usize),
+            LPARAM(end.saturating_sub(removed_chars) as isize),
+        );
+        let current = SendMessageW(control, 0x00CE, WPARAM(0), LPARAM(0)).0;
+        let target = first
+            .saturating_sub(removed.lines().count() as isize)
+            .max(0);
+        SendMessageW(control, 0x00B6, WPARAM(0), LPARAM(target - current));
+    }
+    SendMessageW(control, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+    let _ = InvalidateRect(control, None, false);
+}
+
+fn copy_log_to_clipboard(hwnd: HWND, text: &str) -> Result<()> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    unsafe {
+        let text = wide(text);
+        let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2)?;
+        let data = GlobalLock(memory);
+        if data.is_null() {
+            let _ = GlobalFree(memory);
+            anyhow::bail!("Could not allocate clipboard memory.");
+        }
+        std::ptr::copy_nonoverlapping(text.as_ptr(), data.cast::<u16>(), text.len());
+        let _ = GlobalUnlock(memory);
+        if let Err(error) = OpenClipboard(hwnd) {
+            let _ = GlobalFree(memory);
+            return Err(error).context("Clipboard is busy. Try Copy Log again.");
+        }
+        let result = (|| {
+            EmptyClipboard()?;
+            SetClipboardData(13, HANDLE(memory.0))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        if result.is_err() {
+            let _ = GlobalFree(memory);
+        }
+        result
+    }
 }
 
 unsafe fn draw_text(
@@ -808,6 +1286,30 @@ unsafe fn draw_text(
     let mut w = wide(text);
     let len = w.len().saturating_sub(1);
     let old = SelectObject(hdc, font);
+    #[cfg(test)]
+    {
+        use windows::Win32::Graphics::Gdi::{GetObjectW, GetTextFaceW, LOGFONTW};
+        let mut face = [0u16; 80];
+        let n = GetTextFaceW(hdc, Some(&mut face));
+        let mut requested = LOGFONTW::default();
+        GetObjectW(
+            font,
+            std::mem::size_of::<LOGFONTW>() as i32,
+            Some((&mut requested as *mut LOGFONTW).cast()),
+        );
+        let end = requested
+            .lfFaceName
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(requested.lfFaceName.len());
+        let requested_name = String::from_utf16_lossy(&requested.lfFaceName[..end]);
+        assert!(!old.is_invalid(), "Could not select font for {text:?}");
+        assert_eq!(
+            String::from_utf16_lossy(&face[..n.max(0) as usize]).trim_end_matches('\0'),
+            requested_name.trim_end_matches('\0'),
+            "Font fallback for {text:?}"
+        );
+    }
     SetTextColor(hdc, color);
     SetBkMode(hdc, TRANSPARENT);
     let mut rc = rect(corners[0].x, corners[0].y, corners[1].x, corners[1].y);
@@ -921,6 +1423,92 @@ unsafe fn paint(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
+unsafe fn draw_title_badge(hdc: HDC, badge_font: HFONT) {
+    use windows::Win32::Graphics::Gdi::{
+        GetGlyphOutlineW, GetTextMetricsW, FIXED, GGO_METRICS, GLYPHMETRICS, MAT2, TEXTMETRICW,
+    };
+    let badge = rect(18, 11, 54, 47);
+    rounded_rect(hdc, badge, ACCENT, 12);
+    let mut points = [
+        POINT {
+            x: badge.left,
+            y: badge.top,
+        },
+        POINT {
+            x: badge.right,
+            y: badge.bottom,
+        },
+    ];
+    let _ = LPtoDP(hdc, &mut points);
+    let saved = SaveDC(hdc);
+    SetMapMode(hdc, MM_TEXT);
+    let _ = SetWindowOrgEx(hdc, 0, 0, None);
+    let _ = SetViewportOrgEx(hdc, 0, 0, None);
+    SelectObject(hdc, badge_font);
+    let device = rect(points[0].x, points[0].y, points[1].x, points[1].y);
+    let ink_position = (|| {
+        let identity = MAT2 {
+            eM11: FIXED { value: 1, fract: 0 },
+            eM22: FIXED { value: 1, fract: 0 },
+            ..Default::default()
+        };
+        let mut metrics = TEXTMETRICW::default();
+        if !GetTextMetricsW(hdc, &mut metrics).as_bool() {
+            return None;
+        }
+        let mut ink = rect(i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        let mut advance = 0;
+        for character in ['X', '1'] {
+            let mut glyph = GLYPHMETRICS::default();
+            if GetGlyphOutlineW(
+                hdc,
+                character as u32,
+                GGO_METRICS,
+                &mut glyph,
+                0,
+                None,
+                &identity,
+            ) == u32::MAX
+            {
+                return None;
+            }
+            let left = advance + glyph.gmptGlyphOrigin.x;
+            let top = -glyph.gmptGlyphOrigin.y;
+            ink.left = ink.left.min(left);
+            ink.top = ink.top.min(top);
+            ink.right = ink.right.max(left + glyph.gmBlackBoxX as i32);
+            ink.bottom = ink.bottom.max(top + glyph.gmBlackBoxY as i32);
+            advance += i32::from(glyph.gmCellIncX);
+        }
+        // Center visible glyphs rather than the font's unequal ascent and descent space.
+        let left = device.left + (device.right - device.left - ink.right + ink.left) / 2 - ink.left;
+        let top = device.top + (device.bottom - device.top - ink.bottom + ink.top) / 2
+            - ink.top
+            - metrics.tmAscent;
+        Some(rect(
+            left,
+            top,
+            left + advance + 1,
+            top + metrics.tmHeight + 1,
+        ))
+    })();
+    draw_text(
+        hdc,
+        "X1",
+        ink_position.unwrap_or(device),
+        DT_SINGLELINE
+            | DT_NOPREFIX
+            | if ink_position.is_some() {
+                DT_LEFT
+            } else {
+                DT_CENTER | DT_VCENTER
+            },
+        BG,
+        badge_font,
+    );
+    let _ = RestoreDC(hdc, saved);
+}
+
 unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
@@ -934,25 +1522,22 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
         None => return,
     };
 
-    let dpi = GetDpiForWindow(hwnd).max(96);
+    let dpi = control_dpi_for_window(hwnd);
+    let extra = if st.log_expanded {
+        ((rc.bottom * 96 + dpi as i32 / 2) / dpi as i32 - WIN_H - TITLE_H).max(88)
+    } else {
+        0
+    };
     logical_dc(hdc, dpi);
-
-    let font_title = font(28, FW_BOLD.0 as i32, dpi);
-    let font_sub = font(14, FW_NORMAL.0 as i32, dpi);
+    let font_title = font(30, FW_BOLD.0 as i32, dpi);
+    let font_sub = font(15, FW_NORMAL.0 as i32, dpi);
     let font_bold = font(15, FW_SEMIBOLD.0 as i32, dpi);
-
-    let titlebar = CreateSolidBrush(SURFACE);
+    let glyph = icon_font(24, dpi);
+    let titlebar = CreateSolidBrush(COLORREF(0x00301B17));
     FillRect(hdc, &rect(0, 0, WIN_W, TITLE_H), titlebar);
     let _ = DeleteObject(titlebar);
-    rounded_rect(hdc, rect(16, 12, 50, 46), ACCENT, 16);
-    draw_text(
-        hdc,
-        "X1",
-        rect(16, 12, 50, 46),
-        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-        BG,
-        font_bold,
-    );
+    gradient(hdc, rect(0, TITLE_H, WIN_W, TITLE_H + 2), ACCENT, BLUE, 0);
+    draw_title_badge(hdc, font_bold);
     draw_text(
         hdc,
         if st.uninstall_mode {
@@ -960,7 +1545,7 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
         } else {
             "Setup"
         },
-        rect(64, 8, 500, 32),
+        rect(68, 8, 510, 31),
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
         TEXT,
         font_bold,
@@ -968,23 +1553,39 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
     draw_text(
         hdc,
         "Celestia-X1 Desktop Shell",
-        rect(64, 30, 500, 50),
+        rect(68, 29, 510, 49),
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
         TEXT_MUTED,
         font_sub,
     );
-    let _ = SetViewportOrgEx(hdc, 0, scale(TITLE_H, GetDpiForWindow(hwnd).max(96)), None);
-
-    // Header accent line + title
-    let line = RECT {
-        left: 0,
-        top: 0,
-        right: WIN_W,
-        bottom: 4,
-    };
-    let accent_brush = CreateSolidBrush(ACCENT);
-    FillRect(hdc, &line, accent_brush);
-    let _ = DeleteObject(accent_brush);
+    let icon = LoadImageW(
+        GetModuleHandleW(None)
+            .ok()
+            .map(HINSTANCE::from)
+            .unwrap_or_default(),
+        windows::core::PCWSTR(1usize as *const u16),
+        IMAGE_ICON,
+        scale(64, dpi),
+        scale(64, dpi),
+        LR_DEFAULTCOLOR,
+    );
+    if let Ok(icon) = icon {
+        let saved = SaveDC(hdc);
+        SetMapMode(hdc, MM_TEXT);
+        let _ = DrawIconEx(
+            hdc,
+            scale(42, dpi),
+            scale(82, dpi),
+            HICON(icon.0),
+            scale(64, dpi),
+            scale(64, dpi),
+            0,
+            None,
+            DI_NORMAL,
+        );
+        let _ = RestoreDC(hdc, saved);
+        let _ = DestroyIcon(HICON(icon.0));
+    }
     draw_text(
         hdc,
         if st.uninstall_mode {
@@ -992,12 +1593,7 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
         } else {
             "Celestia-X1 Setup"
         },
-        RECT {
-            left: 42,
-            top: 32,
-            right: 560,
-            bottom: 68,
-        },
+        rect(126, 82, 686, 121),
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
         TEXT,
         font_title,
@@ -1005,60 +1601,105 @@ unsafe fn paint_window(hwnd: HWND, hdc: HDC) {
     draw_text(
         hdc,
         "Your desktop shell, with a fresh start.",
-        RECT {
-            left: 42,
-            top: 72,
-            right: 560,
-            bottom: 96,
-        },
+        rect(128, 122, 686, 146),
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
         TEXT_MUTED,
         font_sub,
     );
-
-    // Install path card
-    rounded_rect(
-        hdc,
-        RECT {
-            left: 42,
-            top: 112,
-            right: 578,
-            bottom: 178,
-        },
-        SURFACE,
-        18,
-    );
-
-    // Status card
-    rounded_rect(
-        hdc,
-        RECT {
-            left: 42,
-            top: 272,
-            right: 578,
-            bottom: 326,
-        },
-        SURFACE,
-        14,
-    );
-
+    for bounds in [
+        rect(38, 158, 682, 232),
+        rect(38, 310, 682, 364),
+        rect(38, 442, 682, 486 + extra),
+    ] {
+        rounded_rect(hdc, bounds, OUTLINE, 18);
+        rounded_rect(
+            hdc,
+            rect(
+                bounds.left + 1,
+                bounds.top + 1,
+                bounds.right - 1,
+                bounds.bottom - 1,
+            ),
+            SURFACE,
+            16,
+        );
+    }
     draw_text(
         hdc,
-        "Per-user install - Requires one UAC approval to register the elevated Win-key helper",
-        RECT {
-            left: 42,
-            top: 458,
-            right: 578,
-            bottom: 496,
-        },
-        DT_LEFT | DT_WORDBREAK,
+        "\u{E8B7}",
+        rect(51, 177, 89, 214),
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        ACCENT,
+        glyph,
+    );
+    draw_text(
+        hdc,
+        "Launch Celestia-X1 after you log in to Windows.",
+        rect(76, 278, 682, 299),
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
         TEXT_MUTED,
         font_sub,
     );
-
-    let _ = DeleteObject(font_title);
-    let _ = DeleteObject(font_sub);
-    let _ = DeleteObject(font_bold);
+    let status_color = if st.status_is_error {
+        ERROR
+    } else if st.completed {
+        SUCCESS
+    } else {
+        ACCENT
+    };
+    draw_text(
+        hdc,
+        if st.status_is_error {
+            "\u{E783}"
+        } else if st.completed {
+            "\u{E73E}"
+        } else if st.busy {
+            "\u{E895}"
+        } else {
+            "\u{E946}"
+        },
+        // Fluent icon ink sits above text caps when their font line boxes are centered equally.
+        rect(50, 324, 75, 357),
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        status_color,
+        glyph,
+    );
+    if st.log_expanded {
+        draw_text(
+            hdc,
+            if st.activity.is_empty() {
+                "Operation details will appear here."
+            } else {
+                &st.activity
+            },
+            rect(54, 496, 666, 520),
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            if st.status_is_error {
+                ERROR
+            } else {
+                TEXT_MUTED
+            },
+            font_sub,
+        );
+        rounded_rect(hdc, rect(54, 524, 666, 529), OUTLINE, 5);
+        if st.busy {
+            let x = 54 + ((st.progress_tick % 70) as i32 * 500 / 70);
+            rounded_rect(hdc, rect(x, 524, x + 112, 529), ACCENT, 5);
+        } else if st.completed {
+            rounded_rect(hdc, rect(54, 524, 666, 529), SUCCESS, 5);
+        }
+    }
+    let footer = 502 + extra;
+    SetDCBrushColor(hdc, OUTLINE);
+    FillRect(
+        hdc,
+        &rect(38, footer - 3, 682, footer - 2),
+        windows::Win32::Graphics::Gdi::HBRUSH(GetStockObject(DC_BRUSH).0),
+    );
+    draw_text(hdc, "Settings are per user. Program Files changes and the keyboard/network usage helper require administrator approval.", rect(38, footer + 5, 682, footer + 43), DT_LEFT | DT_WORDBREAK, TEXT_MUTED, font_sub);
+    for object in [font_title, font_sub, font_bold, glyph] {
+        let _ = DeleteObject(object);
+    }
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1071,7 +1712,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let control = HWND(lparam.0 as *mut _);
             let id = GetDlgCtrlID(control) as usize;
-            if INFO_CONTROLS.iter().any(|c| c.0 == id) {
+            if INFO_CONTROLS.iter().any(|c| c.0 == id) || id == LOG_TEXT {
                 // Readonly EDIT uses CTLCOLORSTATIC, including its internal synchronous redraws.
                 let hdc = HDC(wparam.0 as *mut _);
                 SetTextColor(hdc, info_text_color(id));
@@ -1087,7 +1728,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = GetWindowRect(hwnd, &mut bounds);
             let x = (lparam.0 as u16 as i16) as i32 - bounds.left;
             let y = ((lparam.0 >> 16) as u16 as i16) as i32 - bounds.top;
-            LRESULT(title_hit_test(x, y, GetDpiForWindow(hwnd).max(96)) as isize)
+            LRESULT(title_hit_test(x, y, control_dpi_for_window(hwnd)) as isize)
         }
         WM_DPICHANGED => {
             let bounds = &*(lparam.0 as *const RECT);
@@ -1100,12 +1741,20 @@ unsafe extern "system" fn wnd_proc(
                 bounds.bottom - bounds.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            layout_controls(hwnd, GetDpiForWindow(hwnd).max(96));
+            resize_for_log(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == WORK_TIMER => {
+            poll_operation(hwnd);
             finish_operation(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == FEEDBACK_TIMER => {
+            let _ = KillTimer(hwnd, FEEDBACK_TIMER);
+            if let Ok(button) = GetDlgItem(hwnd, COPY_LOG as i32) {
+                let _ = SetWindowTextW(button, w!("Copy &Log"));
+            }
             LRESULT(0)
         }
         WM_PAINT => {
@@ -1131,6 +1780,12 @@ unsafe extern "system" fn wnd_proc(
                 .unwrap_or(false)
             {
                 let _ = DestroyWindow(hwnd);
+            } else {
+                if let Some(state) = STATE.lock().unwrap().as_mut() {
+                    state.status = "Setup is still working. Please wait before closing.".into();
+                    state.append_log("Setup is still working. Wait for the operation to finish before closing this window.");
+                }
+                repaint_now(hwnd);
             }
             LRESULT(0)
         }
@@ -1162,7 +1817,7 @@ unsafe extern "system" fn wnd_proc(
                             .map(|s| s.install_dir.clone())
                             .unwrap_or_else(default_install_dir)
                     };
-                    start_operation(hwnd, "Choosing install folder...", move || {
+                    start_operation_inner(hwnd, "Choosing install folder...", false, move || {
                         WorkerResult::Browse(pick_folder_via_dialog(&dir))
                     });
                 }
@@ -1172,6 +1827,37 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 INSTALL => start_install(hwnd),
+                LOG_TOGGLE => {
+                    if let Some(state) = STATE.lock().unwrap().as_mut() {
+                        state.log_expanded = !state.log_expanded;
+                    }
+                    resize_for_log(hwnd);
+                    repaint_now(hwnd);
+                }
+                COPY_LOG => {
+                    let log = STATE
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|s| s.log.clone())
+                        .unwrap_or_default();
+                    match copy_log_to_clipboard(hwnd, &log) {
+                        Ok(()) => {
+                            if let Ok(button) = GetDlgItem(hwnd, COPY_LOG as i32) {
+                                let _ = SetWindowTextW(button, w!("Copied"));
+                            }
+                            SetTimer(hwnd, FEEDBACK_TIMER, 2000, None);
+                        }
+                        Err(error) => {
+                            if let Some(state) = STATE.lock().unwrap().as_mut() {
+                                state.append_log(&format!("Copy Log failed. {error:#}"));
+                                state.log_expanded = true;
+                            }
+                            resize_for_log(hwnd);
+                            repaint_now(hwnd);
+                        }
+                    }
+                }
                 UNINSTALL => {
                     let choice = MessageBoxW(
                         hwnd,
@@ -1211,7 +1897,7 @@ fn repaint_now(hwnd: HWND) {
                 s.busy,
                 s.uninstall_mode,
                 CONTROLS.map(|(id, ..)| (id, s.control_enabled(id))),
-                s.install_dir.to_string_lossy().into_owned(),
+                shell_path_text(&s.install_dir),
                 if s.status.is_empty() {
                     "Ready to install.".into()
                 } else {
@@ -1249,6 +1935,20 @@ fn repaint_now(hwnd: HWND) {
                 let _ = EnableWindow(control, enabled);
             }
         }
+        let expanded = STATE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.log_expanded)
+            .unwrap_or(false);
+        if let Ok(button) = GetDlgItem(hwnd, LOG_TOGGLE as i32) {
+            let label = if expanded { "&Hide" } else { "Sh&ow" };
+            if window_text(button) != label {
+                let label = wide(label);
+                let _ = SetWindowTextW(button, windows::core::PCWSTR(label.as_ptr()));
+            }
+        }
+        sync_log_control(hwnd);
         let menu = GetSystemMenu(hwnd, false);
         let _ = EnableMenuItem(
             menu,
@@ -1290,8 +1990,8 @@ fn start_install(hwnd: HWND) {
                 sandbox.as_deref(),
                 false,
             )
-            .map(|()| format!("Installed to {}", dir.display()))
-            .map_err(|e| anyhow::anyhow!("Install failed: {e}")),
+            .map(|()| format!("Installed to {}", shell_path_text(&dir)))
+            .map_err(|e| anyhow::anyhow!("Install failed: {e:#}")),
         )
     });
 }
@@ -1305,8 +2005,8 @@ fn start_uninstall(hwnd: HWND) {
     start_operation(hwnd, "Uninstalling...", move || {
         WorkerResult::Complete(
             run_uninstall("app-only", sandbox.as_deref())
-                .map(|()| "Uninstalled. Configuration was kept.".into())
-                .map_err(|e| anyhow::anyhow!("Uninstall failed: {e}")),
+                .map(|()| "Uninstall completed. Configuration was kept. Setup removal finishes when this window closes if it is in the installation folder.".into())
+                .map_err(|e| anyhow::anyhow!("Uninstall failed: {e:#}")),
         )
     });
 }
@@ -1316,6 +2016,15 @@ fn start_operation(
     status: &str,
     operation: impl FnOnce() -> WorkerResult + Send + 'static,
 ) {
+    start_operation_inner(hwnd, status, true, operation);
+}
+
+fn start_operation_inner(
+    hwnd: HWND,
+    status: &str,
+    record_log: bool,
+    operation: impl FnOnce() -> WorkerResult + Send + 'static,
+) {
     {
         let mut g = STATE.lock().unwrap();
         let Some(s) = g.as_mut() else { return };
@@ -1323,19 +2032,29 @@ fn start_operation(
             return;
         }
         // Start notification first: no operation may run if the UI cannot observe its completion.
-        if unsafe { SetTimer(hwnd, WORK_TIMER, 50, None) } == 0 {
+        if unsafe { SetTimer(hwnd, WORK_TIMER, 100, None) } == 0 {
             s.status = "Could not start the operation completion timer.".into();
             s.status_is_error = true;
+            s.append_log("Could not start the operation completion timer. No installation changes were made.");
+            s.log_expanded = true;
         } else {
+            let (sender, receiver) = mpsc::channel();
             match std::thread::Builder::new()
                 .name("installer-operation".into())
-                .spawn(operation)
+                .spawn(move || with_operation_log(sender, operation))
             {
                 Ok(worker) => {
                     s.worker = Some(worker);
                     s.busy = true;
                     s.status = status.into();
                     s.status_is_error = false;
+                    s.completed = false;
+                    if record_log {
+                        s.log_expanded = true;
+                        s.append_log(status);
+                        s.activity = status.into();
+                    }
+                    s.log_events = Some(receiver);
                 }
                 Err(error) => {
                     unsafe {
@@ -1343,11 +2062,67 @@ fn start_operation(
                     }
                     s.status = format!("Could not start the operation: {error}");
                     s.status_is_error = true;
+                    s.append_log(&format!("Could not start the operation. {error}"));
+                    s.log_expanded = true;
                 }
             }
         }
     }
+    unsafe {
+        resize_for_log(hwnd);
+    }
     repaint_now(hwnd);
+}
+
+fn poll_operation(hwnd: HWND) {
+    let changed = {
+        let mut guard = STATE.lock().unwrap();
+        let Some(state) = guard.as_mut() else { return };
+        let messages = state
+            .log_events
+            .as_ref()
+            .map(|events| events.try_iter().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let changed = !messages.is_empty();
+        for event in messages {
+            if let Some(line) = event
+                .message
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .last()
+            {
+                state.activity = line.trim().into();
+            }
+            state.append_log(&event.message);
+        }
+        state.progress_tick = state.progress_tick.wrapping_add(1);
+        changed
+    };
+    if changed {
+        repaint_now(hwnd);
+    } else {
+        unsafe {
+            let expanded = STATE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.log_expanded)
+                .unwrap_or(false);
+            if expanded {
+                let dpi = control_dpi_for_window(hwnd);
+                let _ = InvalidateRect(
+                    hwnd,
+                    Some(&rect(
+                        scale(54, dpi),
+                        scale(523, dpi),
+                        scale(666, dpi),
+                        scale(530, dpi),
+                    )),
+                    false,
+                );
+            }
+        }
+    }
 }
 
 fn finish_operation(hwnd: HWND) {
@@ -1369,12 +2144,14 @@ fn finish_operation(hwnd: HWND) {
             "Operation worker stopped unexpectedly. Check the installation before retrying."
         )))
     });
+    poll_operation(hwnd);
     unsafe {
         let _ = KillTimer(hwnd, WORK_TIMER);
     }
     if let Some(s) = STATE.lock().unwrap().as_mut() {
         s.busy = false;
         s.status_is_error = false;
+        s.log_events = None;
         match result {
             WorkerResult::Browse(picked) => {
                 if let Some(dir) = picked {
@@ -1382,12 +2159,25 @@ fn finish_operation(hwnd: HWND) {
                 }
                 s.status.clear();
             }
-            WorkerResult::Complete(Ok(status)) => s.status = status,
+            WorkerResult::Complete(Ok(status)) => {
+                s.append_log(&status);
+                s.activity = status.clone();
+                s.status = status;
+                s.completed = true;
+            }
             WorkerResult::Complete(Err(error)) => {
-                s.status = error.to_string();
+                s.status = format!("{error:#}");
                 s.status_is_error = true;
+                s.log_expanded = true;
+                let error = format!("Operation failed. {error:#}");
+                s.append_log(&error);
+                s.activity =
+                    "Operation failed. Review the log, resolve the problem, then try again.".into();
             }
         }
+    }
+    unsafe {
+        resize_for_log(hwnd);
     }
     repaint_now(hwnd);
 }
@@ -1404,23 +2194,43 @@ fn default_source_dir() -> PathBuf {
     }
 }
 
-pub fn run_gui(sandbox_root: Option<&Path>, uninstall_mode: bool) -> Result<()> {
-    let manifest: Option<InstallManifest> = if uninstall_mode {
-        std::fs::read_to_string(backup_manifest_path(sandbox_root))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-    } else {
-        None
-    };
-    *STATE.lock().unwrap() = Some(AppState {
-        install_dir: manifest
-            .map(|m| PathBuf::from(m.install_dir))
-            .unwrap_or_else(|| {
-                sandbox_root
-                    .map(|sb| sb.join("InstalledApp"))
-                    .unwrap_or_else(default_install_dir)
-            }),
-        autostart: false,
+fn initial_state(
+    sandbox_root: Option<&Path>,
+    uninstall_mode: bool,
+    manifest: Option<InstallManifest>,
+    current_run: Option<&str>,
+) -> AppState {
+    let manifest = manifest.filter(|m| {
+        m.sandbox_mode == sandbox_root.is_some()
+            && crate::validate_manifest_paths(m, sandbox_root).is_ok()
+    });
+    let install_dir = manifest
+        .as_ref()
+        .map(|m| PathBuf::from(&m.install_dir))
+        .unwrap_or_else(|| {
+            sandbox_root
+                .map(|sb| sb.join("InstalledApp"))
+                .unwrap_or_else(default_install_dir)
+        });
+    let autostart = current_run.is_some_and(|command| {
+        let command = command.trim();
+        let executable = command
+            .strip_prefix('"')
+            .and_then(|command| command.strip_suffix('"'))
+            .unwrap_or(command);
+        match (
+            crate::canonical_destination(Path::new(executable)),
+            crate::canonical_destination(&install_dir.join("Celestia-X1.exe")),
+        ) {
+            (Ok(actual), Ok(expected)) => actual
+                .as_os_str()
+                .eq_ignore_ascii_case(expected.as_os_str()),
+            _ => false,
+        }
+    });
+    AppState {
+        install_dir,
+        autostart,
         status: if uninstall_mode {
             "Choose Uninstall to remove Celestia-X1 (configuration is kept).".into()
         } else {
@@ -1431,7 +2241,24 @@ pub fn run_gui(sandbox_root: Option<&Path>, uninstall_mode: bool) -> Result<()> 
         sandbox_root: sandbox_root.map(Path::to_path_buf),
         uninstall_mode,
         worker: None,
-    });
+        ..Default::default()
+    }
+}
+
+pub fn run_gui(sandbox_root: Option<&Path>, uninstall_mode: bool) -> Result<()> {
+    let manifest = std::fs::read_to_string(backup_manifest_path(sandbox_root))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let current_run = sandbox_root
+        .is_none()
+        .then(|| crate::reg_get_sz(crate::RUN_SUBKEY, crate::RUN_VALUE_NAME))
+        .flatten();
+    *STATE.lock().unwrap() = Some(initial_state(
+        sandbox_root,
+        uninstall_mode,
+        manifest,
+        current_run.as_deref(),
+    ));
     unsafe {
         let _dpi_context = DpiContext(SetThreadDpiAwarenessContext(
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -1450,10 +2277,9 @@ pub fn run_gui(sandbox_root: Option<&Path>, uninstall_mode: bool) -> Result<()> 
         if RegisterClassExW(&wc) == 0 {
             return Err(windows::core::Error::from_win32().into());
         }
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        let work = work_area(None);
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let dpi = GetDpiForSystem().max(96);
+        let dpi = fit_dpi(work, GetDpiForSystem().max(96));
         let width = scale(WIN_W, dpi);
         let height = scale(WIN_H + TITLE_H, dpi);
         let hwnd = CreateWindowExW(
@@ -1465,8 +2291,8 @@ pub fn run_gui(sandbox_root: Option<&Path>, uninstall_mode: bool) -> Result<()> 
                 w!("Celestia-X1 Setup")
             },
             style,
-            (screen_w - width) / 2,
-            (screen_h - height) / 2,
+            work.left + (work.right - work.left - width) / 2,
+            work.top + (work.bottom - work.top - height) / 2,
             width,
             height,
             None,
@@ -1516,10 +2342,30 @@ pub fn run_gui(sandbox_root: Option<&Path>, uninstall_mode: bool) -> Result<()> 
                 return Err(error).context("Could not style installer control");
             }
         }
+        if STATE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|state| state.autostart)
+        {
+            SendMessageW(
+                GetDlgItem(hwnd, AUTOSTART as i32)?,
+                BM_SETCHECK,
+                WPARAM(1),
+                LPARAM(0),
+            );
+        }
         if let Err(error) = create_info_controls(hwnd, HINSTANCE::from(instance)) {
             let _ = DestroyWindow(hwnd);
             return Err(error);
         }
+        layout_controls(hwnd, dpi);
+        SendMessageW(
+            hwnd,
+            WM_CHANGEUISTATE,
+            WPARAM((UIS_SET | ((UISF_HIDEACCEL | UISF_HIDEFOCUS) << 16)) as usize),
+            LPARAM(0),
+        );
         repaint_now(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
@@ -1556,6 +2402,8 @@ pub fn run_gui(sandbox_root: Option<&Path>, uninstall_mode: bool) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::Controls::EM_GETRECT;
+    static UI_TEST_LOCK: Mutex<()> = Mutex::new(());
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, GdiFlush, GetBkColor, GetObjectW,
         GetTextColor, GetTextFaceW, GetTextMetricsW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -1641,6 +2489,47 @@ mod tests {
     }
 
     #[test]
+    fn title_badge_centers_visible_ink_at_common_dpi() {
+        unsafe {
+            let mut dib = Dib::new();
+            let background = ((ACCENT.0 & 0xff) << 16) | (ACCENT.0 & 0xff00) | (ACCENT.0 >> 16);
+            for dpi in [96, 120, 144, 192] {
+                dib.pixels().fill(background);
+                let saved = SaveDC(dib.dc);
+                logical_dc(dib.dc, dpi);
+                let badge_font = font(15, FW_SEMIBOLD.0 as i32, dpi);
+                draw_title_badge(dib.dc, badge_font);
+                let _ = RestoreDC(dib.dc, saved);
+                assert!(DeleteObject(badge_font).as_bool());
+                let mut ink = rect(i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                let pixels = dib.pixels();
+                for y in scale(11, dpi)..scale(47, dpi) {
+                    for x in scale(18, dpi)..scale(54, dpi) {
+                        if pixels[(y * 1240 + x) as usize] & 0xffffff != background {
+                            ink.left = ink.left.min(x);
+                            ink.right = ink.right.max(x);
+                            ink.top = ink.top.min(y);
+                            ink.bottom = ink.bottom.max(y);
+                        }
+                    }
+                }
+                assert!(
+                    ink.left <= ink.right && ink.top <= ink.bottom,
+                    "X1 ink is missing"
+                );
+                assert!(
+                    (ink.left + ink.right - scale(18, dpi) - scale(54, dpi) + 1).abs() <= 2,
+                    "X1 horizontal ink center drifted at {dpi} DPI: {ink:?}"
+                );
+                assert!(
+                    (ink.top + ink.bottom - scale(11, dpi) - scale(47, dpi) + 1).abs() <= 2,
+                    "X1 vertical ink center drifted at {dpi} DPI: {ink:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rounded_shapes_have_blended_symmetric_edges_at_fractional_dpi() {
         unsafe {
             let mut dib = Dib::new();
@@ -1720,6 +2609,8 @@ mod tests {
 
     #[test]
     fn buffered_buttons_preserve_native_input_and_hover_transitions() {
+        let _ui_lock = UI_TEST_LOCK.lock().unwrap();
+        *STATE.lock().unwrap() = Some(AppState::default());
         use windows::core::Interface;
         use windows::Win32::System::Com::{
             CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -1757,7 +2648,7 @@ mod tests {
                 Default::default(),
                 name,
                 w!("Hidden painting test"),
-                WS_CAPTION,
+                windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
                 0,
                 0,
                 WIN_W,
@@ -1772,6 +2663,7 @@ mod tests {
             assert!(PaintBuffer::new(dib.dc, 0, 30).is_none());
             assert!(PaintBuffer::new(dib.dc, 30, -1).is_none());
             for (id, label, x, y, width, height) in CONTROLS {
+                STATE.lock().unwrap().as_mut().unwrap().uninstall_mode = id == UNINSTALL;
                 let label = wide(label);
                 let button = CreateWindowExW(
                     Default::default(),
@@ -1903,6 +2795,16 @@ mod tests {
                 );
                 let _ = ShowWindow(button, SW_SHOW);
                 for dpi in [96, 120, 144, 192] {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        scale(WIN_W, dpi),
+                        scale(WIN_H + TITLE_H, dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .unwrap();
                     let _ = SetWindowPos(
                         button,
                         None,
@@ -1929,6 +2831,58 @@ mod tests {
                             "background was not painted"
                         );
                     }
+                    SendMessageW(button, WM_SETFOCUS, WPARAM(0), LPARAM(0));
+                    assert_ne!(
+                        SendMessageW(button, BM_GETSTATE, WPARAM(0), LPARAM(0)).0 as u32
+                            & BST_FOCUS,
+                        0
+                    );
+                    SendMessageW(
+                        button,
+                        WM_UPDATEUISTATE,
+                        WPARAM((UIS_SET | (UISF_HIDEFOCUS << 16)) as usize),
+                        LPARAM(0),
+                    );
+                    dib.pixels().fill(0);
+                    paint_button(button, dib.dc, id, false);
+                    let mouse_focus = dib.pixels().to_vec();
+                    SendMessageW(button, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+                    dib.pixels().fill(0);
+                    paint_button(button, dib.dc, id, false);
+                    assert_eq!(
+                        dib.pixels(),
+                        mouse_focus,
+                        "mouse focus changed {id} at {dpi} DPI"
+                    );
+                    SendMessageW(button, WM_SETFOCUS, WPARAM(0), LPARAM(0));
+                    SendMessageW(
+                        button,
+                        WM_UPDATEUISTATE,
+                        WPARAM(
+                            (windows::Win32::UI::WindowsAndMessaging::UIS_CLEAR
+                                | (UISF_HIDEFOCUS << 16)) as usize,
+                        ),
+                        LPARAM(0),
+                    );
+                    dib.pixels().fill(0);
+                    SendMessageW(button, WM_PRINTCLIENT, WPARAM(dib.dc.0 as usize), LPARAM(0));
+                    let primary = matches!(id, INSTALL | UNINSTALL);
+                    let ring_y = scale(if primary { 1 } else { 2 }, dpi);
+                    for x in scale(12, dpi)..scale(width - 12, dpi).min(1240) {
+                        assert_eq!(
+                            GetPixel(dib.dc, x, ring_y),
+                            ACCENT,
+                            "keyboard focus is not solid on {id} at {dpi} DPI"
+                        );
+                    }
+                    if primary {
+                        assert_eq!(
+                            GetPixel(dib.dc, scale(width / 2, dpi), scale(2, dpi)),
+                            BG,
+                            "primary focus ring has no contrast gap"
+                        );
+                    }
+                    SendMessageW(button, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
                 }
                 DestroyWindow(button).unwrap();
             }
@@ -2160,12 +3114,7 @@ mod tests {
                 let control = GetDlgItem(hwnd, id as i32).unwrap();
                 let text_font =
                     HFONT(SendMessageW(control, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _);
-                assert_font(
-                    dib.dc,
-                    text_font,
-                    if id == INSTALL_PATH_LABEL { 15 } else { 14 },
-                    dpi,
-                );
+                assert_font(dib.dc, text_font, 15, dpi);
                 for error in [false, true] {
                     STATE.lock().unwrap().as_mut().unwrap().status_is_error = error;
                     for message in [WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC] {
@@ -2184,7 +3133,10 @@ mod tests {
                             &rect(0, 0, 1, 1),
                             windows::Win32::Graphics::Gdi::HBRUSH(brush.0 as *mut _),
                         );
-                        assert_eq!(dib.pixels()[0] & 0xffffff, 0x252a30);
+                        assert_eq!(
+                            dib.pixels()[0] & 0xffffff,
+                            ((SURFACE.0 & 255) << 16) | (SURFACE.0 & 0xff00) | (SURFACE.0 >> 16)
+                        );
                     }
                     if matches!(id, INSTALL_PATH | STATUS) {
                         assert_native_edit(control, id, dib.dc, text_font);
@@ -2304,6 +3256,7 @@ mod tests {
 
     #[test]
     fn hidden_controls_and_fake_worker_preserve_safety_and_native_semantics() {
+        let _ui_lock = UI_TEST_LOCK.lock().unwrap();
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
         use windows::Win32::System::Com::{
@@ -2358,6 +3311,7 @@ mod tests {
             sandbox_root: Some(PathBuf::from("isolated-ui-self-check")),
             uninstall_mode: false,
             worker: None,
+            ..Default::default()
         });
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
@@ -2392,6 +3346,62 @@ mod tests {
             repaint_now(hwnd);
             assert_info_text(hwnd, INSTALL_PATH, "isolated-ui-self-check");
             assert_info_text(hwnd, STATUS, "Ready to install.");
+            for (input, expected) in [
+                (r"\\?\E:\Apps\Celestia-X1", r"E:\Apps\Celestia-X1"),
+                (
+                    r"\\?\C:\Program Files\Celestia-X1",
+                    r"C:\Program Files\Celestia-X1",
+                ),
+                (
+                    r"\\?\UNC\server\共有\Celestia-X1",
+                    r"\\server\共有\Celestia-X1",
+                ),
+                (r"C:\アプリ\Celestia-X1", r"C:\アプリ\Celestia-X1"),
+            ] {
+                STATE.lock().unwrap().as_mut().unwrap().install_dir = PathBuf::from(input);
+                repaint_now(hwnd);
+                assert_info_text(hwnd, INSTALL_PATH, expected);
+                assert_eq!(
+                    STATE.lock().unwrap().as_ref().unwrap().install_dir,
+                    Path::new(input)
+                );
+            }
+            STATE.lock().unwrap().as_mut().unwrap().install_dir =
+                PathBuf::from("isolated-ui-self-check");
+            repaint_now(hwnd);
+            let status_control = GetDlgItem(hwnd, STATUS as i32).unwrap();
+            for dpi in [96, 120, 144, 192] {
+                layout_controls(hwnd, dpi);
+                for text in ["Ready to install.", "A long error message "] {
+                    let text = if text.starts_with("A long") {
+                        text.repeat(40)
+                    } else {
+                        text.into()
+                    };
+                    let wide = wide(&text);
+                    SetWindowTextW(status_control, windows::core::PCWSTR(wide.as_ptr())).unwrap();
+                    let mut format = RECT::default();
+                    SendMessageW(
+                        status_control,
+                        EM_GETRECT,
+                        WPARAM(0),
+                        LPARAM((&mut format as *mut RECT) as isize),
+                    );
+                    let mut client = RECT::default();
+                    GetClientRect(status_control, &mut client).unwrap();
+                    assert!(format.bottom <= client.bottom);
+                    if text.starts_with("Ready") {
+                        assert!(
+                            format.top > 0,
+                            "single-line status was not centered at {dpi} DPI"
+                        );
+                    } else {
+                        assert_eq!(format.top, 0, "long error lost vertical space at {dpi} DPI");
+                    }
+                }
+            }
+            layout_controls(hwnd, GetDpiForWindow(hwnd).max(96));
+            repaint_now(hwnd);
             ACCESSIBILITY_EVENTS.lock().unwrap().clear();
             let hook = SetWinEventHook(
                 EVENT_OBJECT_VALUECHANGE,
@@ -2481,18 +3491,28 @@ mod tests {
 
             let (release, gate) = mpsc::channel();
             start_operation(hwnd, "Fake operation...", move || {
+                crate::operation_log(format_args!("Actual worker event"));
                 gate.recv().unwrap();
                 WorkerResult::Complete(Ok("Fake operation complete".into()))
             });
             assert!(STATE.lock().unwrap().as_ref().unwrap().busy);
             assert!(!IsWindowEnabled(checkbox).as_bool());
             assert_info_text(hwnd, STATUS, "Fake operation...");
+            assert!(STATE.lock().unwrap().as_ref().unwrap().log_expanded);
+            STATE.lock().unwrap().as_mut().unwrap().log_expanded = false;
+            resize_for_log(hwnd);
             assert_info_text(hwnd, INSTALL_PATH, "isolated-ui-self-check");
             start_operation(hwnd, "Duplicate must not run", || {
                 panic!("duplicate operation started")
             });
             SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             assert!(IsWindow(hwnd).as_bool());
+            assert_info_text(
+                hwnd,
+                STATUS,
+                "Setup is still working. Please wait before closing.",
+            );
+            assert!(!STATE.lock().unwrap().as_ref().unwrap().log_expanded);
             release.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while STATE.lock().unwrap().as_ref().unwrap().busy {
@@ -2510,6 +3530,17 @@ mod tests {
             );
             assert!(IsWindowEnabled(checkbox).as_bool());
             assert_info_text(hwnd, STATUS, "Fake operation complete");
+            {
+                let guard = STATE.lock().unwrap();
+                let state = guard.as_ref().unwrap();
+                assert!(
+                    !state.log_expanded,
+                    "manual collapse must survive completion"
+                );
+                assert!(state.completed);
+                assert!(state.log.contains("Actual worker event"));
+                assert!(state.log.contains("Fake operation complete"));
+            }
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&message);
@@ -2545,6 +3576,57 @@ mod tests {
             }
             assert_info_text(hwnd, STATUS, &long_error);
             assert!(STATE.lock().unwrap().as_ref().unwrap().status_is_error);
+            assert!(
+                STATE.lock().unwrap().as_ref().unwrap().log_expanded,
+                "failure must reveal its diagnostic log"
+            );
+            assert!(!STATE.lock().unwrap().as_ref().unwrap().completed);
+            let log = GetDlgItem(hwnd, LOG_TEXT as i32).unwrap();
+            {
+                let mut guard = STATE.lock().unwrap();
+                let state = guard.as_mut().unwrap();
+                for line in 0..100 {
+                    state.append_log(&format!("scroll check {line}"));
+                }
+            }
+            sync_log_control(hwnd);
+            assert!(window_text(log).contains("scroll check 99"));
+            SendMessageW(log, EM_SETSEL, WPARAM(4), LPARAM(12));
+            SendMessageW(log, EM_LINESCROLL, WPARAM(0), LPARAM(-1000));
+            let first = SendMessageW(log, EM_GETFIRSTVISIBLELINE, WPARAM(0), LPARAM(0));
+            STATE
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .append_log("new event while reading old details");
+            sync_log_control(hwnd);
+            assert_eq!(
+                SendMessageW(log, EM_GETFIRSTVISIBLELINE, WPARAM(0), LPARAM(0)),
+                first,
+                "new logs must preserve reading position"
+            );
+            let mut selected_start = 0u32;
+            let mut selected_end = 0u32;
+            SendMessageW(
+                log,
+                EM_GETSEL,
+                WPARAM((&mut selected_start as *mut u32) as usize),
+                LPARAM((&mut selected_end as *mut u32) as isize),
+            );
+            assert_eq!((selected_start, selected_end), (4, 12));
+            STATE.lock().unwrap().as_mut().unwrap().log_expanded = false;
+            STATE
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .append_log("event while collapsed");
+            sync_log_control(hwnd);
+            assert!(!window_text(log).contains("event while collapsed"));
+            STATE.lock().unwrap().as_mut().unwrap().log_expanded = true;
+            sync_log_control(hwnd);
+            assert!(window_text(log).contains("event while collapsed"));
             // A repaint without a text change must not repeatedly announce the status.
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -2576,6 +3658,68 @@ mod tests {
     }
 
     #[test]
+    fn initial_state_preserves_custom_install_and_current_startup_preference() {
+        let sandbox = std::env::temp_dir().join("cx1-gui-preferences-fixture");
+        let target = sandbox.join("Custom Celestia");
+        let mut manifest = InstallManifest {
+            version: "test".into(),
+            installed_at_utc: String::new(),
+            install_dir: target.to_string_lossy().into_owned(),
+            config_dir: sandbox.join("UserConfig").to_string_lossy().into_owned(),
+            start_menu_dir: sandbox.join("StartMenu").to_string_lossy().into_owned(),
+            sandbox_mode: true,
+            helper_registered: false,
+            original_taskbar_state: 0,
+            previous_run_value: None,
+            written_run_value: None,
+            previous_winlogon_shell: None,
+            created_shortcuts: Vec::new(),
+            installed_entries: vec![target.join("missing.dll").to_string_lossy().into_owned()],
+        };
+        let startup = format!("\"{}\"", target.join("Celestia-X1.exe").display());
+        let state = initial_state(
+            Some(&sandbox),
+            false,
+            Some(manifest.clone()),
+            Some(&startup),
+        );
+        assert_eq!(state.install_dir, target);
+        assert!(
+            state.autostart,
+            "Current Run entry takes precedence over stale manifest metadata"
+        );
+        manifest.written_run_value = Some(startup);
+        for current_run in [None, Some("C:\\Other\\Celestia-X1.exe")] {
+            let state = initial_state(Some(&sandbox), false, Some(manifest.clone()), current_run);
+            assert_eq!(state.install_dir, target);
+            assert!(
+                !state.autostart,
+                "Disabled or retargeted startup must stay disabled"
+            );
+        }
+        let state = initial_state(Some(&sandbox), true, Some(manifest.clone()), None);
+        assert_eq!(state.install_dir, target);
+        assert!(state.uninstall_mode);
+        let canonical_target = crate::canonical_destination(&target).unwrap();
+        manifest.install_dir = canonical_target.to_string_lossy().into_owned();
+        let state = initial_state(Some(&sandbox), false, Some(manifest.clone()), None);
+        assert_eq!(state.install_dir, canonical_target);
+        assert_eq!(
+            shell_path_text(&state.install_dir),
+            shell_path_text(&target)
+        );
+        manifest.install_dir = sandbox
+            .parent()
+            .unwrap()
+            .join("outside-sandbox")
+            .to_string_lossy()
+            .into_owned();
+        let state = initial_state(Some(&sandbox), false, Some(manifest), None);
+        assert_eq!(state.install_dir, sandbox.join("InstalledApp"));
+        assert!(!state.autostart);
+    }
+
+    #[test]
     fn disabled_controls_match_busy_uninstall_and_sandbox_states() {
         let mut state = AppState {
             install_dir: PathBuf::new(),
@@ -2586,9 +3730,10 @@ mod tests {
             sandbox_root: None,
             uninstall_mode: false,
             worker: None,
+            ..Default::default()
         };
         for (id, ..) in CONTROLS {
-            assert!(state.control_enabled(id));
+            assert_eq!(state.control_enabled(id), id != COPY_LOG);
         }
         state.sandbox_root = Some(PathBuf::from("sandbox"));
         assert!(!state.control_enabled(BROWSE));
@@ -2605,6 +3750,306 @@ mod tests {
             assert!(!state.control_enabled(id));
         }
         assert!(state.control_enabled(MINIMIZE));
+        assert!(state.control_enabled(LOG_TOGGLE));
+        assert!(!state.control_enabled(COPY_LOG));
+        state.log = "diagnostic".into();
+        assert!(state.control_enabled(COPY_LOG));
+    }
+
+    #[test]
+    fn diagnostic_buffer_is_timestamped_bounded_and_unicode_safe() {
+        let mut state = AppState::default();
+        state.append_log("Preparing installation\nChecking target");
+        assert_eq!(state.log.lines().count(), 2);
+        assert!(state
+            .log
+            .lines()
+            .all(|line| line.starts_with('[') && line.as_bytes()[9] == b']'));
+        assert!(state.log_dirty);
+        for _ in 0..5000 {
+            state.append_log("エラー — diagnostic that remains valid after trimming");
+        }
+        assert!(state.log.len() <= LOG_LIMIT);
+        assert!(state.log.starts_with('['));
+        assert!(state.log.ends_with("after trimming\r\n"));
+        assert!(!state.log.contains("Preparing installation"));
+        let clipboard = wide(&state.log);
+        assert_eq!(clipboard.last(), Some(&0));
+        assert_eq!(
+            String::from_utf16(&clipboard[..clipboard.len() - 1]).unwrap(),
+            state.log
+        );
+    }
+
+    #[test]
+    fn log_height_preserves_actions_and_footer_at_common_dpi() {
+        for dpi in [96, 120, 144] {
+            let extra = log_extra_height(1040, dpi);
+            assert!(extra >= 88 && extra <= 210);
+            assert!(scale(WIN_H + TITLE_H + extra, dpi) <= 1040);
+            assert!(536 + extra - 64 < WIN_H + TITLE_H + extra);
+            assert!(CONTROLS
+                .iter()
+                .all(|(_, _, _, y, _, height)| y + height <= 486));
+        }
+    }
+
+    #[test]
+    fn cosmic_layout_review_captures() {
+        let Some(output) = std::env::var_os("CELESTIA_INSTALLER_REVIEW_DIR").map(PathBuf::from)
+        else {
+            return;
+        };
+        let _ui_lock = UI_TEST_LOCK.lock().unwrap();
+        std::fs::create_dir_all(&output).unwrap();
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            let class = w!("CelestiaInstallerCosmicReviewFixture");
+            assert_ne!(
+                RegisterClassExW(&WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(wnd_proc),
+                    hInstance: instance.into(),
+                    lpszClassName: class,
+                    ..Default::default()
+                }),
+                0
+            );
+            for dpi in [96, 120, 144] {
+                for (name, expanded, busy, completed, failed) in [
+                    ("ready", false, false, false, false),
+                    ("working", true, true, false, false),
+                    ("completed", true, false, true, false),
+                    ("failed", true, false, false, true),
+                ] {
+                    *STATE.lock().unwrap() = Some(AppState {
+                        install_dir: output.join("IsolatedApp"),
+                        status: if failed {
+                            "Fixture failure. Resolve the problem and try again."
+                        } else if completed {
+                            "Installation completed."
+                        } else if busy {
+                            "Installing Celestia-X1..."
+                        } else {
+                            "Ready to install."
+                        }
+                        .into(),
+                        log_expanded: expanded,
+                        busy,
+                        completed,
+                        status_is_error: failed,
+                        activity: if failed {
+                            "Fixture failure. Review the log for details."
+                        } else if completed {
+                            "Installation completed."
+                        } else {
+                            "Preparing installation..."
+                        }
+                        .into(),
+                        ..Default::default()
+                    });
+                    if expanded {
+                        let mut guard = STATE.lock().unwrap();
+                        let state = guard.as_mut().unwrap();
+                        state
+                            .append_log("UI review fixture. No installation operation is running.");
+                        state.append_log(if failed {
+                            "Simulated error state for visual review."
+                        } else if completed {
+                            "Simulated completed state for visual review."
+                        } else {
+                            "Simulated worker stage for visual review."
+                        });
+                    }
+                    let extra = if expanded {
+                        log_extra_height(1040, dpi)
+                    } else {
+                        0
+                    };
+                    let width = scale(WIN_W, dpi);
+                    let height = scale(WIN_H + TITLE_H + extra, dpi);
+                    let hwnd = CreateWindowExW(
+                        Default::default(),
+                        class,
+                        w!("Isolated installer review fixture"),
+                        windows::Win32::UI::WindowsAndMessaging::WS_POPUP | WS_CLIPCHILDREN,
+                        0,
+                        0,
+                        width,
+                        height,
+                        None,
+                        None,
+                        HINSTANCE::from(instance),
+                        None,
+                    )
+                    .unwrap();
+                    for (id, label, x, y, width, height) in CONTROLS {
+                        let label = wide(label);
+                        let control = CreateWindowExW(
+                            Default::default(),
+                            w!("BUTTON"),
+                            windows::core::PCWSTR(label.as_ptr()),
+                            WS_CHILD
+                                | WS_VISIBLE
+                                | WS_TABSTOP
+                                | WINDOW_STYLE(if id == AUTOSTART {
+                                    BS_AUTOCHECKBOX
+                                } else {
+                                    BS_PUSHBUTTON
+                                } as u32),
+                            scale(x, dpi),
+                            scale(y, dpi),
+                            scale(width, dpi),
+                            scale(height, dpi),
+                            hwnd,
+                            HMENU(id as *mut _),
+                            HINSTANCE::from(instance),
+                            None,
+                        )
+                        .unwrap();
+                        assert!(SetWindowSubclass(control, Some(button_proc), id, 0).as_bool());
+                    }
+                    create_info_controls(hwnd, HINSTANCE::from(instance)).unwrap();
+                    layout_controls(hwnd, dpi);
+                    SendMessageW(
+                        hwnd,
+                        WM_CHANGEUISTATE,
+                        WPARAM((UIS_SET | ((UISF_HIDEACCEL | UISF_HIDEFOCUS) << 16)) as usize),
+                        LPARAM(0),
+                    );
+                    repaint_now(hwnd);
+                    let dc = CreateCompatibleDC(None);
+                    let mut data = std::ptr::null_mut();
+                    let bitmap = CreateDIBSection(
+                        dc,
+                        &BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: width,
+                                biHeight: -height,
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        DIB_RGB_COLORS,
+                        &mut data,
+                        None,
+                        0,
+                    )
+                    .unwrap();
+                    let old = SelectObject(dc, bitmap);
+                    let saved = SaveDC(dc);
+                    paint_window(hwnd, dc);
+                    let _ = RestoreDC(dc, saved);
+                    for (id, _, x, y, _, _) in CONTROLS {
+                        if id == COPY_LOG && !expanded {
+                            continue;
+                        }
+                        let control = GetDlgItem(hwnd, id as i32).unwrap();
+                        let saved = SaveDC(dc);
+                        let _ = SetViewportOrgEx(dc, scale(x, dpi), scale(y, dpi), None);
+                        paint_button(control, dc, id, false);
+                        let _ = RestoreDC(dc, saved);
+                    }
+                    for (id, x, y, width, height) in INFO_CONTROLS
+                        .into_iter()
+                        .chain(expanded.then_some((LOG_TEXT, 54, 536, 612, extra - 64)))
+                    {
+                        let control = GetDlgItem(hwnd, id as i32).unwrap();
+                        let font = HFONT(
+                            SendMessageW(control, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _,
+                        );
+                        let mut bounds = rect(
+                            scale(x, dpi),
+                            scale(y, dpi),
+                            scale(x + width, dpi),
+                            scale(y + height, dpi),
+                        );
+                        if id == STATUS {
+                            let mut format = RECT::default();
+                            SendMessageW(
+                                control,
+                                EM_GETRECT,
+                                WPARAM(0),
+                                LPARAM((&mut format as *mut RECT) as isize),
+                            );
+                            bounds.top += format.top;
+                        }
+                        draw_text(
+                            dc,
+                            &window_text(control),
+                            bounds,
+                            DT_LEFT
+                                | DT_NOPREFIX
+                                | if matches!(id, STATUS | LOG_TEXT) {
+                                    DT_WORDBREAK
+                                } else {
+                                    DT_SINGLELINE | DT_VCENTER
+                                },
+                            info_text_color(id),
+                            font,
+                        );
+                    }
+                    assert!(GdiFlush().as_bool());
+                    let size = (width * height * 4) as usize;
+                    let pixels = std::slice::from_raw_parts(data.cast::<u8>(), size);
+                    if name == "ready" {
+                        let mut centers = Vec::new();
+                        for (left, right, color) in [(50, 75, ACCENT), (80, 128, TEXT_MUTED)] {
+                            let (mut top, mut bottom) = (height, 0);
+                            for y in scale(321, dpi)..scale(361, dpi) {
+                                for x in scale(left, dpi)..scale(right, dpi) {
+                                    let offset = ((y * width + x) * 4) as usize;
+                                    let distance = (0..3)
+                                        .map(|i| {
+                                            (i32::from(pixels[offset + 2 - i])
+                                                - ((color.0 >> (8 * i)) & 255) as i32)
+                                                .abs()
+                                        })
+                                        .sum::<i32>();
+                                    if distance < 50 {
+                                        top = top.min(y);
+                                        bottom = bottom.max(y);
+                                    }
+                                }
+                            }
+                            assert!(top <= bottom, "status ink missing at {dpi} DPI");
+                            centers.push(top + bottom);
+                        }
+                        assert!(
+                            (centers[0] - centers[1]).abs() <= 4,
+                            "status icon and caption are not aligned at {dpi} DPI"
+                        );
+                    }
+                    let mut bmp = Vec::with_capacity(54 + size);
+                    bmp.extend_from_slice(b"BM");
+                    bmp.extend_from_slice(&((54 + size) as u32).to_le_bytes());
+                    bmp.extend_from_slice(&[0; 4]);
+                    bmp.extend_from_slice(&54u32.to_le_bytes());
+                    bmp.extend_from_slice(&40u32.to_le_bytes());
+                    bmp.extend_from_slice(&width.to_le_bytes());
+                    bmp.extend_from_slice(&(-height).to_le_bytes());
+                    bmp.extend_from_slice(&1u16.to_le_bytes());
+                    bmp.extend_from_slice(&32u16.to_le_bytes());
+                    bmp.extend_from_slice(&[0; 24]);
+                    bmp.extend_from_slice(pixels);
+                    std::fs::write(output.join(format!("{name}-{dpi}dpi.bmp")), bmp).unwrap();
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(bitmap);
+                    let _ = DeleteDC(dc);
+                    DestroyWindow(hwnd).unwrap();
+                }
+            }
+            windows::Win32::UI::WindowsAndMessaging::UnregisterClassW(
+                class,
+                HINSTANCE::from(instance),
+            )
+            .unwrap();
+        }
+        *STATE.lock().unwrap() = None;
     }
 
     #[test]

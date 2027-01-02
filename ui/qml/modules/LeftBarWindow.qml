@@ -22,6 +22,7 @@ Window {
     signal openLeftPopoutRequested(string section, real anchorCoord)
     signal hoverOpenPopoutRequested(string section, real anchorCoord)
     signal openDesktopMenuRequested(int desktopIndex, string desktopName, real anchorCoord)
+    signal workspaceRequested(int index, int delta)
     signal moveAppToDesktopRequested(string groupKey, real anchorCoord)
     signal openTaskMenuRequested(var targets, real anchorCoord, string groupKey)
     signal toggleLauncherRequested()
@@ -499,14 +500,17 @@ Window {
     }
 
     screen: targetScreen
-    visible: !Core.fullscreenActive
+    property bool geometryReady: false
+    visible: geometryReady && !Core.fullscreenActive
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
 
-    x: targetScreen ? targetScreen.virtualX : 0
-    y: targetScreen ? targetScreen.virtualY : 0
-    width: targetSize
-    height: targetScreen ? targetScreen.height : Screen.height
+    onTargetScreenChanged: Qt.callLater(syncGeometryAndAppBar)
+
+    Connections {
+        target: WinSurface
+        function onTaskbarGeometryChanged() { Qt.callLater(barWin.syncGeometryAndAppBar) }
+    }
 
     onVisibleChanged: {
         if (!visible) {
@@ -568,11 +572,6 @@ Window {
             h = m.height
         }
 
-        barWin.x = m.x + rx
-        barWin.y = m.y + ry
-        barWin.width = w
-        barWin.height = h
-
         if (Core.reserveWorkArea) {
             WinSurface.registerAppBar(barWin, screenName, barEdge, targetSize, Core.taskbarHidden)
         } else {
@@ -586,6 +585,7 @@ Window {
         WinSurface.registerShellLayer(barWin, screenName, "bar")
         syncGeometryAndAppBar()
         syncRunningModel()
+        geometryReady = true
     }
 
     Component.onDestruction: {
@@ -598,13 +598,15 @@ Window {
             barWin.syncRunningModel()
         }
         function onLayoutConfigChanged() {
-            barWin.syncGeometryAndAppBar()
+            Qt.callLater(barWin.syncGeometryAndAppBar)
         }
     }
 
     Connections {
         target: barWin.targetScreen
         ignoreUnknownSignals: true
+        function onAvailableGeometryChanged() { Qt.callLater(barWin.syncGeometryAndAppBar) }
+        function onDesktopGeometryChanged() { Qt.callLater(barWin.syncGeometryAndAppBar) }
         function onWidthChanged() { Qt.callLater(barWin.syncGeometryAndAppBar) }
         function onHeightChanged() { Qt.callLater(barWin.syncGeometryAndAppBar) }
         function onVirtualXChanged() { Qt.callLater(barWin.syncGeometryAndAppBar) }
@@ -927,7 +929,7 @@ Window {
                 acceptedButtons: Qt.NoButton
                 onWheel: function(wheel) {
                     if (wheel.angleDelta.y !== 0) {
-                        Core.cycleDesktop(wheel.angleDelta.y < 0 ? 1 : -1)
+                        barWin.workspaceRequested(0, wheel.angleDelta.y < 0 ? 1 : -1)
                     }
                     wheel.accepted = true
                 }
@@ -965,7 +967,7 @@ Window {
                                 if (mouse.button === Qt.RightButton) {
                                     barWin.openDesktopMenuRequested(modelData.index, modelData.name, barWin.anchorCoordOf(parent))
                                 } else {
-                                    Core.switchDesktop(modelData.index)
+                                    barWin.workspaceRequested(modelData.index, 0)
                                 }
                             }
                         }
@@ -1005,7 +1007,7 @@ Window {
                                 if (mouse.button === Qt.RightButton) {
                                     barWin.openDesktopMenuRequested(modelData.index, modelData.name, barWin.anchorCoordOf(parent))
                                 } else {
-                                    Core.switchDesktop(modelData.index)
+                                    barWin.workspaceRequested(modelData.index, 0)
                                 }
                             }
                         }
@@ -1251,7 +1253,7 @@ Window {
                             if (barWin.isHorizontal) {
                                 if (taskbarList.contentWidth > taskbarList.width) {
                                     const nextX = taskbarList.contentX - (wheel.angleDelta.y > 0 ? 30 : -30)
-                                    taskbarList.contentX = Math.max(0, Math.min(taskbarList.contentWidth - taskbarList.width, nextX))
+                                    taskbarList.contentX = Math.max(taskbarList.originX, Math.min(taskbarList.originX + taskbarList.contentWidth - taskbarList.width, nextX))
                                     wheel.accepted = true
                                 } else {
                                     wheel.accepted = false
@@ -1259,7 +1261,7 @@ Window {
                             } else {
                                 if (taskbarList.contentHeight > taskbarList.height) {
                                     const nextY = taskbarList.contentY - (wheel.angleDelta.y > 0 ? 30 : -30)
-                                    taskbarList.contentY = Math.max(0, Math.min(taskbarList.contentHeight - taskbarList.height, nextY))
+                                    taskbarList.contentY = Math.max(taskbarList.originY, Math.min(taskbarList.originY + taskbarList.contentHeight - taskbarList.height, nextY))
                                     wheel.accepted = true
                                 } else {
                                     wheel.accepted = false
@@ -2385,6 +2387,7 @@ Window {
         id: compPower
         StyledRect {
             id: powerPill
+            objectName: "barPowerButton"
             readonly property bool isAct: barWin.activePopoutSection === "power"
             width: barWin.pillSize
             height: barWin.pillSize
@@ -2434,12 +2437,11 @@ Window {
         Loader {
             id: verticalBarLayout
             anchors.fill: parent
+            anchors.topMargin: Math.max(10, Core.borderThickness + 4)
+            anchors.bottomMargin: anchors.topMargin
             active: !barWin.isHorizontal
             sourceComponent: ColumnLayout {
                 readonly property var widgetGroups: [verticalStart, verticalCenter, verticalEnd]
-                anchors.fill: parent
-                anchors.topMargin: Math.max(10, Core.borderThickness + 4)
-                anchors.bottomMargin: Math.max(10, Core.borderThickness + 4)
                 spacing: 6
 
                 Repeater {
@@ -2500,12 +2502,11 @@ Window {
         Loader {
             id: horizontalBarLayout
             anchors.fill: parent
+            anchors.leftMargin: Math.max(10, Core.borderThickness + 4)
+            anchors.rightMargin: anchors.leftMargin
             active: barWin.isHorizontal
             sourceComponent: RowLayout {
                 readonly property var widgetGroups: [horizontalStart, horizontalCenter, horizontalEnd]
-                anchors.fill: parent
-                anchors.leftMargin: Math.max(10, Core.borderThickness + 4)
-                anchors.rightMargin: Math.max(10, Core.borderThickness + 4)
                 spacing: 6
 
                 Repeater {

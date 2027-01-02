@@ -656,7 +656,7 @@ fn default_win_key_action() -> String {
     "home".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeysConfig {
     pub enabled: bool,
@@ -784,6 +784,7 @@ pub struct PresentationConfig {
     pub settings_body_font: String,
     pub settings_body_size: u32,
     pub notification_position: String,
+    pub notification_style: String,
     pub notification_animation: String,
     pub notification_dismiss_animation: String,
     pub notification_avoid_drawers: bool,
@@ -838,6 +839,7 @@ impl Default for PresentationConfig {
             settings_body_font: String::new(),
             settings_body_size: 12,
             notification_position: "top_right".into(),
+            notification_style: "attached".into(),
             notification_animation: "morph".into(),
             notification_dismiss_animation: "slide".into(),
             notification_avoid_drawers: true,
@@ -942,6 +944,9 @@ impl PresentationConfig {
         ];
         if !POSITIONS.contains(&self.notification_position.as_str()) {
             self.notification_position = "top_right".into();
+        }
+        if !matches!(self.notification_style.as_str(), "attached" | "floating") {
+            self.notification_style = "attached".into();
         }
         if !POSITIONS.contains(&self.lyrics_position.as_str()) {
             self.lyrics_position = "top_left".into();

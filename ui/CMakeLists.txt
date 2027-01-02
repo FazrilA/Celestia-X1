@@ -85,6 +85,8 @@ qt_add_qml_module(celestia_ui
         qml/components/CryptoView.qml
         qml/components/DiskView.qml
         qml/components/TrafficView.qml
+        qml/components/TrafficFormat.js
+        qml/components/InternetUsageView.qml
         qml/components/WallpaperView.qml
         qml/components/TrayMenuView.qml
         qml/modules/ScreenFrameWindow.qml

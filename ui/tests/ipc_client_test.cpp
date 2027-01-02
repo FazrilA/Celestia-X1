@@ -102,6 +102,59 @@ QMetaMethod notifySignal(const char *property) {
 class IpcClientTest : public QObject {
     Q_OBJECT
 private slots:
+    void shutdownArrivesOnGuiThreadBeforeCleanup() {
+        const auto name = uniquePipeName();
+        TestPipe server(name);
+        IpcClient client(name, nullptr);
+        QThread *caller = nullptr;
+        connect(&client, &IpcClient::shutdownRequested, &client, [&] {
+            caller = QThread::currentThread();
+            client.stop();
+        });
+        client.start();
+        QVERIFY(server.accept());
+        QCOMPARE(object(server.readLine()).value("type").toString(), QStringLiteral("hello"));
+        QVERIFY(server.writeLine(R"({"type":"shutdown"})"));
+        QTRY_COMPARE_WITH_TIMEOUT(caller, QCoreApplication::instance()->thread(), 800);
+        QVERIFY(!client.connected());
+    }
+
+    void appBarReservationWaitsForFirstSnapshot() {
+        IpcClient client;
+        QSignalSpy layout(&client, &IpcClient::layoutConfigChanged);
+        QVERIFY(!client.reserveWorkArea());
+        const QVariantMap bar{{"reserve_work_area", false}};
+        const QVariantMap config{{"bar", bar}};
+        client.applySnapshot({{"config", config}});
+        QVERIFY(!client.reserveWorkArea());
+        layout.clear();
+        client.applySnapshot({});
+        QVERIFY(client.reserveWorkArea());
+        QCOMPARE(layout.count(), 1);
+    }
+
+    void runningAudioAppsOnlyChangeWhenVisibleFieldsChange() {
+        IpcClient client;
+        QSignalSpy changed(&client, &IpcClient::runningAudioAppsChanged);
+        const auto update = [&](const QVariantList &apps) {
+            client.applySnapshot({{"running_audio_apps", apps}});
+        };
+        QVariantMap first{{"pid", 41}, {"exe_name", "first.exe"}, {"device_name", "speaker"}, {"active", true}, {"peak", 0.1}};
+        QVariantMap second{{"pid", 72}, {"exe_name", "second.exe"}, {"device_name", "speaker"}, {"active", true}, {"peak", 0.2}};
+        update({second, first});
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(client.runningAudioApps().first().toMap().value("pid").toInt(), 41);
+        first["peak"] = 0.9;
+        update({first, second});
+        QCOMPARE(changed.count(), 1);
+        first["active"] = false;
+        update({first, second});
+        QCOMPARE(changed.count(), 2);
+        update({second});
+        QCOMPARE(changed.count(), 3);
+        QCOMPARE(client.runningAudioApps().size(), 1);
+    }
+
     void helloPrecedesOrderedCommands() {
         const auto name = uniquePipeName();
         TestPipe server(name);
@@ -218,6 +271,42 @@ private slots:
         QCOMPARE(cpu.size(), 2);
         QCOMPARE(traffic.size(), 101);
         QCOMPARE(combined.size(), 102);
+    }
+
+    void internetUsageCommandsAndResults() {
+        const auto name = uniquePipeName();
+        TestPipe server(name);
+        QVERIFY(server.handle != INVALID_HANDLE_VALUE);
+        IpcClient client(name, nullptr);
+        QSignalSpy changed(&client, &IpcClient::internetUsageChanged);
+        QSignalSpy cleared(&client, &IpcClient::usageClearFinished);
+        client.start();
+        QVERIFY(server.accept());
+        QTRY_VERIFY(client.connected());
+        QCOMPARE(object(server.readLine()).value("type").toString(), "hello");
+        client.watchInternetUsage(30);
+        const auto watch = object(server.readLine());
+        QCOMPARE(watch.value("type").toString(), "watch_internet_usage");
+        QCOMPARE(watch.value("days").toInt(), 30);
+        QVERIFY(server.writeLine(R"({"type":"internet_usage","days":30,"buckets":[{"start":"2026-12-30","end":"2026-12-30","bytes":{"download":47,"upload":19}}],"apps":[{"name":"Player","download":42,"upload":7}],"app_status":"ready"})"));
+        QTRY_COMPARE(changed.count(), 1);
+        QCOMPARE(client.internetUsage().value("apps").toList().first().toMap().value("download").toInt(), 42);
+        const auto bucket = client.internetUsage().value("buckets").toList().first().toMap();
+        QCOMPARE(bucket.value("bytes").toMap().value("download").toInt(), 47);
+
+        client.resetTrafficSession();
+        QCOMPARE(object(server.readLine()).value("type").toString(), "reset_traffic_session");
+        const int id = client.clearUsageHistory();
+        QVERIFY(id > 0);
+        const auto clear = object(server.readLine());
+        QCOMPARE(clear.value("type").toString(), "clear_usage_history");
+        QCOMPARE(clear.value("request_id").toInt(), id);
+        QVERIFY(server.writeLine(QJsonDocument(QJsonObject{{"type", "clear_usage_result"},
+            {"request_id", id}, {"success", false}}).toJson(QJsonDocument::Compact)));
+        QTRY_COMPARE(cleared.count(), 1);
+        QCOMPARE(cleared.first(), (QList<QVariant>{id, false}));
+        client.watchInternetUsage(0);
+        QCOMPARE(object(server.readLine()).value("days").toInt(), 0);
     }
 
     void nonReadingServerKeepsGuiResponsiveAndQueueBounded() {

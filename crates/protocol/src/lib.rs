@@ -252,6 +252,7 @@ mod tests {
         assert_eq!(cfg.bar.position, BarPosition::Bottom);
         assert_eq!(cfg.bar.width, 60);
         assert_eq!(cfg.presentation.notification_position, "top_right");
+        assert_eq!(cfg.presentation.notification_style, "attached");
         assert_eq!(cfg.presentation.media_title_animation, "scroll-hold");
         assert_eq!(cfg.presentation.focus_minutes, 25);
         assert!(cfg.presentation.launchpad_sort.is_empty());
@@ -453,6 +454,7 @@ mod tests {
     fn presentation_rejects_invalid_choices_and_bounds() {
         let mut cfg = super::config::PresentationConfig::default();
         cfg.notification_position = "outside_screen".into();
+        cfg.notification_style = "invalid".into();
         cfg.launchpad_mode = "unknown".into();
         cfg.media_title_speed = 0;
         cfg.media_title_hold_ms = u32::MAX;
@@ -464,6 +466,10 @@ mod tests {
         cfg.reminder_sound = "not_a_real_preset".into();
         cfg.normalize();
         assert_eq!(cfg.notification_position, "top_right");
+        assert_eq!(cfg.notification_style, "attached");
+        cfg.notification_style = "floating".into();
+        cfg.normalize();
+        assert_eq!(cfg.notification_style, "floating");
         assert_eq!(cfg.launchpad_mode, "standalone");
         assert_eq!(cfg.media_title_speed, 10);
         assert_eq!(cfg.media_title_hold_ms, 10000);

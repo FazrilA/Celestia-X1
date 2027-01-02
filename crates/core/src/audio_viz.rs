@@ -99,6 +99,12 @@ impl Drop for AudioVisualizer {
 /// Enumerates all running audio sessions across ALL active render endpoints
 /// (Headphones, FxSound, Speakers, etc.) excluding Celestia-X1 itself.
 pub fn list_all_running_audio_apps() -> Vec<RunningAudioApp> {
+    let mut list = running_audio_apps();
+    list.truncate(16);
+    list
+}
+
+pub(crate) fn running_audio_apps() -> Vec<RunningAudioApp> {
     let self_pid = std::process::id();
     let mut by_pid: HashMap<u32, RunningAudioApp> = HashMap::new();
     unsafe {
@@ -188,7 +194,6 @@ pub fn list_all_running_audio_apps() -> Vec<RunningAudioApp> {
             })
             .then_with(|| a.exe_name.cmp(&b.exe_name))
     });
-    list.truncate(16);
     list
 }
 

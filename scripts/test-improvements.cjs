@@ -133,7 +133,7 @@ test('lyrics uses stable centering and native click-through setting', () => {
     const lyrics = read('ui/qml/modules/TopLyricsWindow.qml');
     const surface = read('ui/src/win_surface.cpp');
     const settings = read('ui/qml/components/SettingsView.qml');
-    assert.match(lyrics, /Math\.ceil\(Math\.max\(pillRect\.targetWidth, geometryExpanded \? panelWidth : 0/);
+    assert.match(lyrics, /backingWidth = retain \? Math\.max\(panelWidth, compactBackingWidth\) : compactWidth/);
     assert.match(lyrics, /setLyricsClickThrough/);
     assert.match(lyrics, /lyrics_offsets/);
     assert.match(lyrics, /hide_in_fullscreen/);
@@ -209,11 +209,13 @@ test('drawer native closes only change their logical state and let the visibilit
     }
 });
 
-test('settings creates tabs on first visit and keeps them loaded', () => {
+test('settings retains draft pages and unloads the Lyrics preview when hidden', () => {
     const settings = read('ui/qml/components/SettingsView.qml');
     for (let tab = 0; tab <= 8; tab++) {
+        if (tab === 3) continue;
         assert.match(settings, new RegExp(`active: root\\.currentTab === ${tab} \\|\\| item !== null; (?:visible: root\\.currentTab === ${tab}; )?sourceComponent: tab${tab}Component`));
     }
+    assert.match(settings, /visible: root.currentTab === 3; active: visible; sourceComponent: tab3Component/);
     assert.match(settings, /function submitCoin\(\)[\s\S]*?coinInput\.text = ""/);
 });
 
@@ -286,14 +288,58 @@ test('notification activation does not toggle foreground apps', () => {
     assert.match(running, /if toggle && !root_minimized && !popup_minimized/);
 });
 
-test('taskbar shutdown bounds the watchdog release wait', () => {
+test('keyboard helper waits for Core before hooking input and Core retires shortcuts before UI teardown', () => {
+    const helper = read('crates/core/src/hotkey.rs').split('pub fn run_elevated_keyhook()')[1].split('/// Injects')[0];
+    assert.match(helper, /connect_keyhook_pipes\(\) else.*?continue;.*?SetWindowsHookExW.*?Ok\(Some\(thread_id\)\).*?run_elevated_keyhook_session\(/s);
+    assert.match(read('crates/core/src/lib.rs'), /drop\(hotkey_guard\);.*?ipc\.broadcast\(&CoreToUi::Shutdown\)/s);
+});
+
+test('Mode 2 delegates native taskbar state to its keeper and avoids parking on telemetry ticks', () => {
     const taskbar = read('crates/core/src/taskbar.rs');
-    assert.match(taskbar, /deadline = std::time::Instant::now\(\) \+ std::time::Duration::from_millis\(750\)/);
+    assert.equal(taskbar.includes('ABM_SETSTATE'), false);
+    assert.doesNotMatch(taskbar, /HWND_BROADCAST/);
+    const keeper = read('crates/core/src/watchdog_mode.rs');
+    assert.match(keeper, /keep_taskbar_autohide\(/);
+    assert.match(keeper, /original \| ABS_AUTOHIDE/);
+    assert.match(keeper, /if set_state\(original\)/);
+    assert.match(keeper, /let Ok\(release_handle\) = OpenEventW/);
+    assert.ok(keeper.indexOf('let Ok(ready_handle)') < keeper.indexOf('let should_restore ='));
+    const surface = read('ui/src/win_surface.cpp');
+    const cache = surface.slice(surface.indexOf('const int physSize', surface.indexOf('void WinSurfaceHelper::registerAppBar')), surface.indexOf('if (m_registeredAppBarWidths.value'));
+    assert.doesNotMatch(cache, /arg\(taskbarHidden\)/);
+    assert.match(cache, /uEdge == ABE_BOTTOM && !taskbarHidden/);
+    const core = read('crates/core/src/lib.rs');
+    const tick = core.slice(core.indexOf('// 3. Adaptive system telemetry tick'), core.indexOf('let sys = sys_providers.sample_telemetry()', core.indexOf('// 3. Adaptive system telemetry tick')));
+    assert.match(tick, /taskbar_guard.refresh_hidden/);
+    assert.match(core, /UiToCore::PinShellWindows \{ hwnds \} => \{\s*awaiting_bar = None;/);
+    assert.ok(tick.includes('taskbar_guard.refresh_hidden(bottom_reserved, awaiting_bar.is_none())'));
+    assert.match(core, /taskbar_guard\.stop_winevent_guard\(\);.*?ipc\.broadcast\(&CoreToUi::Shutdown\).*?ui_supervisor\.finish_shutdown\(\);.*?let taskbar_restored = taskbar_guard\.disable_soft_replacement\(\);/s);
+    assert.match(core, /let taskbar_restored =.*?finish_work_area_notifications\(\);.*?CloseHandle\(shutdown_event\);.*?ack.try_send\(\(\)\);.*?taskbar_restored\?;/s);
+});
+
+test('installed counters run on demand without logon trigger or their own elevation prompt', () => {
+    const setup = read('crates/installer/src/main.rs');
+    assert.equal(setup.includes('TASK_TRIGGER_LOGON'), false);
+    assert.match(setup, /if !sandbox {[^}]*helper_registered = ensure_keyhook_task/);
+    const hook = read('crates/core/src/hotkey.rs');
+    const usage = hook.slice(hook.indexOf('fn request_usage_helper'), hook.indexOf('fn spawn_keyhook_helper'));
+    assert.match(usage, /start_scheduled_keyhook/);
+    assert.doesNotMatch(usage, /ShellExecuteExW/);
+});
+
+test('taskbar shutdown keeps its recovery keeper alive until Windows settings are restored', () => {
+    const taskbar = read('crates/core/src/taskbar.rs');
+    assert.match(taskbar, /deadline = std::time::Instant::now\(\) \+ std::time::Duration::from_secs\(2\)/);
     assert.match(taskbar, /match child\.try_wait\(\)/);
-    assert.match(taskbar, /Watchdog did not exit after release[\s\S]*?child\.kill\(\)/);
+    assert.doesNotMatch(taskbar, /child\.kill\(\)/);
+    assert.match(taskbar, /restored = child\.wait\(\)\.is_ok_and\(\|status\| status\.success\(\)\)/);
+    assert.match(taskbar, /self\.watchdog_child = Some\(child\);.*?let armed =/s);
 });
 
 test('IPC writes cancel stalled pipe operations and shutdown still cleans up', () => {
+    const main = read('ui/src/main.cpp');
+    assert.match(main, /shutdownRequested[\s\S]*?QCoreApplication::exit\(0\)/);
+    assert.match(main, /aboutToQuit[\s\S]*?unregisterAllAppBars[\s\S]*?ipcClient\.stop/);
     const core = read('crates/core/src/lib.rs');
     const flag = core.match(/ipc\.start_accept_loop\(Arc::clone\(&([a-z_]+)\)/)[1];
     const shutdown = core.indexOf('ipc.broadcast(&CoreToUi::Shutdown)');
@@ -314,7 +360,7 @@ test('IPC writes cancel stalled pipe operations and shutdown still cleans up', (
 test('lyrics and vinyl avoid edge clipping', () => {
     const lyrics = read('ui/qml/modules/TopLyricsWindow.qml');
     const widget = read('ui/qml/modules/DesktopWidgetWindow.qml');
-    assert.match(lyrics, /property int winHoldW: neededWinW/);
+    assert.match(lyrics, /property int compactHoldWidth: compactWidth/);
     assert.match(lyrics, /id: winShrinkTimer/);
     assert.match(lyrics, /contentHeight: incomingText\.height/);
     assert.match(lyrics, /wrapMode: Text\.NoWrap/);

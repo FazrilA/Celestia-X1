@@ -33,10 +33,9 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CLASSES_ROOT,
     HKEY_CURRENT_USER, KEY_READ, REG_SZ,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, GetForegroundWindow, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, ASFW_ANY, SW_SHOWNORMAL,
+    GetWindowThreadProcessId, IsWindowVisible, ASFW_ANY,
 };
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
@@ -185,6 +184,9 @@ struct SharedNotifState {
     /// Cheap change-detection signature: IDs of the last fully parsed Action Center list.
     last_ids: Vec<u64>,
     last_full_parse: Option<std::time::Instant>,
+    artwork_retry_at: Option<Instant>,
+    artwork_pending: Vec<u64>,
+    artwork_attempt: usize,
 }
 
 impl SharedNotifState {
@@ -196,6 +198,70 @@ impl SharedNotifState {
         });
         self.pending.len() != before
     }
+
+    fn schedule_artwork_retry(&mut self, missing: &[u64], now: Instant) {
+        if self.last_full_parse.is_none() {
+            return;
+        }
+        self.artwork_pending.retain(|id| missing.contains(id));
+        for &id in missing {
+            if !self.last_ids.contains(&id) {
+                self.artwork_pending.push(id);
+                self.artwork_attempt = 0;
+            }
+        }
+        if self.artwork_pending.is_empty() {
+            self.artwork_retry_at = None;
+        } else if self.artwork_retry_at.is_none() || self.artwork_attempt == 0 {
+            let delays = [350, 1000, 2400];
+            self.artwork_retry_at = delays
+                .get(self.artwork_attempt)
+                .map(|&ms| now + Duration::from_millis(ms));
+            self.artwork_attempt += 1;
+            if self.artwork_retry_at.is_none() {
+                self.artwork_pending.clear();
+            }
+        }
+    }
+}
+
+#[test]
+fn artwork_retries_stop_on_success_or_before_popup_expires() {
+    let now = Instant::now();
+    let mut state = SharedNotifState::default();
+    state.schedule_artwork_retry(&[1], now);
+    assert!(state.artwork_retry_at.is_none());
+    state.last_full_parse = Some(now);
+    state.last_ids = vec![1];
+    state.schedule_artwork_retry(&[1, 2], now);
+    state.last_ids.push(2);
+    for ms in [350, 1350, 3750] {
+        let due = state.artwork_retry_at.take().unwrap();
+        assert_eq!(due.duration_since(now), Duration::from_millis(ms));
+        state.schedule_artwork_retry(&[1, 2], due);
+    }
+    assert!(state.artwork_retry_at.is_none());
+    state.schedule_artwork_retry(&[1, 3], now);
+    state.last_ids.push(3);
+    assert!(state.artwork_retry_at.is_some());
+    state.schedule_artwork_retry(&[1], now);
+    assert!(state.artwork_retry_at.is_none());
+}
+
+#[test]
+fn toast_artwork_cannot_borrow_another_message_with_the_same_title() {
+    let mut history: Vec<_> = (0..30)
+        .map(|i| ParsedToastXml {
+            texts: vec!["Chat".into(), i.to_string()],
+            logo_src: i.to_string(),
+            ..Default::default()
+        })
+        .collect();
+    assert!(pop_matching_toast(&mut history, &["Chat".into()]).is_none());
+    assert!(pop_matching_toast(&mut history, &["Chat".into(), "missing".into()]).is_none());
+    let msg = pop_matching_toast(&mut history, &["Chat".into(), "28".into()]).unwrap();
+    assert_eq!(msg.logo_src, "28");
+    assert_eq!(history.len(), 29);
 }
 
 #[test]
@@ -270,17 +336,19 @@ impl WindowsNotificationManager {
             };
 
             loop {
-                let timeout = shared_bg
-                    .lock()
-                    .unwrap()
-                    .pending
-                    .values()
-                    .flatten()
-                    .min()
-                    .map_or(poll_timeout, |end| {
-                        end.saturating_duration_since(Instant::now())
-                            .min(poll_timeout)
-                    });
+                let timeout = {
+                    let g = shared_bg.lock().unwrap();
+                    g.pending
+                        .values()
+                        .flatten()
+                        .copied()
+                        .chain(g.artwork_retry_at)
+                        .min()
+                        .map_or(poll_timeout, |end| {
+                            end.saturating_duration_since(Instant::now())
+                                .min(poll_timeout)
+                        })
+                };
                 match rx.recv_timeout(timeout) {
                     Ok(cmd) => {
                         // Coalesce burst of WNF callbacks (e.g. multiple Discord messages) into one read
@@ -523,6 +591,14 @@ fn refresh_into(
     shared: &Arc<Mutex<SharedNotifState>>,
     dirty_tx: &Sender<()>,
 ) {
+    let retry_artwork = {
+        let mut g = shared.lock().unwrap();
+        if g.artwork_retry_at.is_some_and(|at| at <= Instant::now()) {
+            g.artwork_retry_at.take().is_some()
+        } else {
+            false
+        }
+    };
     let status = listener
         .GetAccessStatus()
         .unwrap_or(UserNotificationListenerAccessStatus::Denied);
@@ -531,6 +607,8 @@ fn refresh_into(
         let changed = g.access_allowed || !g.items.is_empty();
         g.access_allowed = false;
         g.items.clear();
+        g.artwork_retry_at = None;
+        g.artwork_pending.clear();
         if changed {
             let _ = dirty_tx.send(());
         }
@@ -555,21 +633,29 @@ fn refresh_into(
             ids.push(n.Id().unwrap_or(0) as u64);
         }
     }
-    {
+    let retry_ids = {
         let g = shared.lock().unwrap();
         let fresh = g
             .last_full_parse
             .map(|t| t.elapsed() < Duration::from_secs(8))
             .unwrap_or(false);
         if g.access_allowed && fresh && g.last_ids == ids {
-            return;
+            if !retry_artwork {
+                return;
+            }
+            g.artwork_pending.clone()
+        } else {
+            Vec::new()
         }
-    }
+    };
 
     let mut raw_entries = Vec::with_capacity(count as usize);
     for i in 0..count {
         let Ok(n) = list.GetAt(i) else { continue };
         let id = n.Id().unwrap_or(0) as u64;
+        if !retry_ids.is_empty() && !retry_ids.contains(&id) {
+            continue;
+        }
         let created_100ns = n.CreationTime().map(|dt| dt.UniversalTime).unwrap_or(0);
 
         let (aumid, app_name, pkg_family) = n
@@ -624,12 +710,13 @@ fn refresh_into(
     let mut xml_history: HashMap<String, Vec<ParsedToastXml>> = HashMap::new();
     for (_, _, aumid, _, _, _) in &raw_entries {
         if !aumid.is_empty() && !xml_history.contains_key(aumid) {
-            xml_history.insert(aumid.clone(), read_toast_xml_history(aumid, 20));
+            xml_history.insert(aumid.clone(), read_toast_xml_history(aumid));
         }
     }
 
     let mut items = Vec::with_capacity(raw_entries.len());
     let mut web_images = HashMap::new();
+    let mut missing_artwork = Vec::new();
     for (id, created_100ns, aumid, app_name, pkg_family, texts) in raw_entries {
         let parsed = xml_history
             .get_mut(&aumid)
@@ -665,11 +752,13 @@ fn refresh_into(
                 |src: &str| resolve_toast_image(src, &aumid, &pkg_family, &mut web_images);
             let logo = resolve(&p.logo_src);
             let hero = resolve(&p.hero_src);
-            let img = if hero.is_empty() {
-                resolve(&p.inline_src)
-            } else {
-                hero
-            };
+            let inline = resolve(&p.inline_src);
+            let img = if !hero.is_empty() { hero } else { inline };
+            if (!p.logo_src.is_empty() && logo.is_empty())
+                || ((!p.hero_src.is_empty() || !p.inline_src.is_empty()) && img.is_empty())
+            {
+                missing_artwork.push(id);
+            }
             (
                 p.launch,
                 p.activation_type,
@@ -683,6 +772,12 @@ fn refresh_into(
                 p.actions,
             )
         } else {
+            if !aumid.is_empty() {
+                missing_artwork.push(id);
+            }
+            if !retry_ids.is_empty() {
+                continue;
+            }
             (
                 String::new(),
                 "foreground".into(),
@@ -723,6 +818,36 @@ fn refresh_into(
     }
 
     let mut g = shared.lock().unwrap();
+    g.schedule_artwork_retry(&missing_artwork, Instant::now());
+    if !retry_ids.is_empty() {
+        // Late XML can also supply reply actions. Never replace a resolved image with a cache miss.
+        let mut changed = false;
+        for mut item in items {
+            if let Some(old) = g.items.iter_mut().find(|old| old.id == item.id) {
+                if old.aumid != item.aumid
+                    || old.title != item.title
+                    || old.body != item.body
+                    || old.time_hm != item.time_hm
+                {
+                    continue;
+                }
+                if item.logo_path.is_empty() {
+                    item.logo_path.clone_from(&old.logo_path);
+                    item.logo_circle = old.logo_circle;
+                }
+                if item.image_path.is_empty() {
+                    item.image_path.clone_from(&old.image_path);
+                }
+                changed |= *old != item;
+                *old = item;
+            }
+        }
+        drop(g);
+        if changed {
+            let _ = dirty_tx.send(());
+        }
+        return;
+    }
     let changed = !g.access_allowed || g.items != items;
     g.access_allowed = true;
     g.items = items;
@@ -749,7 +874,7 @@ struct ParsedToastXml {
     actions: Vec<NotificationActionItem>,
 }
 
-fn read_toast_xml_history(aumid: &str, max_count: usize) -> Vec<ParsedToastXml> {
+fn read_toast_xml_history(aumid: &str) -> Vec<ParsedToastXml> {
     let Ok(hist_mgr) = ToastNotificationManager::History() else {
         return Vec::new();
     };
@@ -757,7 +882,7 @@ fn read_toast_xml_history(aumid: &str, max_count: usize) -> Vec<ParsedToastXml> 
         return Vec::new();
     };
     let mut out = Vec::new();
-    let total = list.Size().unwrap_or(0).min(max_count as u32);
+    let total = list.Size().unwrap_or(0);
     for i in 0..total {
         let Ok(toast) = list.GetAt(i) else { continue };
         let Ok(xml) = toast.Content().and_then(|c| c.GetXml()) else {
@@ -775,15 +900,18 @@ fn pop_matching_toast(list: &mut Vec<ParsedToastXml>, texts: &[String]) -> Optio
     if let Some(pos) = list.iter().position(|t| t.texts == texts) {
         return Some(list.remove(pos));
     }
-    if let Some(first_t) = texts.first() {
-        if let Some(pos) = list
-            .iter()
-            .position(|t| t.texts.first().map(|s| s == first_t).unwrap_or(false))
-        {
-            return Some(list.remove(pos));
-        }
+    // Only tolerate a missing attribution line. A shared title can belong to a different chat.
+    if texts.is_empty() {
+        return None;
     }
-    None
+    let mut matches = list.iter().enumerate().filter(|(_, t)| {
+        !t.texts.is_empty() && (t.texts.starts_with(texts) || texts.starts_with(&t.texts))
+    });
+    let (pos, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(list.remove(pos))
 }
 
 fn parse_toast_xml(xml: &str) -> ParsedToastXml {
@@ -1004,14 +1132,29 @@ fn resolve_toast_image(
             .map(|(_, r)| r.trim_start_matches('/'))
             .unwrap_or("");
         get_package_install_dir(aumid).map(|root| root.join(percent_decode(rel)))
-    } else if lower.starts_with("ms-appdata:///local/") && !pkg_family.is_empty() {
-        let rel = &trimmed["ms-appdata:///local/".len()..];
-        std::env::var("LOCALAPPDATA").ok().map(|la| {
+    } else if lower.starts_with("ms-appdata:///") && !pkg_family.is_empty() {
+        let Some((kind, rel)) = trimmed["ms-appdata:///".len()..].split_once('/') else {
+            return String::new();
+        };
+        let folder = match kind.to_ascii_lowercase().as_str() {
+            "local" => "LocalState",
+            "temp" => "TempState",
+            "roaming" => "RoamingState",
+            _ => return String::new(),
+        };
+        let rel = PathBuf::from(percent_decode(rel));
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return String::new();
+        }
+        std::env::var_os("LOCALAPPDATA").map(|la| {
             PathBuf::from(la)
                 .join("Packages")
                 .join(pkg_family)
-                .join("LocalState")
-                .join(percent_decode(rel))
+                .join(folder)
+                .join(rel)
         })
     } else if lower.starts_with("http://") || lower.starts_with("https://") {
         return resolve_web_image(trimmed, web_images, lookup_wpnidm_cached_image);
@@ -1020,7 +1163,7 @@ fn resolve_toast_image(
     };
 
     if let Some(p) = candidate {
-        if p.is_absolute() && p.is_file() {
+        if p.is_absolute() && p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return p.to_string_lossy().to_string();
         }
     }
@@ -1116,7 +1259,11 @@ fn lookup_wpnidm_cached_image(url: &str) -> Option<String> {
                 if let Some(u) = reg_read_sz(hentry, "Url") {
                     let clean_u = u.strip_prefix("wpnidm:").unwrap_or(&u);
                     if clean_u == url {
-                        found = reg_read_sz(hentry, "LocalPath");
+                        found = reg_read_sz(hentry, "LocalPath").filter(|path| {
+                            let p = std::path::Path::new(path);
+                            p.is_absolute()
+                                && p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+                        });
                     }
                 }
                 let _ = RegCloseKey(hentry);
@@ -1268,19 +1415,7 @@ fn activate_toast_with_inputs(
         && !launch.is_empty()
         && !launch.to_ascii_lowercase().starts_with("file:")
     {
-        let verb = to_wide("open");
-        let target = to_wide(launch);
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(target.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        return result.0 as usize > 32;
+        return crate::launcher::shell_execute_in_explorer(launch, None, None, "open").is_ok();
     }
 
     // Out-of-process COM INotificationActivationCallback (used by Discord, Telegram, Snipping Tool, Electron, UWP!)
@@ -1406,20 +1541,8 @@ fn show_app_fallback(aumid: &str) -> bool {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    let verb = to_wide("open");
-    let exe = to_wide("explorer.exe");
-    let args = to_wide(&format!("shell:AppsFolder\\{aumid}"));
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(exe.as_ptr()),
-            PCWSTR(args.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    result.0 as usize > 32
+    let args = format!("shell:AppsFolder\\{aumid}");
+    crate::launcher::shell_execute_in_explorer("explorer.exe", Some(&args), None, "open").is_ok()
 }
 
 fn format_winrt_time_hm(universal_100ns: i64) -> String {

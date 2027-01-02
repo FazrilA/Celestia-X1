@@ -9,6 +9,7 @@ mod disks;
 mod everything;
 mod hotkey;
 mod http_client;
+mod internet_usage;
 mod ipc_server;
 mod launcher;
 mod launchpad;
@@ -22,6 +23,7 @@ mod supervisor;
 mod system_providers;
 mod systray;
 mod taskbar;
+mod traffic_etw;
 mod virtual_desktop;
 mod wallpaper_theme;
 mod wallpapers;
@@ -127,13 +129,20 @@ fn acquire_single_instance() -> Result<SingleInstanceGuard> {
 
 #[no_mangle]
 pub extern "C" fn celestia_run_watchdog() -> i32 {
-    watchdog_mode::run_watchdog_from_args();
-    0
+    if watchdog_mode::run_watchdog_from_args() {
+        0
+    } else {
+        1
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn celestia_run_keyhook() -> i32 {
-    hotkey::run_elevated_keyhook();
+    let standalone = env::args().any(|a| a == "--usage-only");
+    if !standalone {
+        std::thread::spawn(hotkey::run_elevated_keyhook);
+    }
+    traffic_etw::helper(standalone);
     0
 }
 
@@ -156,7 +165,72 @@ fn apply_scan<T: PartialEq>(current: &mut Vec<T>, next: Vec<T>) -> bool {
     true
 }
 
+// Only the diagnostic build records lifecycle milestones. No polling or input capture.
+fn lifecycle_mark(stage: &str) {
+    use std::fmt::Write;
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+    if option_env!("CELESTIA_LIFECYCLE_TRACE").is_none() {
+        return;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LOG: Mutex<String> = Mutex::new(String::new());
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    let mut log = LOG.lock().unwrap();
+    if log.len() > 8192 && stage != "exit" {
+        return;
+    }
+    let mut timing = DWM_TIMING_INFO {
+        cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    let late = unsafe { DwmGetCompositionTimingInfo(None, &mut timing) }
+        .ok()
+        .map(|_| timing.cFramesLate);
+    let _ = writeln!(log, "{elapsed} ms  {stage}  dwm_late={late:?}");
+    if stage == "exit" {
+        #[cfg(not(test))]
+        let dir = celestia_protocol::state_dir();
+        #[cfg(test)]
+        let dir = env::temp_dir().join(format!("celestia-lifecycle-{}", std::process::id()));
+        let path = dir.join("lifecycle-test.log");
+        let _ = std::fs::create_dir_all(dir);
+        let append = path.metadata().is_ok_and(|m| m.len() < 65536);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(path)
+        {
+            let _ = std::io::Write::write_all(&mut file, log.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn lifecycle_trace_stays_local_and_bounded() {
+    let dir = env::temp_dir().join(format!("celestia-lifecycle-{}", std::process::id()));
+    let file = dir.join("lifecycle-test.log");
+    lifecycle_mark("start");
+    lifecycle_mark("exit");
+    if option_env!("CELESTIA_LIFECYCLE_TRACE").is_none() {
+        assert!(!file.exists());
+        return;
+    }
+    let trace = std::fs::read_to_string(&file).unwrap();
+    assert!(trace.contains("ms  start  dwm_late="));
+    assert!(trace.contains("ms  exit  dwm_late="));
+    std::fs::write(&file, [0; 65536]).unwrap();
+    lifecycle_mark("exit");
+    assert!(file.metadata().unwrap().len() < 65536);
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 fn run_core_main() -> Result<()> {
+    lifecycle_mark("start");
     let default_log_level = if cfg!(debug_assertions) {
         "info"
     } else {
@@ -223,8 +297,8 @@ fn run_core_main() -> Result<()> {
         initial_cfg.widgets.lyrics.karaoke_max_line_ms,
         async_dirty_tx.clone(),
     );
-    let systray_mgr = SysTrayMonitor::start(async_dirty_tx.clone());
-    running_apps::start_window_event_watcher();
+    let (session_end_tx, session_end_rx) = mpsc::sync_channel(1);
+    running_apps::start_window_event_watcher(session_end_tx);
     let (window_scan_tx, window_scan_rx) =
         running_apps::start_window_scan_worker(running_apps::list_running_windows)?;
     let _ = window_scan_tx.try_send(());
@@ -254,7 +328,6 @@ fn run_core_main() -> Result<()> {
         st.perf = perf_mon.latest();
         st.controls = controls.sample_state(false, conn_mgr.latest());
         st.calendar_events = cal_store.list();
-        st.tray_apps = systray_mgr.list_icons(&st.config.widgets.pinned_tray_apps);
         st.weather = weather_mgr.latest();
         st.crypto = crypto_mgr.latest();
         st.traffic = perf_mon.latest_traffic();
@@ -297,6 +370,7 @@ fn run_core_main() -> Result<()> {
         .filter(|p| p.exists())
         .unwrap_or_else(|| TaskbarGuard::resolve_sibling_exe("celestia-watchdog.exe"));
     let mut taskbar_guard = TaskbarGuard::new(watchdog_exe);
+    lifecycle_mark("providers ready");
 
     if initial_cfg.mode == ShellMode::SoftReplacement {
         if let Err(err) = taskbar_guard.enable_soft_replacement() {
@@ -309,6 +383,9 @@ fn run_core_main() -> Result<()> {
         }
     }
 
+    // Let Explorer handle taskbar state directly before our Shell_TrayWnd proxy exists.
+    lifecycle_mark("taskbar ready");
+    let systray_mgr = SysTrayMonitor::start(async_dirty_tx.clone());
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiToCore>();
     let (cfg_tx, cfg_rx) = mpsc::channel::<(ShellConfig, Option<String>)>();
     let (pal_tx, pal_rx) = mpsc::channel::<WallpaperResult>();
@@ -320,6 +397,7 @@ fn run_core_main() -> Result<()> {
         hk_tx,
     );
     state.lock().unwrap().hotkey_statuses = hotkey_guard.statuses();
+    lifecycle_mark("local shortcuts ready");
 
     let trigger_palette_async =
         |engine: &mut WallpaperThemeEngine,
@@ -347,6 +425,7 @@ fn run_core_main() -> Result<()> {
     ipc.start_accept_loop(Arc::clone(&ipc_running), cmd_tx.clone());
 
     let mut ui_supervisor = UiSupervisor::new(initial_cfg.low_memory_render_loop)?;
+    let reserve_work_area = initial_cfg.bar.enabled && initial_cfg.bar.reserve_work_area;
     drop(initial_cfg);
     if !no_ui {
         let launch_result = if let Some(custom_ui) = custom_ui_path {
@@ -359,7 +438,9 @@ fn run_core_main() -> Result<()> {
         };
         if let Err(err) = launch_result {
             error!("UI launch error: {err}");
-            taskbar_guard.disable_soft_replacement();
+            if let Err(err) = taskbar_guard.disable_soft_replacement() {
+                error!(%err, "Could not restore the taskbar after UI launch failed");
+            }
             let mut st = state.lock().unwrap();
             st.set_mode(ShellMode::SafeCompanion);
             st.watchdog_active = false;
@@ -371,6 +452,12 @@ fn run_core_main() -> Result<()> {
     }
 
     let mut dashboard_open = false;
+    lifecycle_mark("UI launch completed");
+    // The first AppBar placement resets Explorer's work areas on every display.
+    let mut awaiting_bar = (!no_ui
+        && taskbar_guard.is_hidden()
+        && reserve_work_area)
+        .then(std::time::Instant::now);
     let mut dashboard_tab: u32 = 0; // 0=Home, 1=Perf
     let mut popout_open = false;
     let mut popout_section = String::new();
@@ -382,6 +469,18 @@ fn run_core_main() -> Result<()> {
     let mut last_fallback_win_sync = std::time::Instant::now();
     let mut last_tray_sync = std::time::Instant::now();
     let mut last_perf_tick = std::time::Instant::now();
+    // Start independently of widget visibility, Settings and Win-key takeover.
+    if traffic_etw::installed_helper() {
+        perf_mon.usage.apps.start_local();
+        hotkey::request_usage_helper();
+    } else {
+        perf_mon.usage.sync_apps(false);
+    }
+    let mut last_traffic_tick = last_perf_tick;
+    let mut last_usage_update = last_perf_tick;
+    let mut usage_days = 0;
+    let mut usage_refresh = false;
+    let mut last_usage = None;
     let mut last_slow_tick = std::time::Instant::now();
     let mut last_calendar_tick = std::time::Instant::now();
     let mut update_line = Vec::new();
@@ -408,8 +507,13 @@ fn run_core_main() -> Result<()> {
     state.lock().unwrap().autostart_enabled = autostart::is_enabled();
 
     let mut queued_cmd: Option<UiToCore> = None;
+    let mut session_end_ack = None;
 
-    while running.load(Ordering::Relaxed) {
+    'core: while running.load(Ordering::Relaxed) {
+        if let Ok(ack) = session_end_rx.try_recv() {
+            session_end_ack = Some(ack);
+            break;
+        }
         let mut dirty = false;
         let mut force_snapshot = false;
         let controls_visible = popout_open && popout_section == "controls";
@@ -601,17 +705,22 @@ fn run_core_main() -> Result<()> {
         while let Some(cmd) = queued_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
             match cmd {
                 UiToCore::Hello { ui_pid } => {
+                    lifecycle_mark("UI handshake");
                     info!("UI handshake received (UI PID {ui_pid})");
+                    usage_days = 0;
                     force_snapshot = true;
                     dirty = true;
                 }
                 UiToCore::PinShellWindows { hwnds } => {
+                    awaiting_bar = None;
+                    lifecycle_mark("pin windows start");
                     let mut pinned_ok = 0usize;
                     for hwnd in &hwnds {
                         if vd_ctrl.pin_window_to_all_desktops(*hwnd) {
                             pinned_ok += 1;
                         }
                     }
+                    lifecycle_mark("pin windows end");
                     info!(
                         "Pinned {}/{} shell windows across all Windows 11 Virtual Desktops",
                         pinned_ok,
@@ -859,7 +968,9 @@ fn run_core_main() -> Result<()> {
                     dirty = true;
                 }
                 UiToCore::SwitchDesktop { index } => {
-                    vd_ctrl.switch_to_index(index);
+                    let edge = state.lock().unwrap().config.bar.position;
+                    let native = virtual_desktop::use_native_slide(edge, taskbar_guard.is_hidden());
+                    vd_ctrl.switch_to_index(index, native);
                     taskbar_guard.enforce_hidden_if_active();
                     running_apps::mark_windows_dirty();
                     state.lock().unwrap().desktops = vd_ctrl.list_desktops();
@@ -882,7 +993,9 @@ fn run_core_main() -> Result<()> {
                     }
                 }
                 UiToCore::CycleDesktop { delta } => {
-                    vd_ctrl.cycle(delta);
+                    let edge = state.lock().unwrap().config.bar.position;
+                    let native = virtual_desktop::use_native_slide(edge, taskbar_guard.is_hidden());
+                    vd_ctrl.cycle(delta, native);
                     taskbar_guard.enforce_hidden_if_active();
                     running_apps::mark_windows_dirty();
                     state.lock().unwrap().desktops = vd_ctrl.list_desktops();
@@ -1591,13 +1704,45 @@ fn run_core_main() -> Result<()> {
                     dirty = true;
                 }
                 UiToCore::ResetTrafficSession => {
-                    perf_mon.reset_traffic_session();
+                    perf_mon.sample_traffic();
+                    last_traffic_tick = std::time::Instant::now();
+                    if let Err(err) = perf_mon.reset_traffic_session() {
+                        warn!(%err, "Could not reset Network Traffic session");
+                        ipc.broadcast(&CoreToUi::Toast {
+                            level: "error".into(),
+                            message: "Could not save the reset. Network Traffic totals were kept."
+                                .into(),
+                        });
+                    }
                     state.lock().unwrap().traffic = perf_mon.latest_traffic();
                     dirty = true;
                 }
-                UiToCore::SelectLyricsSource { source_id } => {
-                    lyrics_mgr.select_source(&source_id);
+                UiToCore::WatchInternetUsage { days } => {
+                    usage_days = if matches!(days, 7 | 30 | 90) { days } else { 0 };
+                    last_usage = None;
+                    usage_refresh = usage_days != 0;
+                }
+                UiToCore::ClearUsageHistory { request_id } => {
+                    let result = perf_mon.clear_usage_history();
+                    if let Err(err) = &result {
+                        warn!(%err, "Could not clear Internet Usage history");
+                    } else {
+                        last_usage = None;
+                        usage_refresh = true;
+                    }
+                    ipc.broadcast(&CoreToUi::ClearUsageResult {
+                        request_id,
+                        success: result.is_ok(),
+                    });
+                }
+                UiToCore::SelectLyricsSource {
+                    track_key,
+                    source_id,
+                } => {
                     let media_now = { state.lock().unwrap().media.clone() };
+                    if media_now.has_media && state.lock().unwrap().lyrics.track_key == track_key {
+                        lyrics_mgr.select_source(&track_key, &source_id);
+                    }
                     let lyrics_now = lyrics_mgr.resolve(&media_now);
                     state.lock().unwrap().lyrics = lyrics_now;
                     dirty = true;
@@ -1901,7 +2046,9 @@ fn run_core_main() -> Result<()> {
                     dirty = true;
                 }
                 UiToCore::OpenSystemSettings { uri } => {
-                    controls.open_settings_uri(&uri);
+                    if let Err(err) = launcher::shell_launch(&uri, false) {
+                        report_error("Cannot open system settings", err);
+                    }
                 }
                 UiToCore::SearchApps { query } => {
                     if is_file_search_query(&query) {
@@ -1999,9 +2146,6 @@ fn run_core_main() -> Result<()> {
                         }
                     } else if popout_open && popout_section == "disk" {
                         let _ = disk_scan_tx.try_send(());
-                    } else if popout_open && popout_section == "traffic" {
-                        state.lock().unwrap().traffic = perf_mon.sample_traffic();
-                        dirty = true;
                     } else if popout_open && popout_section == "notifs" {
                         notif_mgr.refresh();
                     } else if popout_open && popout_section == "wallpaper" {
@@ -2056,7 +2200,11 @@ fn run_core_main() -> Result<()> {
                 }
                 UiToCore::PowerAction { action } => {
                     if action == "restart" || action == "shutdown" {
-                        taskbar_guard.disable_soft_replacement();
+                        perf_mon.sample_traffic();
+                        perf_mon.flush_traffic();
+                        if let Err(err) = taskbar_guard.disable_soft_replacement() {
+                            error!(%err, "Taskbar recovery failed before the power action");
+                        }
                         controls.execute_power_action(&action);
                         running.store(false, Ordering::SeqCst);
                     } else {
@@ -2080,6 +2228,9 @@ fn run_core_main() -> Result<()> {
                     info!("Quit requested by UI");
                     running.store(false, Ordering::SeqCst);
                 }
+            }
+            if !running.load(Ordering::Relaxed) {
+                break 'core;
             }
         }
 
@@ -2246,7 +2397,17 @@ fn run_core_main() -> Result<()> {
         let fast_interval_ms = if gaming_mode_active { 1500 } else { 500 };
         if last_fast_tick.elapsed() >= Duration::from_millis(fast_interval_ms) {
             last_fast_tick = std::time::Instant::now();
-            taskbar_guard.enforce_hidden_if_active();
+            let bottom_reserved = {
+                let st = state.lock().unwrap();
+                let bar = &st.config.bar;
+                bar.enabled
+                    && bar.reserve_work_area
+                    && bar.position == celestia_protocol::config::BarPosition::Bottom
+            };
+            if awaiting_bar.is_some_and(|start| start.elapsed() >= Duration::from_secs(4)) {
+                awaiting_bar = None;
+            }
+            taskbar_guard.refresh_hidden(bottom_reserved, awaiting_bar.is_none());
 
             let sys = sys_providers.sample_telemetry();
 
@@ -2312,36 +2473,33 @@ fn run_core_main() -> Result<()> {
             }
         }
 
-        // 3b. On-demand 1.5s Perf/Traffic tick (automatically PAUSED while in Gaming Low-Usage Mode!)
-        // Sends a tiny ~300-byte `CoreToUi::PerfUpdate` instead of a 28 KB full `StateSnapshot` so
-        // non-perf shell windows NEVER re-evaluate bindings or repaint on a CPU/RAM tick!
-        if !gaming_mode_active && last_perf_tick.elapsed() >= Duration::from_millis(1500) {
-            let (sys_widget_on, traffic_on) = {
-                let st = state.lock().unwrap();
-                (
-                    widgets_mgr.is_system_widget_enabled(&st.config.widgets),
-                    st.config.widgets.visibility.show_traffic
-                        || (popout_open && popout_section == "traffic"),
-                )
-            };
-            if dashboard_open || controls_visible || sys_widget_on || traffic_on {
-                last_perf_tick = std::time::Instant::now();
-            }
-            if dashboard_open && dashboard_tab == 0 {
-                let apps = list_all_running_audio_apps();
-                dirty |= apply_scan(&mut state.lock().unwrap().running_audio_apps, apps);
-            }
-            let perf_on = (dashboard_open && dashboard_tab == 1) || sys_widget_on;
-            if perf_on || traffic_on {
-                let perf = perf_on.then(|| perf_mon.sample());
-                let traffic = if perf_on {
-                    perf_mon.latest_traffic()
+        let traffic_interval = if gaming_mode_active {
+            60_000
+        } else if (dashboard_open && dashboard_tab == 1)
+            || widgets_mgr.is_system_widget_enabled(&state.lock().unwrap().config.widgets)
+            || state.lock().unwrap().config.widgets.visibility.show_traffic
+            || (popout_open && popout_section == "traffic")
+        {
+            1500
+        } else {
+            15_000
+        };
+        if last_traffic_tick.elapsed() >= Duration::from_millis(traffic_interval) {
+            last_traffic_tick = std::time::Instant::now();
+            let traffic = perf_mon.sample_traffic();
+            perf_mon.usage.sync_apps(gaming_mode_active);
+            let perf_visible = (dashboard_open && dashboard_tab == 1)
+                || widgets_mgr.is_system_widget_enabled(&state.lock().unwrap().config.widgets);
+            let traffic_visible = traffic_interval == 1500;
+            if perf_visible || traffic_visible {
+                let perf = if perf_visible {
+                    perf_mon.sample()
                 } else {
-                    perf_mon.sample_traffic()
+                    perf_mon.latest()
                 };
                 let encoded = {
                     let mut st = state.lock().unwrap();
-                    if let Some(perf) = perf {
+                    if perf_visible {
                         st.perf = perf;
                     }
                     st.traffic = traffic;
@@ -2356,6 +2514,42 @@ fn run_core_main() -> Result<()> {
                 if encoded.is_ok() {
                     ipc.broadcast_raw(&update_line);
                 }
+            }
+        }
+        let usage_interval = if gaming_mode_active { 60 } else { 5 };
+        if usage_days != 0
+            && (usage_refresh || last_usage_update.elapsed() >= Duration::from_secs(usage_interval))
+        {
+            usage_refresh = false;
+            last_usage_update = std::time::Instant::now();
+            let buckets = perf_mon.usage.buckets(usage_days);
+            let connection = internet_usage::default_connection();
+            let storage_error = perf_mon.usage.storage_error;
+            let apps = (last_usage.is_none() || perf_mon.usage.apps.changed)
+                .then(|| perf_mon.usage.app_rows(usage_days));
+            let app_status = perf_mon.usage.apps.status;
+            let current = (buckets, connection, storage_error, app_status);
+            if apps.is_some() || last_usage.as_ref() != Some(&current) {
+                ipc.broadcast(&CoreToUi::InternetUsage {
+                    days: usage_days,
+                    buckets: current.0.clone(),
+                    connection: current.1.clone(),
+                    storage_error,
+                    apps,
+                    app_status: app_status.into(),
+                });
+                perf_mon.usage.apps.changed = false;
+                last_usage = Some(current);
+            }
+        }
+        if !gaming_mode_active
+            && (dashboard_open || controls_visible)
+            && last_perf_tick.elapsed() >= Duration::from_millis(1500)
+        {
+            last_perf_tick = std::time::Instant::now();
+            if dashboard_open && dashboard_tab == 0 {
+                let apps = list_all_running_audio_apps();
+                dirty |= apply_scan(&mut state.lock().unwrap().running_audio_apps, apps);
             }
             if controls_visible {
                 state.lock().unwrap().controls = controls.sample_state(true, conn_mgr.latest());
@@ -2434,17 +2628,41 @@ fn run_core_main() -> Result<()> {
     }
 
     info!("Shutting down {APP_NAME} cleanly...");
-    audio_viz.set_enabled(false);
+    lifecycle_mark(if restart_requested {
+        "restart"
+    } else {
+        "shutdown"
+    });
+    drop(hotkey_guard);
+    // Explorer may show the taskbar during ABM_REMOVE. Let it stay visible during Qt cleanup.
+    taskbar_guard.stop_winevent_guard();
+    // Retire the proxy before the UI releases its AppBar and Explorer restores the taskbar.
+    drop(systray_mgr);
+    lifecycle_mark("tray closed");
     ipc.broadcast(&CoreToUi::Shutdown);
-    std::thread::sleep(Duration::from_millis(120));
+    perf_mon.sample_traffic();
+    perf_mon
+        .usage
+        .finish_apps(restart_requested && session_end_ack.is_none());
+    perf_mon.flush_traffic();
+    let ending_windows_session = session_end_ack.or_else(|| session_end_rx.try_recv().ok());
+    lifecycle_mark("traffic saved");
+    audio_viz.set_enabled(false);
+    ui_supervisor.finish_shutdown();
+    lifecycle_mark("UI stopped");
     ipc_running.store(false, Ordering::SeqCst);
-    ui_supervisor.terminate_ui();
-    taskbar_guard.disable_soft_replacement();
+    let taskbar_restored = taskbar_guard.disable_soft_replacement();
+    taskbar::finish_work_area_notifications();
     unsafe {
         let _ = CloseHandle(shutdown_event);
     }
+    if let Some(ack) = &ending_windows_session {
+        let _ = ack.try_send(());
+    }
+    taskbar_restored?;
+    lifecycle_mark("exit");
     drop(_instance_guard);
-    if restart_requested {
+    if restart_requested && ending_windows_session.is_none() {
         if let Ok(exe_path) = env::current_exe() {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -2473,12 +2691,14 @@ fn apply_mode(
 ) {
     match target_mode {
         ShellMode::SafeCompanion => {
-            taskbar_guard.disable_soft_replacement();
+            let restored = taskbar_guard.disable_soft_replacement();
             let mut st = state.lock().unwrap();
             st.set_mode(ShellMode::SafeCompanion);
             ipc.broadcast(&CoreToUi::Toast {
-                level: "info".into(),
-                message: "Mode 1 (Safe Companion): Taskbar Windows aktif".into(),
+                level: if restored.is_ok() { "info" } else { "error" }.into(),
+                message: restored
+                    .map(|_| "Mode 1 (Safe Companion): Taskbar Windows aktif".into())
+                    .unwrap_or_else(|err| err.to_string()),
             });
         }
         ShellMode::SoftReplacement => match taskbar_guard.enable_soft_replacement() {

@@ -10,12 +10,13 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use tracing::{info, warn};
-use windows::core::{w, Interface, GUID, PCWSTR, PWSTR};
+use windows::core::{w, Interface, BSTR, GUID, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+    CoAllowSetForegroundWindow, CoCreateInstance, CoTaskMemFree, IDispatch, IPersistFile,
+    IServiceProvider, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, STGM_READ,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -25,10 +26,11 @@ use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, DoEnvironmentSubstW, FOLDERID_AppsFolder, FOLDERID_CommonPrograms,
-    FOLDERID_CommonStartMenu, FOLDERID_Programs, FOLDERID_StartMenu, IEnumShellItems, IShellItem,
-    IShellItem2, IShellLinkW, SHGetKnownFolderItem, SHGetKnownFolderPath,
-    SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW, ShellLink, KF_FLAG_DEFAULT,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_NORMALDISPLAY,
+    FOLDERID_CommonStartMenu, FOLDERID_Programs, FOLDERID_StartMenu, IEnumShellItems,
+    IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellItem, IShellItem2, IShellLinkW,
+    IShellWindows, SHGetKnownFolderItem, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
+    SHParseDisplayName, SID_STopLevelBrowser, ShellLink, ShellWindows, KF_FLAG_DEFAULT,
+    SIGDN_NORMALDISPLAY, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -475,30 +477,59 @@ pub(crate) fn launch_target(raw: &str) -> Result<(String, Option<&str>)> {
 
 pub(crate) fn shell_launch(raw: &str, admin: bool) -> Result<()> {
     let (file, args) = launch_target(raw)?;
-    let target = to_wide(&file);
-    let parameters = args.map(to_wide);
     // Leave links intact so Windows applies their arguments, Start In, show state and activation.
     let path = Path::new(&file);
     let directory = if path.is_absolute() && file.to_ascii_lowercase().ends_with(".exe") {
-        path.parent().and_then(Path::to_str).map(to_wide)
+        path.parent().and_then(Path::to_str)
     } else {
         None
     };
-    let mut execute = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: if admin { w!("runas") } else { PCWSTR::null() },
-        lpFile: PCWSTR(target.as_ptr()),
-        lpParameters: parameters
-            .as_ref()
-            .map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
-        lpDirectory: directory
-            .as_ref()
-            .map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    unsafe { ShellExecuteExW(&mut execute)? };
+    shell_execute_in_explorer(&file, args, directory, if admin { "runas" } else { "" })
+}
+
+pub(crate) fn shell_execute_in_explorer(
+    file: &str,
+    args: Option<&str>,
+    directory: Option<&str>,
+    verb: &str,
+) -> Result<()> {
+    ensure!(
+        !file.contains(['\0', '\r', '\n']),
+        "Invalid Explorer launch target"
+    );
+    // The desktop's automation object executes inside Explorer, outside Celestia's process tree.
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
+            .context("Cannot connect to Explorer's ShellWindows service")?;
+        let desktop = windows
+            .FindWindowSW(
+                &VARIANT::default(),
+                &VARIANT::default(),
+                SWC_DESKTOP,
+                &mut 0,
+                SWFO_NEEDDISPATCH,
+            )
+            .context("Cannot find the Explorer desktop")?;
+        let browser: IShellBrowser = desktop
+            .cast::<IServiceProvider>()?
+            .QueryService(&SID_STopLevelBrowser)
+            .context("Cannot access the Explorer desktop browser")?;
+        let folder: IShellFolderViewDual = browser
+            .QueryActiveShellView()?
+            .GetItemObject::<IDispatch>(SVGIO_BACKGROUND)?
+            .cast()?;
+        let shell: IShellDispatch2 = folder.Application()?.cast()?;
+        let _ = CoAllowSetForegroundWindow(&shell, None);
+        shell
+            .ShellExecute(
+                &BSTR::from(file),
+                &VARIANT::from(args.unwrap_or_default()),
+                &VARIANT::from(directory.unwrap_or_default()),
+                &VARIANT::from(verb),
+                &VARIANT::from(SW_SHOWNORMAL.0),
+            )
+            .context("Explorer could not execute the launch target")?;
+    }
     Ok(())
 }
 

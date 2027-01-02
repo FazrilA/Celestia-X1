@@ -58,14 +58,48 @@ struct HookRuntime {
     win_key_action: Mutex<String>,
     move_hotkeys: Mutex<Vec<(u32, u32, String)>>,
     fallback_key_down: AtomicU32,
-    fallback_win_keys: AtomicU32,
+    win_gesture: Mutex<WinGesture>,
+    takeover_keys_down: AtomicU32,
     fallback_modifiers: AtomicU32,
     fallback_win_combo: AtomicBool,
     win_takeover_enabled: AtomicBool,
     disable_in_games: AtomicBool,
     fullscreen_game_active: AtomicBool,
-    win_down: AtomicBool,
-    win_combo_used: AtomicBool,
+}
+
+impl HookRuntime {
+    fn reset_keys(&self) {
+        *self.win_gesture.lock().unwrap() = WinGesture::default();
+        self.takeover_keys_down.store(0, Ordering::Relaxed);
+        self.fallback_key_down.store(0, Ordering::Relaxed);
+        self.fallback_modifiers.store(0, Ordering::Relaxed);
+        self.fallback_win_combo.store(false, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct WinGesture {
+    held: u8,
+    tap: bool,
+}
+
+impl WinGesture {
+    fn update(&mut self, win: u8, down: bool, eligible: bool) -> bool {
+        if down {
+            if win != 0 && self.held == 0 {
+                self.tap = eligible;
+            } else if win == 0 || self.held & win == 0 || !eligible {
+                self.tap = false;
+            }
+            self.held |= win;
+            return false;
+        }
+        if win == 0 || self.held & win == 0 {
+            return false;
+        }
+        self.held &= !win;
+        self.held == 0 && std::mem::take(&mut self.tap) && eligible
+    }
 }
 
 static HOOK_RT: OnceLock<HookRuntime> = OnceLock::new();
@@ -76,14 +110,13 @@ fn hook_rt() -> &'static HookRuntime {
         win_key_action: Mutex::new("home".into()),
         move_hotkeys: Mutex::new(Vec::new()),
         fallback_key_down: AtomicU32::new(0),
-        fallback_win_keys: AtomicU32::new(0),
+        win_gesture: Mutex::default(),
+        takeover_keys_down: AtomicU32::new(0),
         fallback_modifiers: AtomicU32::new(0),
         fallback_win_combo: AtomicBool::new(false),
         win_takeover_enabled: AtomicBool::new(false),
         disable_in_games: AtomicBool::new(true),
         fullscreen_game_active: AtomicBool::new(false),
-        win_down: AtomicBool::new(false),
-        win_combo_used: AtomicBool::new(false),
     })
 }
 
@@ -227,9 +260,6 @@ fn ensure_helper_servers(on_trigger: Sender<String>) {
                 }
                 HELPER_CONNECTED.store(false, Ordering::SeqCst);
                 HELPER_SPAWNED.store(false, Ordering::SeqCst);
-                hook_rt()
-                    .win_takeover_enabled
-                    .store(false, Ordering::SeqCst);
                 unsafe {
                     let _ = DisconnectNamedPipe(handle);
                     let _ = CloseHandle(handle);
@@ -287,6 +317,17 @@ fn ensure_helper_servers(on_trigger: Sender<String>) {
     });
 }
 
+pub(crate) fn request_usage_helper() {
+    // The takeover startup already requests the same task. Usage never invokes runas.
+    if !HELPER_SPAWNED.load(Ordering::SeqCst) && !HELPER_CONNECTED.load(Ordering::SeqCst) {
+        thread::spawn(|| {
+            if !start_scheduled_keyhook() {
+                warn!("Scheduled usage helper unavailable");
+            }
+        });
+    }
+}
+
 fn start_scheduled_keyhook() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -309,8 +350,7 @@ fn spawn_keyhook_helper() {
     };
     thread::spawn(move || {
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        // At logon the Task Scheduler helper starts alongside the shell; give it a moment to
-        // connect before triggering the task again.
+        // A helper may still be reconnecting after Restart Shell.
         for _ in 0..5 {
             if HELPER_CONNECTED.load(Ordering::SeqCst) {
                 break;
@@ -327,7 +367,11 @@ fn spawn_keyhook_helper() {
                 }
             }
         }
-        if !HELPER_CONNECTED.load(Ordering::SeqCst) {
+        if !HELPER_CONNECTED.load(Ordering::SeqCst) && crate::traffic_etw::installed_helper() {
+            // A disabled or broken task should leave local shortcuts active without another UAC.
+            HELPER_SPAWNED.store(false, Ordering::SeqCst);
+            warn!("Registered helper unavailable, keeping local shortcuts");
+        } else if !HELPER_CONNECTED.load(Ordering::SeqCst) {
             let file = to_wide(&exe.to_string_lossy());
             let params = to_wide("--keyhook");
             let mut info = SHELLEXECUTEINFOW {
@@ -356,7 +400,7 @@ fn spawn_keyhook_helper() {
     });
 }
 
-fn run_elevated_keyhook_session() {
+fn connect_keyhook_pipes() -> Option<(HANDLE, HANDLE)> {
     let action_name = to_wide(KEYHOOK_ACTION_PIPE);
     let config_name = to_wide(KEYHOOK_CONFIG_PIPE);
     let mut action_pipe: Option<HANDLE> = None;
@@ -395,7 +439,8 @@ fn run_elevated_keyhook_session() {
         if action_pipe.is_some() && config_pipe.is_some() {
             break;
         }
-        thread::sleep(Duration::from_millis(100));
+        // Usage-only sessions have no keyboard server until takeover is enabled.
+        thread::sleep(Duration::from_millis(500));
     }
     let (Some(action_pipe), Some(config_pipe)) = (action_pipe, config_pipe) else {
         unsafe {
@@ -406,23 +451,22 @@ fn run_elevated_keyhook_session() {
                 let _ = CloseHandle(h);
             }
         }
-        return;
+        return None;
     };
+    Some((action_pipe, config_pipe))
+}
 
+fn run_elevated_keyhook_session(action_pipe: HANDLE, config_pipe: HANDLE) {
     let rt = hook_rt();
     rt.win_takeover_enabled.store(false, Ordering::SeqCst);
     rt.disable_in_games.store(true, Ordering::SeqCst);
     rt.fullscreen_game_active.store(false, Ordering::SeqCst);
     rt.move_hotkeys.lock().unwrap().clear();
-    rt.fallback_key_down.store(0, Ordering::SeqCst);
-    rt.fallback_win_keys.store(0, Ordering::SeqCst);
-    rt.fallback_modifiers.store(0, Ordering::SeqCst);
-    rt.fallback_win_combo.store(false, Ordering::SeqCst);
     let (act_tx, act_rx) = mpsc::channel::<String>();
     *rt.tx.lock().unwrap() = Some(act_tx);
 
     let action_raw = action_pipe.0 as usize;
-    let writer = thread::spawn(move || {
+    thread::spawn(move || {
         while let Ok(action) = act_rx.recv() {
             let mut line = action;
             line.push('\n');
@@ -436,12 +480,15 @@ fn run_elevated_keyhook_session() {
                 )
             };
         }
+        unsafe {
+            let _ = CloseHandle(HANDLE(action_raw as *mut _));
+        }
     });
 
     let mut helper_ready = false;
     let mut acc = Vec::new();
     let mut chunk = [0u8; 512];
-    loop {
+    'session: loop {
         let mut nread = 0u32;
         let ok = unsafe { ReadFile(config_pipe, Some(&mut chunk[..]), Some(&mut nread), None) };
         if ok.is_err() || nread == 0 {
@@ -455,7 +502,7 @@ fn run_elevated_keyhook_session() {
                 continue;
             };
             if v.get("quit").and_then(|x| x.as_bool()).unwrap_or(false) {
-                return;
+                break 'session;
             }
             if let Some(act) = v.get("action").and_then(|x| x.as_str()) {
                 *rt.win_key_action.lock().unwrap() = act.to_string();
@@ -481,10 +528,6 @@ fn run_elevated_keyhook_session() {
                         Some((modifiers, vk, action.to_owned()))
                     })
                     .collect();
-                rt.fallback_key_down.store(0, Ordering::SeqCst);
-                rt.fallback_win_keys.store(0, Ordering::SeqCst);
-                rt.fallback_modifiers.store(0, Ordering::SeqCst);
-                rt.fallback_win_combo.store(false, Ordering::SeqCst);
             }
             if !helper_ready {
                 if let Some(tx) = rt.tx.lock().unwrap().as_ref() {
@@ -496,20 +539,17 @@ fn run_elevated_keyhook_session() {
     }
     rt.win_takeover_enabled.store(false, Ordering::SeqCst);
     rt.move_hotkeys.lock().unwrap().clear();
-    rt.fallback_key_down.store(0, Ordering::SeqCst);
-    rt.fallback_modifiers.store(0, Ordering::SeqCst);
-    rt.fallback_win_combo.store(false, Ordering::SeqCst);
     *rt.tx.lock().unwrap() = None;
-    drop(writer);
-    unsafe {
-        let _ = CloseHandle(action_pipe);
-        let _ = CloseHandle(config_pipe);
-    }
 }
 
 pub fn run_elevated_keyhook() {
     HELPER_IS_HELPER.store(true, Ordering::SeqCst);
     loop {
+        // The scheduled helper can outlive Core. Leave the input chain alone while disconnected.
+        let Some((action_pipe, config_pipe)) = connect_keyhook_pipes() else {
+            continue;
+        };
+        hook_rt().reset_keys();
         let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
         let hook_thread = thread::spawn(move || unsafe {
             let hook =
@@ -529,19 +569,25 @@ pub fn run_elevated_keyhook() {
             let _ = UnhookWindowsHookEx(hook);
         });
 
-        match ready_rx.recv() {
+        let retry = match ready_rx.recv() {
             Ok(Some(thread_id)) => {
-                // The action pipe also tells Core that the helper is ready, so only connect after
-                // Windows has confirmed that this process owns a live low-level hook.
-                run_elevated_keyhook_session();
+                // Only acknowledge readiness after installing the hook and applying config.
+                run_elevated_keyhook_session(action_pipe, config_pipe);
                 unsafe {
                     let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
                 }
+                Duration::from_millis(400)
             }
-            Ok(None) | Err(_) => thread::sleep(Duration::from_secs(5)),
+            Ok(None) | Err(_) => unsafe {
+                let _ = CloseHandle(action_pipe);
+                Duration::from_secs(5)
+            },
+        };
+        unsafe {
+            let _ = CloseHandle(config_pipe);
         }
         let _ = hook_thread.join();
-        thread::sleep(Duration::from_millis(400));
+        thread::sleep(retry);
     }
 }
 
@@ -575,6 +621,8 @@ unsafe fn inject_win_mask_key() {
 
 pub struct HotkeyGuard {
     thread_id: Option<u32>,
+    move_hook_active: bool,
+    settings: Option<(HotkeysConfig, bool)>,
     statuses: Arc<Mutex<Vec<HotkeyStatusItem>>>,
     on_trigger: Sender<String>,
 }
@@ -588,6 +636,8 @@ impl HotkeyGuard {
         let statuses = Arc::new(Mutex::new(Vec::new()));
         let mut guard = Self {
             thread_id: None,
+            move_hook_active: false,
+            settings: None,
             statuses,
             on_trigger,
         };
@@ -609,13 +659,54 @@ impl HotkeyGuard {
         self.statuses.lock().unwrap().clone()
     }
 
+    fn can_reuse_move_hook(&self, cfg: &HotkeysConfig) -> bool {
+        self.move_hook_active
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|(applied, _)| applied == cfg)
+    }
+
+    fn takeover_status() -> HotkeyStatusItem {
+        HotkeyStatusItem {
+            action: "win_takeover".into(),
+            shortcut: "Win / Win+A / Win+B / Win+N / Win+S".into(),
+            active: true,
+            note: "Active (Mode 2)".into(),
+        }
+    }
+
+    fn update_settings(&mut self, cfg: &HotkeysConfig, enable_win_hook: bool) -> Option<bool> {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|(applied, enabled)| applied == cfg && *enabled == enable_win_hook)
+        {
+            return None;
+        }
+        let already_enabled = self
+            .settings
+            .replace((cfg.clone(), enable_win_hook))
+            .is_some_and(|(_, enabled)| enabled);
+        Some(enable_win_hook && !already_enabled)
+    }
+
     pub fn reload(&mut self, cfg: HotkeysConfig, is_replacement_mode: bool) {
-        // Stop previous hotkey thread cleanly
-        if let Some(tid) = self.thread_id.take() {
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        let enable_win_hook =
+            cfg.enabled && cfg.win_key_takeover_in_replacement && is_replacement_mode;
+        let reuse = self.can_reuse_move_hook(&cfg);
+        let Some(request_helper) = self.update_settings(&cfg, enable_win_hook) else {
+            return;
+        };
+
+        if !reuse {
+            self.move_hook_active = false;
+            if let Some(tid) = self.thread_id.take() {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(35));
             }
-            std::thread::sleep(std::time::Duration::from_millis(35));
         }
 
         let rt = hook_rt();
@@ -626,25 +717,30 @@ impl HotkeyGuard {
             _ => "home",
         };
         *rt.win_key_action.lock().unwrap() = target_action.to_string();
-        let enable_win_hook =
-            cfg.enabled && cfg.win_key_takeover_in_replacement && is_replacement_mode;
         rt.win_takeover_enabled
             .store(enable_win_hook, Ordering::SeqCst);
         rt.disable_in_games
             .store(cfg.disable_in_games, Ordering::SeqCst);
-        rt.win_down.store(false, Ordering::SeqCst);
-        rt.win_combo_used.store(false, Ordering::SeqCst);
-        rt.fallback_key_down.store(0, Ordering::SeqCst);
-        rt.fallback_win_keys.store(0, Ordering::SeqCst);
-        rt.fallback_modifiers.store(0, Ordering::SeqCst);
-        rt.fallback_win_combo.store(false, Ordering::SeqCst);
-        rt.move_hotkeys.lock().unwrap().clear();
+        rt.reset_keys();
+        if !reuse {
+            rt.move_hotkeys.lock().unwrap().clear();
+        }
 
-        if enable_win_hook && !is_process_elevated() {
+        // Only enabling takeover may ask for consent. A declined helper leaves the local hook active.
+        if request_helper && !is_process_elevated() {
             ensure_helper_servers(self.on_trigger.clone());
             spawn_keyhook_helper();
         }
         send_helper_config();
+
+        if reuse {
+            let mut statuses = self.statuses.lock().unwrap();
+            statuses.retain(|item| item.action != "win_takeover");
+            if enable_win_hook {
+                statuses.push(Self::takeover_status());
+            }
+            return;
+        }
 
         if !cfg.enabled {
             *self.statuses.lock().unwrap() = vec![HotkeyStatusItem {
@@ -656,7 +752,7 @@ impl HotkeyGuard {
             return;
         }
 
-        let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
         let on_trigger = self.on_trigger.clone();
         let statuses_arc = Arc::clone(&self.statuses);
 
@@ -762,12 +858,7 @@ impl HotkeyGuard {
                         ll_hook = Some(h);
                         if enable_win_hook {
                             info!("Mode-2 Win-Key Takeover hook enabled (Win+A / Win+B / Win+N / Win+S / Win)");
-                            results.push(HotkeyStatusItem {
-                                action: "win_takeover".into(),
-                                shortcut: "Win / Win+A / Win+B / Win+N / Win+S".into(),
-                                active: true,
-                                note: "Active (Mode 2)".into(),
-                            });
+                            results.push(Self::takeover_status());
                         }
                         for status in &mut results {
                             if hook_move_hotkeys
@@ -794,7 +885,7 @@ impl HotkeyGuard {
             }
 
             *statuses_arc.lock().unwrap() = results;
-            let _ = tid_tx.send(tid);
+            let _ = tid_tx.send((tid, ll_hook.is_some() && !hook_move_hotkeys.is_empty()));
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -815,9 +906,10 @@ impl HotkeyGuard {
             }
         });
 
-        self.thread_id = tid_rx
-            .recv_timeout(std::time::Duration::from_millis(500))
-            .ok();
+        if let Ok((tid, active)) = tid_rx.recv_timeout(Duration::from_millis(500)) {
+            self.thread_id = Some(tid);
+            self.move_hook_active = active;
+        }
     }
 }
 
@@ -846,140 +938,95 @@ unsafe extern "system" fn win_takeover_hook_proc(
     let rt = hook_rt();
     let vk = kb.vkCode;
     let msg = wparam.0 as u32;
-    let is_win = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
     let is_key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let is_key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-    if is_win {
-        let win_bit = if vk == VK_LWIN.0 as u32 { 1 } else { 2 };
-        if is_key_down {
-            rt.fallback_win_keys.fetch_or(win_bit, Ordering::Relaxed);
-        } else if is_key_up {
-            rt.fallback_win_keys.fetch_and(!win_bit, Ordering::Relaxed);
-        }
+    if !is_key_down && !is_key_up {
+        return CallNextHookEx(None, code, wparam, lparam);
     }
-    if is_key_down || is_key_up {
-        update_hook_modifier_state(
-            &rt.fallback_modifiers,
-            normalize_hook_modifier(vk, kb.scanCode, kb.flags.0 & LLKHF_EXTENDED.0 != 0),
-            is_key_down,
-        );
-    }
-    let use_local_move_hook =
+    let win = match vk {
+        key if key == VK_LWIN.0 as u32 => 1,
+        key if key == VK_RWIN.0 as u32 => 2,
+        _ => 0,
+    };
+    update_hook_modifier_state(
+        &rt.fallback_modifiers,
+        normalize_hook_modifier(vk, kb.scanCode, kb.flags.0 & LLKHF_EXTENDED.0 != 0),
+        is_key_down,
+    );
+    let modifiers = hook_modifier_mask(rt.fallback_modifiers.load(Ordering::Relaxed));
+    let owns_hook =
         !HELPER_CONNECTED.load(Ordering::Relaxed) || HELPER_IS_HELPER.load(Ordering::Relaxed);
-    if use_local_move_hook {
-        if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-            if rt.fallback_key_down.load(Ordering::Relaxed) == vk && vk != 0 {
-                rt.fallback_key_down.store(0, Ordering::Relaxed);
-                return LRESULT(1);
-            }
-        } else if !(rt.disable_in_games.load(Ordering::Relaxed)
-            && rt.fullscreen_game_active.load(Ordering::Relaxed))
-            && is_key_down
-            && rt.fallback_win_keys.load(Ordering::Relaxed) != 0
-        {
-            let modifiers =
-                hook_modifier_mask(rt.fallback_modifiers.load(Ordering::Relaxed)) | MOD_WIN.0;
-            let action = {
-                let shortcuts = rt.move_hotkeys.lock().unwrap();
-                move_hook_action(&shortcuts, modifiers, vk).map(str::to_owned)
-            };
-            if let Some(action) = action {
-                info!(
-                    "Workspace move shortcut captured: action={action}, vk={vk:#x}, modifiers={modifiers:#x}, helper={}",
-                    HELPER_IS_HELPER.load(Ordering::Relaxed)
-                );
-                match rt.fallback_key_down.compare_exchange(
-                    0,
-                    vk,
-                    Ordering::SeqCst,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        if modifiers & MOD_WIN.0 != 0 {
-                            rt.fallback_win_combo.store(true, Ordering::Relaxed);
-                            rt.win_combo_used.store(true, Ordering::Relaxed);
-                        }
-                        let _ = AllowSetForegroundWindow(ASFW_ANY);
-                        if let Some(tx) = rt.tx.lock().unwrap().as_ref() {
-                            let _ = tx.send(action);
-                        }
-                    }
-                    Err(current) if current == vk => {}
-                    Err(_) => return CallNextHookEx(None, code, wparam, lparam),
-                }
-                return LRESULT(1);
-            }
-        }
-    }
-    if is_win && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
-        if rt.fallback_win_combo.swap(false, Ordering::SeqCst) {
+    let can_capture = owns_hook
+        && !(rt.disable_in_games.load(Ordering::Relaxed)
+            && rt.fullscreen_game_active.load(Ordering::Relaxed));
+    let takeover = can_capture && rt.win_takeover_enabled.load(Ordering::Relaxed);
+    let (tap, win_held) = {
+        let mut gesture = rt.win_gesture.lock().unwrap();
+        let tap = gesture.update(win, is_key_down, takeover && modifiers == 0);
+        (tap, gesture.held != 0)
+    };
+    if win != 0 {
+        if (is_key_up && !win_held && rt.fallback_win_combo.swap(false, Ordering::Relaxed)) || tap {
             inject_win_mask_key();
         }
-    }
-    if HELPER_CONNECTED.load(Ordering::Relaxed) && !HELPER_IS_HELPER.load(Ordering::Relaxed) {
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-    if !rt.win_takeover_enabled.load(Ordering::Relaxed) {
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-    // Safe gaming policy: never intercept keys while in a fullscreen game if disable_in_games is ON!
-    if rt.disable_in_games.load(Ordering::Relaxed)
-        && rt.fullscreen_game_active.load(Ordering::Relaxed)
-    {
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-
-    if is_win {
-        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            if !rt.win_down.swap(true, Ordering::SeqCst) {
-                rt.win_combo_used.store(false, Ordering::SeqCst);
-            }
-        } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-            let was_down = rt.win_down.swap(false, Ordering::SeqCst);
-            let combo = rt.win_combo_used.load(Ordering::SeqCst);
-            if was_down && !combo {
-                // Inject mask key BEFORE passing WM_KEYUP through so Start Menu never opens
-                // AND Windows cleanly releases VK_LWIN/VK_RWIN (NEVER stuck down!).
-                inject_win_mask_key();
-                let action = rt.win_key_action.lock().unwrap().clone();
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                if let Some(tx) = rt.tx.lock().unwrap().as_ref() {
-                    let _ = tx.send(action);
-                }
+        if tap {
+            let action = rt.win_key_action.lock().unwrap().clone();
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if let Some(tx) = rt.tx.lock().unwrap().as_ref() {
+                let _ = tx.send(action);
             }
         }
-        // ALWAYS forward Win keydown/keyup so Windows kernel modifier state stays 100% consistent!
+        // Forward both Win events so the OS always releases the modifier.
         return CallNextHookEx(None, code, wparam, lparam);
     }
-
-    let win_held =
-        rt.win_down.load(Ordering::Relaxed) || rt.fallback_win_keys.load(Ordering::Relaxed) != 0;
-
-    if win_held && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
-        rt.win_combo_used.store(true, Ordering::SeqCst);
-        // Never hijack combos when Shift / Ctrl / Alt are held!
-        // Preserves Win+Shift+S (Snipping Tool), Win+Ctrl+D/Left/Right (Virtual Desktops), etc.
-        let modifiers = hook_modifier_mask(rt.fallback_modifiers.load(Ordering::Relaxed));
-        let shift_held = modifiers & MOD_SHIFT.0 != 0;
-        let ctrl_held = modifiers & MOD_CONTROL.0 != 0;
-        let alt_held = modifiers & MOD_ALT.0 != 0;
-        if !shift_held && !ctrl_held && !alt_held {
-            let mapped: Option<&str> = match vk {
-                0x41 => Some("controls"),          // Win+A -> Control Center
-                0x42 => Some("tray"),              // Win+B -> System Tray
-                0x4E => Some("notifs"),            // Win+N -> Notification Center
-                0x53 => Some("launcher_takeover"), // Win+S -> App Launcher
-                _ => None,
-            };
-            if let Some(act) = mapped {
-                // Inject mask key so releasing Win afterwards won't trigger Start Menu!
-                inject_win_mask_key();
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                if let Some(tx) = rt.tx.lock().unwrap().as_ref() {
-                    let _ = tx.send(act.to_string());
-                }
+    if vk != 0 && rt.fallback_key_down.load(Ordering::Relaxed) == vk {
+        if is_key_up {
+            rt.fallback_key_down.store(0, Ordering::Relaxed);
+        }
+        return LRESULT(1);
+    }
+    if can_capture && win_held && is_key_down && rt.fallback_key_down.load(Ordering::Relaxed) == 0 {
+        let modifiers = modifiers | MOD_WIN.0;
+        let action = {
+            let shortcuts = rt.move_hotkeys.lock().unwrap();
+            move_hook_action(&shortcuts, modifiers, vk).map(str::to_owned)
+        };
+        if let Some(action) = action {
+            info!(
+                "Workspace move shortcut captured: action={action}, vk={vk:#x}, modifiers={modifiers:#x}, helper={}",
+                HELPER_IS_HELPER.load(Ordering::Relaxed)
+            );
+            rt.fallback_key_down.store(vk, Ordering::Relaxed);
+            rt.fallback_win_combo.store(true, Ordering::Relaxed);
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if let Some(tx) = rt.tx.lock().unwrap().as_ref() {
+                let _ = tx.send(action);
+            }
+            return LRESULT(1);
+        }
+    }
+    let mapped = match vk {
+        0x41 => Some((1, "controls")),
+        0x42 => Some((2, "tray")),
+        0x4E => Some((4, "notifs")),
+        0x53 => Some((8, "launcher_takeover")),
+        _ => None,
+    };
+    if let Some((bit, action)) = mapped {
+        if is_key_up {
+            if rt.takeover_keys_down.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
                 return LRESULT(1);
             }
+        } else if rt.takeover_keys_down.load(Ordering::Relaxed) & bit != 0 {
+            return LRESULT(1);
+        } else if takeover && win_held && modifiers == 0 {
+            rt.takeover_keys_down.fetch_or(bit, Ordering::Relaxed);
+            inject_win_mask_key();
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if let Some(tx) = rt.tx.lock().unwrap().as_ref() {
+                let _ = tx.send(action.to_owned());
+            }
+            return LRESULT(1);
         }
     }
 
@@ -1124,7 +1171,7 @@ mod tests {
     use super::{
         hook_modifier_mask, is_keyhook_ready_action, move_hook_action,
         move_hotkey_uses_keyboard_hook, move_window_target_index, normalize_hook_modifier,
-        parse_shortcut, update_hook_modifier_state,
+        parse_shortcut, update_hook_modifier_state, WinGesture,
     };
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
@@ -1147,6 +1194,61 @@ mod tests {
             true
         });
         assert_eq!(received, [super::helper_config_line(), "latest".into()]);
+    }
+
+    fn config_reload_only_requests_elevation_when_enabling_win_takeover() {
+        let (on_trigger, _) = std::sync::mpsc::channel();
+        let mut guard = super::HotkeyGuard {
+            thread_id: None,
+            move_hook_active: false,
+            settings: None,
+            statuses: Default::default(),
+            on_trigger,
+        };
+        let mut cfg = super::HotkeysConfig::default();
+        assert_eq!(guard.update_settings(&cfg, false), Some(false));
+        assert!(!guard.can_reuse_move_hook(&cfg));
+        guard.move_hook_active = true;
+        assert!(guard.can_reuse_move_hook(&cfg));
+        assert_eq!(guard.update_settings(&cfg, true), Some(true));
+        assert_eq!(guard.update_settings(&cfg, true), None);
+        cfg.launcher.push_str("+Alt");
+        assert!(!guard.can_reuse_move_hook(&cfg));
+        assert_eq!(guard.update_settings(&cfg, true), Some(false));
+        assert_eq!(guard.update_settings(&cfg, false), Some(false));
+        assert_eq!(guard.update_settings(&cfg, true), Some(true));
+    }
+
+    #[test]
+    fn win_tap_cannot_leak_into_the_next_shortcut() {
+        let mut win = WinGesture::default();
+        assert!(!win.update(1, true, true));
+        assert!(!win.update(1, false, false)); // Ownership or gaming policy changed.
+        assert_eq!(win.held, 0);
+        assert!(!win.update(1, false, true)); // An unmatched release is not a tap.
+        assert!(!win.update(1, true, false));
+        assert!(!win.update(1, true, true)); // Auto-repeat does not arm the takeover.
+        assert!(!win.update(1, false, true));
+        assert!(!win.update(1, true, true));
+        assert!(win.update(1, false, true));
+        assert!(!win.update(1, true, true));
+        assert!(!win.update(0, true, true)); // Win+A consumes the gesture.
+        assert!(!win.update(1, false, true));
+    }
+
+    #[test]
+    fn win_gesture_tracks_both_keys_and_preexisting_modifiers() {
+        let mut win = WinGesture::default();
+        assert!(!win.update(1, true, true));
+        assert!(!win.update(2, true, true));
+        assert!(!win.update(1, false, true));
+        assert_eq!(win.held, 2);
+        assert!(!win.update(2, false, true));
+        assert!(!win.update(2, true, false)); // Ctrl was already held.
+        assert!(!win.update(2, false, true));
+        assert!(!win.update(2, true, true));
+        assert!(!win.update(2, true, true));
+        assert!(win.update(2, false, true));
     }
 
     #[test]

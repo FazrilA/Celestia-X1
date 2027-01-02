@@ -152,14 +152,17 @@ test('blank lyric gaps retain visibility while respecting playback, settings and
     const scope = context();
     const expression = source.match(/readonly property bool shouldShow: ([^]*?)\n\s*readonly property string barEdge/);
     assert.ok(expression);
-    Object.assign(scope, { visibleBySetting: true, expanded: false, blockedByFullscreen: false });
+    Object.assign(scope, { visibleBySetting: true, panelPresented: false, blockedByFullscreen: false });
     Object.assign(scope.Core, { lyricsHasLyrics: true, lyricsCurrentLine: '', lyricsStatusNote: '' });
     const visible = () => !!vm.runInContext(expression[1], scope);
     assert.equal(visible(), true);
     scope.Core.mediaPlaying = false;
     assert.equal(visible(), false);
-    scope.expanded = true;
+    scope.panelPresented = true;
     assert.equal(visible(), true);
+    scope.panelPresented = false;
+    assert.equal(visible(), false);
+    scope.panelPresented = true;
     scope.blockedByFullscreen = true;
     assert.equal(visible(), false);
     scope.blockedByFullscreen = false;
@@ -176,8 +179,9 @@ test('expanded lyrics follow a selectable empty gap row and backwards seeks', ()
     const scope = context();
     let transitions = 0;
     Object.assign(scope, {
-        expanded: true, displayedLine: 'first', outgoingLine: '',
-        fullLyricsList: { count: 3, currentIndex: 0 },
+        visible: true, expanded: true, displayedLine: 'first', outgoingLine: '',
+        panelContent: { item: { list: { count: 3, currentIndex: 0 } } },
+        Qt: { callLater() {} }, positionPanelLine() {},
         lineTransAnim: { restart: () => transitions++ },
     });
     Object.assign(scope.Core, { lyricsHasLyrics: true, lyricsStatusNote: 'Warning' });
@@ -185,7 +189,7 @@ test('expanded lyrics follow a selectable empty gap row and backwards seeks', ()
         Object.assign(scope.Core, { lyricsActiveIndex: index, lyricsCurrentLine: text });
         scope.updateDisplayedLyrics();
         assert.equal(scope.displayedLine, text);
-        assert.equal(scope.fullLyricsList.currentIndex, index);
+        assert.equal(scope.panelContent.item.list.currentIndex, index);
     }
     assert.equal(transitions, 4);
     assert.match(source, /height: Math\.max\(28, baseLyricTxt\.implicitHeight/);

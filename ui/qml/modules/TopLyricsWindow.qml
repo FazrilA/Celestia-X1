@@ -28,9 +28,9 @@ Window {
     readonly property bool taskbarHidden: !!Core.taskbarHidden
 
     property bool expanded: false
-    property bool geometryExpanded: false
     property bool justOpened: false
-    property real panelReveal: expanded ? 1.0 : 0.0
+    property real panelReveal: 0
+    readonly property bool panelPresented: expanded || panelReveal > 0
 
     // Smooth transition state for compact pill
     property string displayedLine: ""
@@ -68,7 +68,7 @@ Window {
     // Leave room for the expanded panel even when a provider returns a whole verse.
     readonly property int pillHeight: Math.min(Math.floor(layoutBounds.height),
         Math.max(32, pillFontSize + 18, Math.min(Math.floor(layoutBounds.height / 3),
-                 Math.ceil(pillText.contentHeight) + 12)))
+                 Math.ceil(compactMeasureTxt.height) + 12)))
     readonly property int normalFontSize: Math.max(10, Math.min(24, cfg.font_size || 13))
     readonly property int activeFontSize: Math.max(12, Math.min(30, cfg.active_font_size || 16))
     readonly property int lineSpacingVal: Math.max(4, Math.min(28, cfg.line_spacing || 12))
@@ -114,6 +114,7 @@ Window {
     }
 
     function updateDisplayedLyrics() {
+        if (!visible) return
         const incoming = (Core.lyricsHasLyrics ? Core.lyricsCurrentLine : Core.lyricsStatusNote) || ""
         if (incoming !== displayedLine) {
             outgoingLine = displayedLine
@@ -121,9 +122,10 @@ Window {
             lineTransAnim.restart()
         }
         const activeIndex = Core.lyricsActiveIndex
-        if (expanded && activeIndex >= 0 && activeIndex < fullLyricsList.count
-                && fullLyricsList.currentIndex !== activeIndex) {
-            fullLyricsList.currentIndex = activeIndex
+        const list = panelContent.item ? panelContent.item.list : null
+        if (expanded && list && activeIndex >= 0 && activeIndex < list.count
+                && list.currentIndex !== activeIndex) {
+            list.currentIndex = activeIndex
         }
     }
 
@@ -203,52 +205,58 @@ Window {
                 ? Qt.rgba(lyricText.color.r, lyricText.color.g, lyricText.color.b, lyricText.color.a * 0.36)
                 : lyricText.color
             function updateSelection() {
-                select(0, lyricText.karaoke ? lyricText.timing.completed : 0)
+                const end = lyricText.karaoke ? lyricText.timing.completed : 0
+                if (selectionStart !== 0 || selectionEnd !== end) select(0, end)
             }
             onTextChanged: Qt.callLater(updateSelection)
             Component.onCompleted: updateSelection()
         }
 
-        TextEdit {
-            id: glowText
+        Loader {
+            id: glowLayer
             width: parent.width
-            text: lyricText.text
-            textFormat: TextEdit.PlainText
-            wrapMode: TextEdit.Wrap
-            font: lyricText.font
-            horizontalAlignment: lyricText.horizontalAlignment
-            readOnly: true
-            activeFocusOnPress: false
-            selectByMouse: false
-            cursorVisible: false
-            persistentSelection: true
-            selectionColor: "transparent"
-            selectedTextColor: lyricText.accent
-            color: "transparent"
-            visible: lyricText.karaoke && lyricText.timing.glow > 0
-            opacity: lyricText.timing.glow
-            Accessible.ignored: true
-            layer.enabled: visible
-            layer.effect: MultiEffect {
-                shadowEnabled: true
-                shadowColor: lyricText.accent
-                shadowOpacity: 0.85
-                blurMax: 16
-                shadowBlur: 0.7
-                shadowHorizontalOffset: 0
-                shadowVerticalOffset: 0
-                autoPaddingEnabled: true
+            active: lyricText.karaoke
+            sourceComponent: TextEdit {
+                text: lyricText.text
+                textFormat: TextEdit.PlainText
+                wrapMode: TextEdit.Wrap
+                font: lyricText.font
+                horizontalAlignment: lyricText.horizontalAlignment
+                readOnly: true
+                activeFocusOnPress: false
+                selectByMouse: false
+                cursorVisible: false
+                persistentSelection: true
+                selectionColor: "transparent"
+                selectedTextColor: lyricText.accent
+                color: "transparent"
+                visible: lyricText.timing.glow > 0
+                opacity: lyricText.timing.glow
+                Accessible.ignored: true
+                layer.enabled: visible
+                layer.effect: MultiEffect {
+                    shadowEnabled: true
+                    shadowColor: lyricText.accent
+                    shadowOpacity: 0.85
+                    blurMax: 16
+                    shadowBlur: 0.7
+                    shadowHorizontalOffset: 0
+                    shadowVerticalOffset: 0
+                    autoPaddingEnabled: true
+                }
+                function updateSelection() {
+                    const start = lyricText.timing.leadStart
+                    const end = lyricText.timing.leadEnd
+                    if (selectionStart !== start || selectionEnd !== end) select(start, end)
+                }
+                onTextChanged: Qt.callLater(updateSelection)
+                Component.onCompleted: updateSelection()
             }
-            function updateSelection() {
-                select(lyricText.timing.leadStart, lyricText.timing.leadEnd)
-            }
-            onTextChanged: Qt.callLater(updateSelection)
-            Component.onCompleted: updateSelection()
         }
 
         onTimingChanged: {
             if (plainText) plainText.updateSelection()
-            if (glowText) glowText.updateSelection()
+            if (glowLayer.item) glowLayer.item.updateSelection()
         }
         onKaraokeChanged: if (plainText) plainText.updateSelection()
     }
@@ -260,7 +268,7 @@ Window {
 
     readonly property bool shouldShow: visibleBySetting
                                        && (Core.lyricsHasLyrics || (Core.lyricsStatusNote && Core.lyricsStatusNote.length > 0))
-                                       && (Core.mediaPlaying || expanded)
+                                       && (Core.mediaPlaying || panelPresented)
                                        && !blockedByFullscreen
 
     readonly property string barEdge: Core.barPosition || "left"
@@ -286,26 +294,29 @@ Window {
                      + Math.ceil(noteIcon.implicitWidth) + Math.ceil(chevron.implicitWidth) + 2 * (12 + 8) + 4)))
     readonly property int panelWidth: Math.max(1, Math.min(444, Math.floor(layoutBounds.width)))
     readonly property int panelGap: Math.min(6, Math.max(0, Math.floor(layoutBounds.height) - pillHeight))
-    readonly property int panelHeight: Math.max(0, Math.min(440, Math.floor(layoutBounds.height) - pillHeight - panelGap))
+    readonly property int maxPanelHeight: 440
+    readonly property int panelHeight: Math.max(0, Math.min(maxPanelHeight, Math.floor(layoutBounds.height) - pillHeight - panelGap))
     readonly property bool panelAbove: position.startsWith("bottom_")
     readonly property real targetHorizontalAnchor: position.endsWith("_left") ? 0 : (position.endsWith("_right") ? 1 : 0.5)
     readonly property real targetVerticalAnchor: position.startsWith("top_") ? 0 : (position.startsWith("bottom_") ? 1 : 0.5)
     // Keep the existing layout envelope independent of the retained native backing surface.
-    readonly property int neededWinW: Math.max(1, Math.min(Math.floor(layoutBounds.width),
-        Math.ceil(Math.max(pillRect.targetWidth, geometryExpanded ? panelWidth : 0))))
-    property int winHoldW: neededWinW
-    onNeededWinWChanged: {
-        if (neededWinW >= winHoldW) {
+    property int compactHoldWidth: compactWidth
+    onCompactWidthChanged: {
+        if (compactWidth >= compactHoldWidth || !visible) {
             winShrinkTimer.stop()
-            winHoldW = neededWinW
+            compactHoldWidth = compactWidth
         } else {
             winShrinkTimer.restart()
         }
+        Qt.callLater(updateBackingSize)
     }
-    readonly property int winW: Math.max(1, Math.min(Math.floor(layoutBounds.width), Math.max(neededWinW, winHoldW)))
-    readonly property int winH: pillHeight + (geometryExpanded ? panelGap + panelHeight : 0)
+    readonly property int winW: Math.min(Math.floor(layoutBounds.width),
+        Math.max(panelPresented ? panelWidth : 0, compactWidth, compactHoldWidth))
+    readonly property int winH: pillHeight + (panelPresented ? panelGap + panelHeight : 0)
     property int backingWidth: winW
     property int backingHeight: winH
+    property int compactBackingWidth: 1
+    property int compactBackingHeight: 1
     readonly property int surfaceWidth: Math.max(1, Math.min(Math.floor(layoutBounds.width), backingWidth))
     readonly property int surfaceHeight: Math.max(1, Math.min(Math.floor(layoutBounds.height), backingHeight))
     readonly property var anchorPoint: {
@@ -319,7 +330,7 @@ Window {
         return base
     }
     readonly property var targetRect: ({ x: anchorPoint.x - winW * targetHorizontalAnchor,
-        y: anchorPoint.y - winH * targetVerticalAnchor,
+        y: anchorPoint.y - (targetVerticalAnchor === 0.5 ? pillHeight : winH) * targetVerticalAnchor,
         width: winW, height: winH })
     readonly property var clampedRect: ({ x: Math.max(layoutBounds.x,
         Math.min(layoutBounds.x + layoutBounds.width - winW, targetRect.x)),
@@ -337,7 +348,7 @@ Window {
         Math.min(layoutBounds.x + layoutBounds.width - winW, anchorX - winW * horizontalAnchor + dodgeX))
     readonly property real visualY: Math.max(layoutBounds.y,
         Math.min(layoutBounds.y + layoutBounds.height - winH,
-                 anchorY - winH * verticalAnchor + dodgeY))
+                 anchorY - (targetVerticalAnchor === 0.5 ? pillHeight : winH) * verticalAnchor + dodgeY))
     readonly property real visualWidth: winW
     readonly property real visualHeight: winH
     readonly property real surfaceX: Math.max(layoutBounds.x,
@@ -345,7 +356,7 @@ Window {
                  anchorX - surfaceWidth * horizontalAnchor + dodgeX))
     readonly property real surfaceY: Math.max(layoutBounds.y,
         Math.min(layoutBounds.y + layoutBounds.height - surfaceHeight,
-                 anchorY - surfaceHeight * verticalAnchor + dodgeY))
+                 anchorY - (targetVerticalAnchor === 0.5 ? compactBackingHeight : surfaceHeight) * verticalAnchor + dodgeY))
 
     Behavior on anchorX { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 220 } }
     Behavior on anchorY { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 220 } }
@@ -355,15 +366,9 @@ Window {
     Behavior on dodgeY { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 220 } }
 
     screen: targetScreen
-    visible: shouldShow || (geometryExpanded && panelReveal > 0 && !blockedByFullscreen)
+    visible: geometryReady && shouldShow
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
-
-    // Mark placement explicit so Qt cannot auto-center the HWND when lyrics resume.
-    x: (targetScreen ? targetScreen.virtualX : 0) + Math.round(surfaceX)
-    y: (targetScreen ? targetScreen.virtualY : 0) + Math.round(surfaceY)
-    width: surfaceWidth
-    height: surfaceHeight
 
     function validPosition(value) {
         return ["top_left", "top_center", "top_right", "center_left", "center_right",
@@ -382,29 +387,33 @@ Window {
     function placeWindow() {
         if (!geometryReady || !targetScreen) return
         WinSurface.placeFlushOnScreen(lyricsWin, screenName, Math.round(surfaceX), Math.round(surfaceY), surfaceWidth, surfaceHeight)
+        updateInputMask()
     }
 
     function updateBackingSize() {
         if (!geometryReady) return
         // Keep the backing through lyric gaps so a stale compact frame cannot flash on re-show.
-        const retain = visible || (Core.mediaPlaying && Core.lyricsHasLyrics)
-        backingWidth = retain ? Math.max(backingWidth, winW, panelWidth) : winW
-        backingHeight = retain ? Math.max(backingHeight, pillHeight + panelGap + panelHeight) : winH
+        const retain = visible || (visibleBySetting && Core.mediaPlaying && Core.lyricsHasLyrics)
+        compactBackingWidth = retain ? Math.max(compactBackingWidth, compactWidth) : compactWidth
+        compactBackingHeight = retain ? Math.max(compactBackingHeight, pillHeight) : pillHeight
+        // Opening the tab must never move or resize the pill's native backing mid-frame.
+        backingWidth = retain ? Math.max(panelWidth, compactBackingWidth) : compactWidth
+        backingHeight = retain ? maxPanelHeight + panelGap + compactBackingHeight : pillHeight
     }
 
     function updateInputMask() {
-        if (!geometryReady) return
+        if (!geometryReady || !visible) return
         // Hold the layout envelope, not the per-frame scale, to avoid repeated SetWindowRgn calls.
-        WinSurface.setLyricsMask(lyricsWin,
+        WinSurface.setSurfaceMask(lyricsWin,
             pillRect.parent.mapToItem(lyricsWin.contentItem, 0, pillRect.y, winW, pillHeight),
-            geometryExpanded
+            panelPresented
                 ? lyricsPanel.parent.mapToItem(lyricsWin.contentItem,
                     lyricsPanel.x, lyricsPanel.y, lyricsPanel.width, lyricsPanel.height)
                 : Qt.rect(0, 0, 0, 0))
     }
 
     function applyLayerMode() {
-        if (geometryReady) WinSurface.setLyricsLayerMode(lyricsWin, layerMode, geometryExpanded)
+        if (geometryReady) WinSurface.setLyricsLayerMode(lyricsWin, layerMode, expanded)
     }
 
     function applyClickThrough() {
@@ -428,25 +437,34 @@ Window {
     onSurfaceYChanged: Qt.callLater(placeWindow)
     onSurfaceWidthChanged: Qt.callLater(placeWindow)
     onSurfaceHeightChanged: Qt.callLater(placeWindow)
-    onWinWChanged: updateBackingSize()
-    onWinHChanged: updateBackingSize()
+    onVisualXChanged: Qt.callLater(updateInputMask)
+    onVisualYChanged: Qt.callLater(updateInputMask)
+    onWinWChanged: Qt.callLater(updateInputMask)
+    onWinHChanged: Qt.callLater(updateInputMask)
+    onPillHeightChanged: Qt.callLater(updateBackingSize)
     onPanelWidthChanged: updateBackingSize()
-    onPanelHeightChanged: updateBackingSize()
-    onAfterAnimating: updateInputMask()
-    onGeometryExpandedChanged: applyLayerMode()
+
+    function positionPanel() {
+        if (!expanded || !panelContent.item) return
+        panelContent.item.list.positionActiveLine()
+        panelContent.item.sources.revealSelection()
+    }
+
     onExpandedChanged: {
         if (expanded) {
-            panelGeometryReleaseTimer.stop()
-            geometryExpanded = true
-            Qt.callLater(fullLyricsList.positionActiveLine)
-            Qt.callLater(sourceStrip.revealSelection)
             recomputeSmoothProgress()
         } else {
             justOpened = false
             openGuardTimer.stop()
-            panelGeometryReleaseTimer.restart()
         }
+        applyLayerMode()
         syncPosition()
+        panelAnimation.stop()
+        if (geometryReady && visible && panelReveal !== Number(expanded)) {
+            panelAnimation.from = panelReveal
+            panelAnimation.to = Number(expanded)
+            panelAnimation.start()
+        }
     }
 
     function toggleExpanded() {
@@ -475,8 +493,17 @@ Window {
             syncPosition()
             applyLayerMode()
         } else {
+            panelAnimation.stop()
+            panelReveal = 0
             expanded = false
+            winShrinkTimer.stop()
+            compactHoldWidth = compactWidth
+            lineTransAnim.stop()
+            transitionProg = 1.0
+            outgoingLine = ""
+            placeWindow()
             applyLayerMode()
+            WinSurface.releaseWindowResources(lyricsWin)
         }
     }
 
@@ -487,26 +514,18 @@ Window {
     }
 
     Timer {
-        id: panelGeometryReleaseTimer
-        interval: 290
-        onTriggered: {
-            if (!lyricsWin.expanded) {
-                lyricsWin.geometryExpanded = false
-                lyricsWin.syncPosition()
-            }
-        }
-    }
-
-    Timer {
         id: winShrinkTimer
         interval: 280
         repeat: false
-        onTriggered: lyricsWin.winHoldW = lyricsWin.neededWinW
+        onTriggered: lyricsWin.compactHoldWidth = lyricsWin.compactWidth
     }
 
-    Behavior on panelReveal {
-        enabled: lyricsWin.geometryReady
-        NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
+    NumberAnimation {
+        id: panelAnimation
+        target: lyricsWin
+        property: "panelReveal"
+        duration: Math.round(260 * Math.abs(to - from))
+        easing.type: Easing.InOutCubic
     }
 
     // 50ms smooth karaoke sweep timer (only active while Full Lyrics Tab is open & playing!)
@@ -514,7 +533,9 @@ Window {
         id: karaokeTimer
         interval: 50
         repeat: true
-        running: lyricsWin.visible && lyricsWin.expanded && lyricsWin.karaokeOn && Core.mediaPlaying && Core.lyricsActiveIndex >= 0 && (!Core.gamingModeActive || lyricsWin.layerMode === "always_on_top")
+        running: lyricsWin.visible && lyricsWin.expanded && lyricsWin.karaokeOn && Core.mediaPlaying
+                 && Core.lyricsActiveIndex >= 0 && lyricsWin.displayedLine.length > 0
+                 && (!Core.gamingModeActive || lyricsWin.layerMode === "always_on_top")
         onTriggered: lyricsWin.recomputeSmoothProgress()
     }
 
@@ -590,10 +611,12 @@ Window {
         // =================================================================
         StyledRect {
             id: pillRect
+            objectName: "lyricsPill"
             x: (lyricsWin.winW - width) * lyricsWin.horizontalAnchor
-            y: lyricsWin.geometryExpanded && lyricsWin.panelAbove ? lyricsWin.panelHeight + lyricsWin.panelGap : 0
-            readonly property int targetWidth: lyricsWin.expanded ? lyricsWin.panelWidth : lyricsWin.compactWidth
-            width: Math.min(lyricsWin.layoutBounds.width, targetWidth)
+            y: lyricsWin.panelPresented && lyricsWin.panelAbove ? lyricsWin.panelHeight + lyricsWin.panelGap : 0
+            property real animatedCompactWidth: lyricsWin.compactWidth
+            width: Math.min(lyricsWin.layoutBounds.width, animatedCompactWidth
+                            + Math.max(0, lyricsWin.panelWidth - animatedCompactWidth) * lyricsWin.panelReveal)
             height: lyricsWin.pillHeight
             radius: Math.min(22, Math.round(height * 0.5))
             color: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, Theme.darkMode ? 0.88 : 0.92)
@@ -602,7 +625,7 @@ Window {
                           ? Theme.accent
                           : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.44)
 
-            Behavior on width { enabled: lyricsWin.geometryReady && lyricsWin.visible; Anim { duration: 240 } }
+            Behavior on animatedCompactWidth { enabled: lyricsWin.geometryReady && lyricsWin.visible && !lyricsWin.expanded; Anim { duration: 240 } }
 
             Text {
                 id: measureTxt
@@ -624,6 +647,16 @@ Window {
                 font.weight: Font.DemiBold
             }
 
+            Text {
+                id: compactMeasureTxt
+                visible: false
+                width: Math.max(1, lyricsWin.compactWidth - noteIcon.width - chevron.width - 40)
+                text: measureTxt.text
+                font: measureTxt.font
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+
             FluentIcon {
                 id: noteIcon
                 anchors.left: parent.left
@@ -636,6 +669,7 @@ Window {
 
             Flickable {
                 id: pillText
+                objectName: "lyricsPillText"
                 anchors.left: noteIcon.right
                 anchors.leftMargin: 8
                 anchors.right: chevron.left
@@ -643,19 +677,12 @@ Window {
                 anchors.verticalCenter: parent.verticalCenter
                 height: Math.max(1, parent.height - 12)
                 contentWidth: width
-                // Drive pillHeight from the incoming line; outgoing is NoWrap and never pushes the
-                // pill downward while shrinking from a long line to a short line.
                 contentHeight: incomingText.height
                 interactive: contentHeight > height
                 flickableDirection: Flickable.VerticalFlick
                 boundsBehavior: Flickable.StopAtBounds
                 clip: true
                 readonly property real travel: Math.max(24, Math.min(height, contentHeight) + 4)
-                readonly property real maxTextWidth: Math.max(1, Math.min(Math.floor(lyricsWin.layoutBounds.width), 542)
-                                                              - noteIcon.width - chevron.width - 2 * (12 + 8) + 4)
-                readonly property real destTextWidth: Math.max(1, (lyricsWin.expanded ? lyricsWin.panelWidth : pillRect.targetWidth)
-                                                               - noteIcon.width - chevron.width - 2 * (12 + 8) + 4)
-
                 Text {
                     id: outgoingText
                     width: Math.max(pillText.width, outgoingMeasureTxt.implicitWidth)
@@ -673,7 +700,8 @@ Window {
 
                 Text {
                     id: incomingText
-                    width: pillText.destTextWidth
+                    objectName: "lyricsPillIncomingText"
+                    width: Math.max(1, pillText.width)
                     x: lyricsWin.animStyle === "slide" ? (1.0 - lyricsWin.transitionProg) * 36 : 0
                     y: Math.max(0, (pillText.height - height) * 0.5)
                        + (lyricsWin.animStyle === "scroll" ? (1.0 - lyricsWin.transitionProg) * pillText.travel : 0)
@@ -686,7 +714,7 @@ Window {
                     font: measureTxt.font
                     color: lyricsWin.resolvedActiveColor
                     textFormat: Text.PlainText
-                    wrapMode: measureTxt.implicitWidth > pillText.maxTextWidth + 4 ? Text.Wrap : Text.NoWrap
+                    wrapMode: Text.Wrap
                 }
             }
 
@@ -711,7 +739,7 @@ Window {
         // =================================================================
         StyledRect {
             id: lyricsPanel
-            visible: lyricsWin.geometryExpanded
+            visible: lyricsWin.panelPresented
             enabled: lyricsWin.expanded
             x: (lyricsWin.winW - width) * lyricsWin.horizontalAnchor
             y: lyricsWin.panelAbove ? 0 : lyricsWin.pillHeight + lyricsWin.panelGap
@@ -736,10 +764,23 @@ Window {
                 lyricsWin.expanded = false
             }
 
-            ColumnLayout {
-                id: panelLayout
+            Loader {
+                id: panelContent
+                objectName: "lyricsPanelContent"
                 anchors.fill: parent
                 anchors.margins: 14
+                active: lyricsWin.panelPresented
+                sourceComponent: panelComponent
+                onLoaded: Qt.callLater(lyricsWin.positionPanel)
+            }
+        }
+
+        Component {
+            id: panelComponent
+            ColumnLayout {
+                id: panelLayout
+                property alias list: fullLyricsList
+                property alias sources: sourceStrip
                 spacing: 8
 
                 // Header: Song Title + Origin Badge + Mini Media Controls
@@ -969,12 +1010,11 @@ Window {
                     clip: true
                     spacing: lyricsWin.lineSpacingVal
                     model: Core.lyricsLines
-                    highlightRangeMode: ListView.StrictlyEnforceRange
+                    highlightRangeMode: ListView.ApplyRange
                     preferredHighlightBegin: height * 0.34
                     preferredHighlightEnd: height * 0.56
                     highlightMoveDuration: Math.max(320, Math.min(780, lyricsWin.animDuration + 240))
                     highlightMoveVelocity: -1
-                    visible: lyricsWin.geometryExpanded
 
                     function positionActiveLine() {
                         const active = Core.lyricsActiveIndex
@@ -983,7 +1023,7 @@ Window {
                         panelLayout.ensurePolished()
                         currentIndex = active
                         forceLayout()
-                        positionViewAtIndex(active, ListView.SnapPosition)
+                        positionViewAtIndex(active, ListView.Center)
                     }
 
                     delegate: Item {
@@ -1013,7 +1053,7 @@ Window {
                             anchors.leftMargin: 8
                             anchors.rightMargin: 8
                             text: modelData.text
-                            karaoke: isCurrent && lyricsWin.karaokeOn
+                            karaoke: isCurrent && text.length > 0 && lyricsWin.karaokeOn
                             timing: karaoke ? lyricsWin.karaokeState(modelData, lyricsWin.playbackPositionMs)
                                             : ({ completed: 0, leadStart: 0, leadEnd: 0, glow: 0, timed: false })
                             accent: lyricsWin.resolvedKaraokeColor

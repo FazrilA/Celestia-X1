@@ -5,12 +5,13 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Child, Command};
 use tracing::{info, warn};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 pub struct UiSupervisor {
     job: HANDLE,
@@ -30,7 +31,7 @@ impl UiSupervisor {
                 low_memory_render_loop,
             };
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            // ShellExecuteEx in the UI (e.g. taskbar Recent) cannot request explicit breakaway.
+            // Only Celestia's UI belongs to this job.
             info.BasicLimitInformation.LimitFlags =
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
             SetInformationJobObject(
@@ -73,7 +74,20 @@ impl UiSupervisor {
         Ok(())
     }
 
-    pub fn terminate_ui(&mut self) {
+    pub fn finish_shutdown(&mut self) {
+        let Some(child) = &self.child else { return };
+        // Wait on the actual process so Qt can release its AppBar and graphics resources.
+        let handle = HANDLE(child.as_raw_handle());
+        if unsafe { WaitForSingleObject(handle, 1000) } == WAIT_OBJECT_0 {
+            self.child = None;
+        } else {
+            crate::lifecycle_mark("UI shutdown timeout");
+            warn!("UI did not exit after shutdown, terminating it");
+            self.terminate_ui();
+        }
+    }
+
+    fn terminate_ui(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -96,15 +110,20 @@ mod tests {
     use std::fs;
     use std::time::{Duration, Instant};
     use windows::core::{Interface, HSTRING};
-    use windows::Win32::Foundation::{BOOL, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::BOOL;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
     };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
     use windows::Win32::System::JobObjects::IsProcessInJob;
-    use windows::Win32::System::Threading::WaitForSingleObject;
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetShellWindow, GetWindowThreadProcessId, SW_HIDE,
+    };
 
     fn wait_for(path: &Path) {
         let start = Instant::now();
@@ -116,6 +135,27 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn shutdown_allows_ui_cleanup_before_job_close() -> Result<()> {
+        let name = "supervisor::tests::shutdown_allows_ui_cleanup_before_job_close";
+        let marker = |pid| std::env::temp_dir().join(format!("celestia-ui-exit-{pid}.tmp"));
+        if std::env::args().last().as_deref() == Some("closing UI") {
+            std::thread::sleep(Duration::from_millis(180));
+            fs::write(marker(std::process::id()), [])?;
+            return Ok(());
+        }
+        let mut supervisor = UiSupervisor::new(false)?;
+        supervisor.spawn_ui(
+            &std::env::current_exe()?,
+            &["--exact", name, "--skip", "closing UI"],
+        )?;
+        let path = marker(supervisor.child.as_ref().unwrap().id());
+        supervisor.finish_shutdown();
+        assert!(supervisor.child.is_none());
+        fs::remove_file(path)?;
+        Ok(())
     }
 
     #[test]
@@ -152,6 +192,28 @@ mod tests {
             }
             Some("app & tools") => {
                 assert!(Path::new("go").is_file());
+                unsafe {
+                    let mut explorer_pid = 0;
+                    GetWindowThreadProcessId(GetShellWindow(), Some(&mut explorer_pid));
+                    assert_ne!(
+                        explorer_pid, 0,
+                        "Explorer desktop is required for this test"
+                    );
+                    let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
+                    let mut entry = PROCESSENTRY32W {
+                        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                        ..Default::default()
+                    };
+                    let parent_pid = (|| -> Result<u32> {
+                        Process32FirstW(snapshot, &mut entry)?;
+                        while entry.th32ProcessID != std::process::id() {
+                            Process32NextW(snapshot, &mut entry)?;
+                        }
+                        Ok(entry.th32ParentProcessID)
+                    })();
+                    CloseHandle(snapshot)?;
+                    assert_eq!(parent_pid?, explorer_pid);
+                }
                 fs::write("started", [])?;
                 wait_for(Path::new("closed"));
                 // Windows holds the working directory open until the process leaves it.

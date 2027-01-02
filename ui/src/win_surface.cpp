@@ -5,8 +5,11 @@
 #include <QImageReader>
 #include <QDir>
 #include <QQuickWindow>
-#include <QRegion>
+#include <QSGImageNode>
+#include <QScopeGuard>
+#include <QQmlApplicationEngine>
 #include <QScreen>
+#include <QRegion>
 #include <QTimer>
 #include <QScopedValueRollback>
 #include <QMouseEvent>
@@ -82,11 +85,6 @@ bool resolveMonitor(const QString &screenName, HMONITOR &outMon, MONITORINFOEXW 
     outInfo.cbSize = sizeof(MONITORINFOEXW);
     return GetMonitorInfoW(outMon, &outInfo) != FALSE;
 }
-
-struct TraySearchCtx {
-    RECT monRect;
-    int foundHeight{0};
-};
 
 constexpr PROPERTYKEY kAppUserModelIdKey = {
     {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5
@@ -277,39 +275,27 @@ QString safeProcessLabel(const std::wstring &imagePath) {
     return label;
 }
 
-BOOL CALLBACK enumTrayProc(HWND hwnd, LPARAM lParam) {
-    if (!IsWindowVisible(hwnd)) {
-        return TRUE;
-    }
+bool isTaskbarWindow(HWND hwnd) {
     wchar_t cls[64]{};
     const int len = GetClassNameW(hwnd, cls, 64);
-    if (len <= 0) {
-        return TRUE;
-    }
-    const QString name = QString::fromWCharArray(cls, len);
-    if (name != QStringLiteral("Shell_TrayWnd") && name != QStringLiteral("Shell_SecondaryTrayWnd")) {
-        return TRUE;
-    }
-    auto *ctx = reinterpret_cast<TraySearchCtx *>(lParam);
-    RECT rc{};
-    if (!GetWindowRect(hwnd, &rc)) {
-        return TRUE;
-    }
-    const bool horizOverlap = rc.right > ctx->monRect.left && rc.left < ctx->monRect.right;
-    if (horizOverlap && rc.bottom >= ctx->monRect.bottom - 2 && rc.top > ctx->monRect.top && rc.top < ctx->monRect.bottom) {
-        const int h = ctx->monRect.bottom - rc.top;
-        if (h > 6) {
-            ctx->foundHeight = h;
-            return FALSE;
-        }
-    }
-    return TRUE;
+    const QStringView name(reinterpret_cast<const QChar *>(cls), len);
+    return name == u"Shell_TrayWnd" || name == u"Shell_SecondaryTrayWnd";
 }
 
 int queryVisibleTaskbarPhysicalHeight(const RECT &monRect) {
-    TraySearchCtx ctx{monRect, 0};
-    EnumWindows(enumTrayProc, reinterpret_cast<LPARAM>(&ctx));
-    return ctx.foundHeight;
+    // Skip the hidden tray proxy without inspecting every desktop window on each layout pass.
+    for (const auto cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
+        HWND hwnd = nullptr;
+        while ((hwnd = FindWindowExW(nullptr, hwnd, cls, nullptr))) {
+            RECT rc{};
+            if (!IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &rc)) continue;
+            const bool overlaps = rc.right > monRect.left && rc.left < monRect.right;
+            const int height = monRect.bottom - rc.top;
+            if (overlaps && rc.bottom >= monRect.bottom - 2 && rc.top > monRect.top && height > 6)
+                return height;
+        }
+    }
+    return 0;
 }
 // Registration follows the Qt window. Never create a platform surface during a lookup.
 HWND layerHandle(QWindow *window) {
@@ -317,10 +303,24 @@ HWND layerHandle(QWindow *window) {
 }
 } // namespace
 
-void CALLBACK WinSurfaceHelper::layerReordered(HWINEVENTHOOK hook, DWORD, HWND window,
-    LONG, LONG, DWORD, DWORD) {
-    if (window != GetDesktopWindow()) return;
-    if (auto *helper = layerWatchers.value(hook)) helper->queueLayerCheck();
+void CALLBACK WinSurfaceHelper::layerReordered(HWINEVENTHOOK hook, DWORD event, HWND window,
+    LONG object, LONG child, DWORD, DWORD) {
+    if (event == EVENT_OBJECT_REORDER) {
+        if (window == GetDesktopWindow())
+            if (auto *helper = layerWatchers.value(hook)) helper->queueLayerCheck();
+    } else if ((event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_LOCATIONCHANGE)
+               && object == OBJID_WINDOW && child == CHILDID_SELF && isTaskbarWindow(window)) {
+        if (auto *helper = layerWatchers.value(hook)) helper->queueTaskbarGeometryChange();
+    }
+}
+
+void WinSurfaceHelper::queueTaskbarGeometryChange() {
+    if (m_shuttingDown || m_taskbarGeometryQueued) return;
+    m_taskbarGeometryQueued = true;
+    QTimer::singleShot(0, this, [this] {
+        m_taskbarGeometryQueued = false;
+        if (!m_shuttingDown) emit taskbarGeometryChanged();
+    });
 }
 
 WinSurfaceHelper::WinSurfaceHelper(QObject *parent) : QObject(parent) {
@@ -347,6 +347,16 @@ WinSurfaceHelper::WinSurfaceHelper(QObject *parent) : QObject(parent) {
             nullptr, &WinSurfaceHelper::layerReordered, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if (m_layerReorderHook) layerWatchers.insert(m_layerReorderHook, this);
         else qWarning("Cannot watch shell layer reordering: %lu", GetLastError());
+        // Celestia also owns a Shell_TrayWnd. Watch Explorer's process for real geometry changes.
+        DWORD explorerPid = 0;
+        if (GetWindowThreadProcessId(GetShellWindow(), &explorerPid) && explorerPid) {
+            m_taskbarVisibilityHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE,
+                nullptr, &WinSurfaceHelper::layerReordered, explorerPid, 0, WINEVENT_OUTOFCONTEXT);
+            m_taskbarLocationHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                nullptr, &WinSurfaceHelper::layerReordered, explorerPid, 0, WINEVENT_OUTOFCONTEXT);
+            for (const auto hook : {m_taskbarVisibilityHook, m_taskbarLocationHook})
+                if (hook) layerWatchers.insert(hook, this);
+        }
     }
 }
 
@@ -366,9 +376,10 @@ void WinSurfaceHelper::setOutsideClickWatch(bool active) {
 
 WinSurfaceHelper::~WinSurfaceHelper() {
     m_outsideClickTimer.stop();
-    if (m_layerReorderHook) {
-        layerWatchers.remove(m_layerReorderHook);
-        UnhookWinEvent(m_layerReorderHook);
+    for (const auto hook : {m_taskbarVisibilityHook, m_taskbarLocationHook, m_layerReorderHook}) {
+        if (!hook) continue;
+        layerWatchers.remove(hook);
+        UnhookWinEvent(hook);
     }
     if (qApp) {
         qApp->removeNativeEventFilter(this);
@@ -562,7 +573,7 @@ void WinSurfaceHelper::registerShellLayer(QWindow *window, const QString &screen
         disconnect(window, &QWindow::visibleChanged, this, &WinSurfaceHelper::queueLayerCheck);
     }
     window->setProperty("_celestiaPopout", role == QStringLiteral("popout"));
-    enforceZOrder();
+    queueLayerCheck();
 }
 
 bool WinSurfaceHelper::eventFilter(QObject *object, QEvent *event) {
@@ -607,7 +618,7 @@ bool WinSurfaceHelper::eventFilter(QObject *object, QEvent *event) {
 }
 
 void WinSurfaceHelper::queueLayerCheck() {
-    if (m_arrangingLayers || m_layerCheckQueued) return;
+    if (m_shuttingDown || m_arrangingLayers || m_layerCheckQueued) return;
     m_layerCheckQueued = true;
     QMetaObject::invokeMethod(this, [this] {
         m_layerCheckQueued = false;
@@ -620,7 +631,7 @@ void WinSurfaceHelper::enforceZOrder() {
 }
 
 void WinSurfaceHelper::arrangeLayers(bool repairOnly) {
-    if (m_arrangingLayers) return;
+    if (m_shuttingDown || m_arrangingLayers) return;
     QScopedValueRollback<bool> guard(m_arrangingLayers, true);
     // Keep content and its shared background in a single topmost band.
     constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
@@ -687,6 +698,84 @@ QVariantList WinSurfaceHelper::registeredHwnds() const {
         }
     }
     return list;
+}
+
+QImage WinSurfaceHelper::workspaceImage(QScreen *screen, const QRect &area) const {
+    return screen->grabWindow(0, area.x(), area.y(), area.width(), area.height()).toImage();
+}
+
+QQuickItem *WinSurfaceHelper::prepareWorkspaceSlide(QQuickItem *layer, bool incoming) {
+    // Only the shell's own transient layers may display the two workspaces.
+    auto *frame = layer ? layer->window() : nullptr;
+    auto *engine = frame ? qobject_cast<QQmlApplicationEngine *>(qmlEngine(frame)) : nullptr;
+    if (!engine || engine->rootObjects().isEmpty() || !frame->screen()
+        || frame->property("workspaceLayer").value<QObject *>() != layer
+        || layer->childItems().size() != (incoming ? 1 : 0)) return nullptr;
+    auto *primary = engine->rootObjects().first()->property("screenFrame").value<QObject *>();
+    if (!primary || !primary->property("workspaceLayer").value<QObject *>()) return nullptr;
+    if (frame == primary) {
+        if (!frame->isExposed()) return nullptr;
+    } else {
+        auto *overlays = primary->property("workspaceOverlays").value<QObject *>();
+        const int index = QGuiApplication::screens().indexOf(frame->screen()) - 1;
+        QObject *expected = nullptr;
+        // Excluding a visible overlay from capture would flash the destination in the stream.
+        if (incoming || frame->isVisible() || index < 0 || !overlays
+            || frame->geometry() != frame->screen()->geometry()
+            || !QMetaObject::invokeMethod(overlays, "objectAt", Q_RETURN_ARG(QObject *, expected), index)
+            || expected != frame) return nullptr;
+    }
+    const QRect area = layer->mapRectToScene(layer->boundingRect()).toAlignedRect()
+        .intersected(QRect(QPoint(), frame->screen()->size()));
+    if (area.isEmpty()) return nullptr;
+    QImage image;
+    if (frame == primary) {
+        // Capture the desktop behind the bar without baking stationary shell surfaces into the slide.
+        QList<HWND> excluded;
+        const auto restore = qScopeGuard([&excluded] {
+            for (HWND hwnd : excluded) SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        });
+        for (const auto &layers : std::as_const(m_layersByScreen)) {
+            if (layers.frame != frame) continue;
+            for (const auto &window : {layers.frame, layers.bar, layers.tooltip, layers.lyrics, layers.peek,
+                                      layers.popout, layers.drawer, layers.launcher, layers.launchpad,
+                                      layers.osd, layers.notifPopup}) {
+                if (!window || !window->isVisible()) continue;
+                const auto hwnd = layerHandle(window);
+                DWORD affinity = WDA_NONE;
+                if (!hwnd || !GetWindowDisplayAffinity(hwnd, &affinity) || affinity != WDA_NONE
+                    || !SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) return nullptr;
+                excluded.append(hwnd);
+            }
+        }
+        if (excluded.isEmpty()) return nullptr;
+        DwmFlush();
+        image = workspaceImage(frame->screen(), area);
+    } else {
+        image = workspaceImage(frame->screen(), area);
+    }
+    if (image.isNull()) return nullptr;
+
+    class WorkspaceFrame final : public QQuickItem {
+        QImage image;
+    public:
+        WorkspaceFrame(QQuickItem *parent, QImage pixels) : QQuickItem(parent), image(std::move(pixels)) {
+            setSize(parent->size());
+            setFlag(ItemHasContents);
+        }
+        QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override {
+            if (old || image.isNull()) return old;
+            auto *texture = window()->createTextureFromImage(image);
+            image = {};
+            if (!texture) return nullptr;
+            auto *node = window()->createImageNode();
+            node->setOwnsTexture(true);
+            node->setTexture(texture);
+            node->setRect(boundingRect());
+            return node;
+        }
+    };
+    return new WorkspaceFrame(layer, std::move(image));
 }
 
 bool WinSurfaceHelper::pointInsideWindow(QWindow *window, int x, int y) const {
@@ -767,21 +856,24 @@ void WinSurfaceHelper::placeFlushOnScreen(
     const int physW = static_cast<int>(std::round(logicalWidth * dpr));
     const int physH = static_cast<int>(std::round(logicalHeight * dpr));
 
+    UINT flags = SWP_NOACTIVATE | SWP_NOZORDER;
     RECT curRc{};
     if (GetWindowRect(hwnd, &curRc)) {
+        const bool resizing = curRc.right - curRc.left != physW || curRc.bottom - curRc.top != physH;
         if (curRc.left == physX && curRc.top == physY
-            && (curRc.right - curRc.left) == physW
-            && (curRc.bottom - curRc.top) == physH) {
+            && !resizing) {
             return;
         }
+        // A resize can copy the previous frame to the wrong position in a masked window.
+        if (resizing && window->property("_celestiaSurfaceMask").isValid()) flags |= SWP_NOCOPYBITS;
     }
 
     // Never call enforceZOrder() here — SWP_NOZORDER preserves z-order without triggering DWM redraw flicker!
-    SetWindowPos(hwnd, HWND_TOPMOST, physX, physY, physW, physH, SWP_NOACTIVATE | SWP_NOZORDER);
+    SetWindowPos(hwnd, HWND_TOPMOST, physX, physY, physW, physH, flags);
 }
 
 void WinSurfaceHelper::registerAppBar(QWindow *window, const QString &screenName, const QString &edge, int logicalSize, bool taskbarHidden) {
-    if (!window || logicalSize <= 0) {
+    if (m_shuttingDown || !window || logicalSize <= 0) {
         return;
     }
     HWND hwnd = reinterpret_cast<HWND>(window->winId());
@@ -815,23 +907,24 @@ void WinSurfaceHelper::registerAppBar(QWindow *window, const QString &screenName
     }
 
     const int physSize = static_cast<int>(std::round(logicalSize * dpr));
-    const int physTaskbarH = taskbarHidden ? 0 : queryVisibleTaskbarPhysicalHeight(mi.rcMonitor);
     const int monL = mi.rcMonitor.left;
     const int monT = mi.rcMonitor.top;
     const int monR = mi.rcMonitor.right;
-    const int monB = mi.rcMonitor.bottom - physTaskbarH;
+    // Only a bottom reservation moves when Explorer's taskbar changes visibility.
+    const int monB = mi.rcMonitor.bottom - (uEdge == ABE_BOTTOM && !taskbarHidden
+        ? queryVisibleTaskbarPhysicalHeight(mi.rcMonitor) : 0);
 
     const quintptr key = reinterpret_cast<quintptr>(hwnd);
-    const QString cacheSig = QStringLiteral("%1:%2:%3:%4:%5:%6:%7:%8")
+    const QString cacheSig = QStringLiteral("%1:%2:%3:%4:%5:%6:%7")
         .arg(edgeCode).arg(physSize).arg(monL).arg(monT).arg(monR).arg(monB)
-        .arg(dpr).arg(taskbarHidden);
+        .arg(dpr);
     if (m_registeredAppBarWidths.value(key) == cacheSig) return;
 
     APPBARDATA abd{};
     abd.cbSize = sizeof(APPBARDATA);
     abd.hWnd = hwnd;
     abd.uCallbackMessage = kAppBarCallbackMsg;
-    if (!m_registeredAppBarWidths.contains(key)) SHAppBarMessage(ABM_NEW, &abd);
+    if (!m_registeredAppBarWidths.contains(key) && !SHAppBarMessage(ABM_NEW, &abd)) return;
     m_registeredAppBarWidths.insert(key, cacheSig);
 
     abd.uEdge = uEdge;
@@ -860,17 +953,6 @@ void WinSurfaceHelper::registerAppBar(QWindow *window, const QString &screenName
         abd.rc.top = monB - physSize;
     }
     SHAppBarMessage(ABM_SETPOS, &abd);
-
-    SetWindowPos(
-        hwnd,
-        HWND_TOPMOST,
-        abd.rc.left,
-        abd.rc.top,
-        abd.rc.right - abd.rc.left,
-        abd.rc.bottom - abd.rc.top,
-        SWP_NOACTIVATE | SWP_NOZORDER
-    );
-    enforceZOrder();
 }
 
 void WinSurfaceHelper::unregisterAppBar(QWindow *window) {
@@ -890,6 +972,7 @@ void WinSurfaceHelper::unregisterAppBar(QWindow *window) {
 }
 
 void WinSurfaceHelper::unregisterAllAppBars() {
+    m_shuttingDown = true;
     const auto keys = m_registeredAppBarWidths.keys();
     for (quintptr key : keys) {
         APPBARDATA abd{};
@@ -1045,25 +1128,25 @@ void WinSurfaceHelper::setLyricsLayerMode(QWindow *window, const QString &mode, 
     }
 }
 
-void WinSurfaceHelper::setLyricsMask(QWindow *window, const QRectF &pill, const QRectF &panel) {
-    if (!window || !pill.isValid()) return;
+void WinSurfaceHelper::setSurfaceMask(QWindow *window, const QRectF &primary, const QRectF &secondary) {
+    if (!window || !primary.isValid()) return;
     // Windows also clips drawing to this region; retain fractional antialiased edge pixels.
-    QRegion mask(pill.adjusted(-1, -1, 1, 1).toAlignedRect());
-    if (panel.isValid()) mask += panel.adjusted(-1, -1, 1, 1).toAlignedRect();
+    QRegion mask(primary.adjusted(-1, -1, 1, 1).toAlignedRect());
+    if (secondary.isValid()) mask += secondary.adjusted(-1, -1, 1, 1).toAlignedRect();
     if (auto *quick = qobject_cast<QQuickWindow *>(window)) {
-        if (quick->property("_celestiaLyricsMask").value<QRegion>() == mask) return;
-        quick->setProperty("_celestiaLyricsMask", QVariant::fromValue(mask));
-        const auto generation = quick->property("_celestiaLyricsMaskGeneration").toULongLong() + 1;
-        quick->setProperty("_celestiaLyricsMaskGeneration", generation);
+        if (quick->property("_celestiaSurfaceMask").value<QRegion>() == mask) return;
+        quick->setProperty("_celestiaSurfaceMask", QVariant::fromValue(mask));
+        const auto generation = quick->property("_celestiaSurfaceMaskGeneration").toULongLong() + 1;
+        quick->setProperty("_celestiaSurfaceMaskGeneration", generation);
         const auto covering = quick->mask() | mask;
         if (quick->mask() != covering) quick->setMask(covering);
         if (covering == mask) return;
         // A swap may already be in flight. Keep both extents until a subsequent frame is presented.
         const auto once = Qt::ConnectionType(Qt::QueuedConnection | Qt::SingleShotConnection);
         connect(quick, &QQuickWindow::frameSwapped, quick, [quick, mask, generation, once] {
-            if (quick->property("_celestiaLyricsMaskGeneration").toULongLong() != generation) return;
+            if (quick->property("_celestiaSurfaceMaskGeneration").toULongLong() != generation) return;
             connect(quick, &QQuickWindow::frameSwapped, quick, [quick, mask, generation] {
-                if (quick->property("_celestiaLyricsMaskGeneration").toULongLong() == generation && quick->mask() != mask)
+                if (quick->property("_celestiaSurfaceMaskGeneration").toULongLong() == generation && quick->mask() != mask)
                     quick->setMask(mask);
             }, once);
             quick->update();
@@ -1295,24 +1378,14 @@ QVariantMap WinSurfaceHelper::taskbarMenu(QWindow *bar, QVariantList windows) {
             {"processes", processes}, {"recent", labels}};
 }
 
-bool WinSurfaceHelper::openTaskbarRecent(QWindow *popout, int index) {
+QString WinSurfaceHelper::taskbarRecentTarget(QWindow *popout, int index) {
     if (!popout || !popout->isVisible() || !popout->property("_celestiaPopout").toBool()
-        || index < 0 || index >= m_recentPaths.size()) return false;
+        || index < 0 || index >= m_recentPaths.size()) return {};
     const TaskbarTarget app(m_recentOwner);
-    if (!app.valid()) return false;
-    ComApartment apartment;
-    const bool isVSCode = m_recentOwner.value("isVSCode").toBool();
-    const std::wstring path = m_recentPaths.at(index).toStdWString();
-    const std::wstring argument = L"\"" + path + L"\"";
-    SHELLEXECUTEINFOW execute{};
-    execute.cbSize = sizeof(execute);
-    execute.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-    execute.hwnd = reinterpret_cast<HWND>(popout->winId());
-    execute.lpVerb = L"open";
-    execute.lpFile = isVSCode ? app.image.c_str() : path.c_str();
-    execute.lpParameters = isVSCode ? argument.c_str() : nullptr;
-    execute.nShow = SW_SHOWNORMAL;
-    return ShellExecuteExW(&execute);
+    if (!app.valid()) return {};
+    const QString path = QStringLiteral("\"") + m_recentPaths.at(index) + QLatin1Char('"');
+    if (!m_recentOwner.value("isVSCode").toBool()) return path;
+    return QStringLiteral("\"") + QString::fromStdWString(app.image) + QStringLiteral("\" ") + path;
 }
 
 TaskbarEndButton::TaskbarEndButton() {
@@ -1341,34 +1414,24 @@ void TaskbarEndButton::mouseReleaseEvent(QMouseEvent *event) {
     emit finished(ended);
 }
 
-bool WinSurfaceHelper::isNativeMenuOrPopupOpen(QWindow *ignoreWindow) const {
-    // 1. Classic Win32 TrackPopupMenu window (`#32768` — Everything, Windhawk, Taskbar Hide, etc.)
-    HWND menuWnd = FindWindowW(L"#32768", nullptr);
-    if (menuWnd && IsWindowVisible(menuWnd)) {
-        return true;
-    }
-
-    // 2. Custom Electron / Chromium / Qt tray context popup (Discord, Steam, YT Music)
-    HWND fg = GetForegroundWindow();
-    if (!fg || !IsWindowVisible(fg)) {
-        return false;
-    }
-    if (ignoreWindow && reinterpret_cast<HWND>(ignoreWindow->winId()) == fg) {
-        return false;
-    }
-    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-    const bool isPopup = (style & WS_POPUP) != 0 && (style & WS_CAPTION) != WS_CAPTION;
-    if (isPopup) {
-        RECT rc{};
-        if (GetWindowRect(fg, &rc)) {
-            const int w = rc.right - rc.left;
-            const int h = rc.bottom - rc.top;
-            if (w >= 70 && w <= 480 && h >= 40 && h <= 760) {
-                return true;
-            }
-        }
-    }
-    return false;
+bool WinSurfaceHelper::isNativeMenuOrPopupOpen(uint pid) const {
+    if (!pid) return false;
+    // Custom menus can use a non-activating window while their app retains focus.
+    return !EnumWindows([](HWND hwnd, LPARAM target) -> BOOL {
+        DWORD ownerPid = 0;
+        GetWindowThreadProcessId(hwnd, &ownerPid);
+        if (ownerPid != DWORD(target) || !IsWindowVisible(hwnd)) return TRUE;
+        wchar_t name[64]{};
+        GetClassNameW(hwnd, name, 64);
+        if (wcscmp(name, L"#32768") == 0) return FALSE;
+        const auto style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        const auto exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (!(style & WS_POPUP) || (style & WS_CAPTION) == WS_CAPTION
+            || (hwnd != GetForegroundWindow() && !(exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)))) return TRUE;
+        RECT bounds{};
+        if (!GetWindowRect(hwnd, &bounds)) return TRUE;
+        return bounds.right - bounds.left < 70 || bounds.bottom - bounds.top < 40;
+    }, LPARAM(pid));
 }
 
 void WinSurfaceHelper::cancelNativeMenu() const {
@@ -1418,6 +1481,11 @@ bool WinSurfaceHelper::nativeEventFilter(const QByteArray &eventType, void *mess
     }
     MSG *msg = static_cast<MSG *>(message);
     if (!msg) return false;
+    if ((msg->message == kAppBarCallbackMsg && msg->wParam == ABN_POSCHANGED
+         && m_registeredAppBarWidths.contains(reinterpret_cast<quintptr>(msg->hwnd)))
+        || (msg->message == WM_SETTINGCHANGE && msg->wParam == SPI_SETWORKAREA)) {
+        queueTaskbarGeometryChange();
+    }
     // A different window in this process can split the band without moving a shell HWND.
     if (msg->message == WM_WINDOWPOSCHANGED) {
         const auto *pos = reinterpret_cast<const WINDOWPOS *>(msg->lParam);
