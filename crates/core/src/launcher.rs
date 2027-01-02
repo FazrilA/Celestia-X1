@@ -15,8 +15,9 @@ use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::Com::{
-    CoAllowSetForegroundWindow, CoCreateInstance, CoTaskMemFree, IDispatch, IPersistFile,
-    IServiceProvider, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, STGM_READ,
+    CoAllowSetForegroundWindow, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    IDispatch, IPersistFile, IServiceProvider, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
+    COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -55,8 +56,21 @@ pub struct AppIndexer {
     everything: Option<EverythingBackend>,
 }
 
+pub struct InstalledApps {
+    shortcuts: Vec<AppEntry>,
+    builtins: Vec<AppEntry>,
+}
+
 impl AppIndexer {
     pub fn new() -> Self {
+        let packaged = packaged_apps().unwrap_or_else(|err| {
+            warn!("Cannot enumerate packaged launcher apps: {err:#}");
+            Vec::new()
+        });
+        Self::from_roots(Self::roots(), packaged)
+    }
+
+    fn roots() -> Vec<PathBuf> {
         // Programs can be redirected independently. Visit it first so its children
         // keep their usual categories when we also scan the Start Menu root.
         let mut roots = Vec::new();
@@ -77,14 +91,23 @@ impl AppIndexer {
             );
             roots.extend(root);
         }
-        let packaged = packaged_apps().unwrap_or_else(|err| {
-            warn!("Cannot enumerate packaged launcher apps: {err:#}");
-            Vec::new()
-        });
-        Self::from_roots(roots, packaged)
+        roots
     }
 
     fn from_roots(roots: Vec<PathBuf>, packaged: Vec<AppEntry>) -> Self {
+        let apps = Self::read_roots(roots, packaged);
+        let everything = EverythingBackend::new();
+        let everything_available = everything.available();
+        Self {
+            shortcuts: apps.shortcuts,
+            builtins: apps.builtins,
+            launch_counts: HashMap::new(),
+            everything_available,
+            everything: Some(everything),
+        }
+    }
+
+    fn read_roots(roots: Vec<PathBuf>, packaged: Vec<AppEntry>) -> InstalledApps {
         let mut shortcuts = Vec::new();
         let mut visited = HashSet::new();
         for root in roots {
@@ -134,15 +157,34 @@ impl AppIndexer {
             });
         }
 
-        let everything = EverythingBackend::new();
-        let everything_available = everything.available();
-        Self {
+        InstalledApps {
             shortcuts,
             builtins,
-            launch_counts: HashMap::new(),
-            everything_available,
-            everything: Some(everything),
         }
+    }
+
+    pub fn start_refresh() -> std::io::Result<mpsc::Receiver<Result<InstalledApps, String>>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("celestia-app-refresh".into())
+            .spawn(move || {
+                let result = (|| -> Result<InstalledApps> {
+                    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+                    // Shell inventory enumeration can stall, so it stays off the input loop.
+                    let result = packaged_apps().map(|apps| Self::read_roots(Self::roots(), apps));
+                    unsafe { CoUninitialize() };
+                    result
+                })();
+                let _ = tx.send(
+                    result.map_err(|err| format!("Could not refresh installed apps: {err:#}")),
+                );
+            })?;
+        Ok(rx)
+    }
+
+    pub fn replace_apps(&mut self, apps: InstalledApps) {
+        self.shortcuts = apps.shortcuts;
+        self.builtins = apps.builtins;
     }
 
     pub fn everything_available(&self) -> bool {
@@ -1025,6 +1067,43 @@ mod tests {
                 None
             )
         );
+    }
+
+    #[test]
+    fn manual_refresh_replaces_inventory_without_resetting_ranking_or_file_worker() {
+        let base =
+            std::env::temp_dir().join(format!("celestia-launcher-refresh-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let removed = base.join("Removed.lnk");
+        let retained = base.join("Editor.lnk");
+        fs::write(&removed, []).unwrap();
+        fs::write(&retained, []).unwrap();
+        let mut index = AppIndexer::from_roots(vec![base.clone()], vec![]);
+        let editor = retained.to_string_lossy().into_owned();
+        index.launch_counts.insert(editor.clone(), 9);
+        index.everything = None; // The file-search worker owns the backend after startup.
+        let available = index.everything_available;
+        let added = base.join("New Editor.lnk");
+        fs::remove_file(&removed).unwrap();
+        fs::write(&added, []).unwrap();
+        let calculator =
+            packaged_app("Calculator", "Vendor.Calc_123!App", "Vendor.Calc_123").unwrap();
+        for _ in 0..2 {
+            let apps = AppIndexer::read_roots(vec![base.clone()], vec![calculator.clone()]);
+            index.replace_apps(apps);
+            let all = index.search("", 8);
+            assert_eq!(all.len(), 3);
+            assert!(all.iter().any(|app| Path::new(&app.path) == added));
+            assert!(!all.iter().any(|app| Path::new(&app.path) == removed));
+            assert_eq!(index.search("Editor", 8)[0].path, editor);
+            assert_eq!(index.launch_counts[&editor], 9);
+            assert!(index.everything.is_none());
+            assert_eq!(index.everything_available, available);
+            assert!(!index.builtins.iter().any(|app| app.name == "Calculator"));
+        }
+        index.replace_apps(AppIndexer::read_roots(vec![base.clone()], vec![]));
+        assert!(index.builtins.iter().any(|app| app.name == "Calculator"));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

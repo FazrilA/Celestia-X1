@@ -653,6 +653,10 @@ pub enum CoreToUi<'a> {
         query: String,
         items: Vec<AppEntry>,
     },
+    AppIndexStatus {
+        refreshing: bool,
+        error: String,
+    },
     ShowOsd {
         kind: String,
         value: u32,
@@ -671,7 +675,25 @@ pub enum CoreToUi<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::UiToCore;
+    use super::{CoreToUi, UiToCore};
+
+    #[test]
+    fn manual_app_refresh_command_and_status_use_expected_ipc_shapes() {
+        let command = serde_json::json!({"type": "refresh_apps"});
+        assert!(matches!(
+            serde_json::from_value::<UiToCore>(command.clone()).unwrap(),
+            UiToCore::RefreshApps
+        ));
+        assert_eq!(
+            serde_json::to_value(UiToCore::RefreshApps).unwrap(),
+            command
+        );
+        for (refreshing, error) in [(true, ""), (false, ""), (false, "Scan failed")] {
+            let value = serde_json::json!({"type": "app_index_status", "refreshing": refreshing, "error": error});
+            let status: CoreToUi = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(status).unwrap(), value);
+        }
+    }
 
     #[test]
     fn move_running_app_command_uses_the_expected_ipc_shape() {
@@ -1043,6 +1065,7 @@ pub enum UiToCore {
     SearchApps {
         query: String,
     },
+    RefreshApps,
     LaunchApp {
         path: String,
     },

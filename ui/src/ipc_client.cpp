@@ -115,6 +115,11 @@ void IpcClient::stop() {
         m_connected = false;
         emit connectedChanged();
     }
+    if (m_appIndexRefreshing) {
+        m_appIndexRefreshing = false;
+        m_appIndexError = QStringLiteral("App refresh was interrupted. Reconnect and try again.");
+        emit appIndexStatusChanged();
+    }
 }
 
 void IpcClient::readerLoop() {
@@ -286,6 +291,15 @@ void IpcClient::readerLoop() {
                     QMetaObject::invokeMethod(this, [this, action]() {
                         emit shortcutTriggered(action);
                     }, Qt::QueuedConnection);
+                } else if (type == QStringLiteral("app_index_status")) {
+                    const bool refreshing = obj.value(QStringLiteral("refreshing")).toBool();
+                    const QString error = obj.value(QStringLiteral("error")).toString();
+                    QMetaObject::invokeMethod(this, [this, refreshing, error]() {
+                        if (!m_connected) return;
+                        m_appIndexRefreshing = refreshing;
+                        m_appIndexError = error;
+                        emit appIndexStatusChanged();
+                    }, Qt::QueuedConnection);
                 } else if (type == QStringLiteral("launcher_results")) {
                     const QString query = obj.value(QStringLiteral("query")).toString();
                     const QVariantList items = obj.value(QStringLiteral("items")).toArray().toVariantList();
@@ -353,6 +367,11 @@ void IpcClient::readerLoop() {
             }
             m_connected = false;
             emit connectedChanged();
+            if (m_appIndexRefreshing) {
+                m_appIndexRefreshing = false;
+                m_appIndexError = QStringLiteral("App refresh was interrupted. Reconnect and try again.");
+                emit appIndexStatusChanged();
+            }
         }, Qt::QueuedConnection);
 
         if (m_running.load()) {
@@ -1775,6 +1794,15 @@ void IpcClient::searchApps(const QString &query) {
     obj[QStringLiteral("type")] = QStringLiteral("search_apps");
     obj[QStringLiteral("query")] = query;
     sendJsonLine(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+void IpcClient::refreshApps() {
+    if (m_appIndexRefreshing) return;
+    m_appIndexError.clear();
+    m_appIndexRefreshing = sendJsonLine(QByteArrayLiteral("{\"type\":\"refresh_apps\"}"));
+    if (!m_appIndexRefreshing)
+        m_appIndexError = QStringLiteral("Could not request app refresh. Reconnect and try again.");
+    emit appIndexStatusChanged();
 }
 
 void IpcClient::launchApp(const QString &path) {

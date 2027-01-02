@@ -102,6 +102,72 @@ QMetaMethod notifySignal(const char *property) {
 class IpcClientTest : public QObject {
     Q_OBJECT
 private slots:
+    void manualAppRefreshCoalescesAndKeepsLatestSearch() {
+        const auto name = uniquePipeName();
+        TestPipe server(name);
+        IpcClient client(name, nullptr);
+        QSignalSpy status(&client, &IpcClient::appIndexStatusChanged);
+        client.start();
+        QVERIFY(server.accept());
+        QTRY_VERIFY_WITH_TIMEOUT(client.connected(), 3000);
+        QCOMPARE(object(server.readLine()).value("type").toString(), "hello");
+        client.searchApps("new app");
+        QCOMPARE(object(server.readLine()).value("query").toString(), "new app");
+        client.refreshApps();
+        QVERIFY(client.appIndexRefreshing());
+        QVERIFY(client.appIndexError().isEmpty());
+        QCOMPARE(object(server.readLine()).value("type").toString(), "refresh_apps");
+        client.refreshApps();
+        QVERIFY(server.readLine(50).isEmpty());
+        QVERIFY(server.writeLine(R"({"type":"app_index_status","refreshing":true,"error":""})"));
+        QVERIFY(server.writeLine(R"({"type":"launcher_results","query":"old","items":[{"name":"stale"}]})"));
+        QVERIFY(server.writeLine(R"({"type":"launcher_results","query":"new app","items":[{"name":"New App"}]})"));
+        QVERIFY(server.writeLine(R"({"type":"app_index_status","refreshing":false,"error":""})"));
+        QTRY_VERIFY(!client.appIndexRefreshing());
+        QTRY_COMPARE(client.launcherResults().size(), 1);
+        QCOMPARE(client.launcherResults().first().toMap().value("name").toString(), "New App");
+        client.refreshApps();
+        QCOMPARE(object(server.readLine()).value("type").toString(), "refresh_apps");
+        QVERIFY(server.writeLine(R"({"type":"app_index_status","refreshing":false,"error":"Scan failed"})"));
+        QTRY_COMPARE(client.appIndexError(), "Scan failed");
+        QVERIFY(!client.appIndexRefreshing());
+        QCOMPARE(client.launcherResults().first().toMap().value("name").toString(), "New App");
+        client.refreshApps();
+        QVERIFY(client.appIndexRefreshing());
+        QVERIFY(client.appIndexError().isEmpty());
+        QCOMPARE(object(server.readLine()).value("type").toString(), "refresh_apps");
+        server.close();
+        QTRY_VERIFY_WITH_TIMEOUT(!client.connected(), 3000);
+        QVERIFY(!client.appIndexRefreshing());
+        QVERIFY(client.appIndexError().contains("interrupted"));
+        QVERIFY(status.count() >= 5);
+        client.stop();
+    }
+
+    void disconnectedAppRefreshCanBeRetried() {
+        IpcClient client(uniquePipeName(), nullptr);
+        client.refreshApps();
+        QVERIFY(!client.appIndexRefreshing());
+        QVERIFY(!client.appIndexError().isEmpty());
+        client.refreshApps();
+        QVERIFY(!client.appIndexRefreshing());
+    }
+
+    void appRefreshStatusQueuedBeforeStopCannotRestoreBusyState() {
+        const auto name = uniquePipeName();
+        TestPipe server(name);
+        IpcClient client(name, nullptr);
+        client.start();
+        QVERIFY(server.accept());
+        QTRY_VERIFY_WITH_TIMEOUT(client.connected(), 3000);
+        QCOMPARE(object(server.readLine()).value("type").toString(), "hello");
+        QVERIFY(server.writeLine(R"({"type":"app_index_status","refreshing":true,"error":""})"));
+        QThread::msleep(50); // Let the reader queue a status while GUI delivery is paused.
+        client.stop();
+        QCoreApplication::processEvents();
+        QVERIFY(!client.appIndexRefreshing());
+    }
+
     void shutdownArrivesOnGuiThreadBeforeCleanup() {
         const auto name = uniquePipeName();
         TestPipe server(name);

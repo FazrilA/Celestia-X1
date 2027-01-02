@@ -74,6 +74,38 @@ public:
     Q_INVOKABLE void cycleDesktop(int delta) { cycles << delta; }
 };
 
+class PeekCore : public DrawerCore {
+    Q_OBJECT
+    Q_PROPERTY(QVariantList runningWindows MEMBER windows NOTIFY runningWindowsChanged)
+public:
+    QVariantList windows;
+    QList<qulonglong> activated;
+    QVariantList closed;
+    Q_INVOKABLE void activateWindow(qulonglong hwnd) { activated.append(hwnd); }
+    Q_INVOKABLE void closeWindowChecked(qulonglong hwnd, uint pid, const QString &path, const QString &created) {
+        closed.append(QVariantMap{{"hwnd", hwnd}, {"pid", pid}, {"exe_path", path}, {"process_created", created}});
+    }
+};
+
+class LauncherRefreshCore : public DrawerCore {
+    Q_OBJECT
+    Q_PROPERTY(bool connected MEMBER online NOTIFY connectedChanged)
+    Q_PROPERTY(bool appIndexRefreshing MEMBER refreshing NOTIFY appIndexStatusChanged)
+    Q_PROPERTY(QString appIndexError MEMBER refreshError NOTIFY appIndexStatusChanged)
+public:
+    bool online = true;
+    bool refreshing = false;
+    QString refreshError;
+    QStringList searches;
+    int refreshes = 0;
+    Q_INVOKABLE void searchApps(const QString &query) { searches.append(query); }
+    Q_INVOKABLE void refreshApps() {
+        ++refreshes;
+        refreshing = true;
+        emit appIndexStatusChanged();
+    }
+};
+
 class LaunchpadCore : public IpcClient {
     Q_OBJECT
     Q_PROPERTY(QVariantMap presentationConfig MEMBER config NOTIFY presentationConfigChanged)
@@ -815,6 +847,247 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(view, "toggleQuickControl", Q_ARG(QVariant, QVariant("theme"))));
         QTRY_VERIFY(!theme->isVisible() && wifi->x() < bt->x());
         view->setParentItem(nullptr);
+    }
+
+    void taskbarPeekKeepsWindowOrderAndSelection() {
+        PeekCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.addImageProvider("appicon", new AppIconProvider());
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.setInitialProperties({{"targetScreen", engine.evaluate("Qt.application.screens[0]").toVariant()}});
+        engine.loadFromModule("CelestiaUI", "TaskbarPeekWindow");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto peek = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(peek);
+        engine.globalObject().setProperty("peek", engine.newQObject(peek));
+        auto item = [](int hwnd, bool active = false, const QString &group = QStringLiteral("editor")) {
+            return QVariantMap{{"hwnd", hwnd}, {"pid", 11}, {"process_created", "fixture-created"},
+                {"exe_path", "C:/fixture/" + group + ".exe"}, {"exe_name", group}, {"group_key", group},
+                {"title", QString::number(hwnd)}, {"active", active}};
+        };
+        auto show = [&](const QVariantList &items) {
+            engine.globalObject().setProperty("rows", engine.toScriptValue(items));
+            return !engine.evaluate("peek.showForGroup(JSON.stringify(rows), 260)").isError();
+        };
+        auto order = [&] { return engine.evaluate("peek.groupWindows.map(w => w.hwnd).join(',')").toString(); };
+        const QVariantList editor{item(101, true), item(102), item(103)};
+        QVERIFY(show(editor));
+        QCOMPARE(peek->property("targetHwnd").toULongLong(), 101ULL);
+        QVERIFY(engine.evaluate("peek.moveWindow(0, 2)").toBool());
+        QCOMPARE(order(), QStringLiteral("102,103,101"));
+        QCOMPARE(peek->property("selectedIndex").toInt(), 2);
+        QCOMPARE(peek->property("targetHwnd").toULongLong(), 101ULL);
+        for (const auto expression : {"peek.moveWindow(-1, 0)", "peek.moveWindow(0, 3)", "peek.moveWindow(1, 1)"})
+            QVERIFY(!engine.evaluate(expression).toBool());
+        QCOMPARE(order(), QStringLiteral("102,103,101"));
+        QVERIFY(!engine.evaluate("peek.hideNow()").isError());
+        QVERIFY(show(editor));
+        QCOMPARE(order(), QStringLiteral("102,103,101"));
+        QCOMPARE(peek->property("selectedIndex").toInt(), 2);
+        QVERIFY(show({item(201, true, "browser"), item(202, false, "browser")}));
+        QVERIFY(engine.evaluate("peek.moveWindow(1, 0)").toBool());
+        QCOMPARE(order(), QStringLiteral("202,201"));
+        QVERIFY(show(editor));
+        QCOMPARE(order(), QStringLiteral("102,103,101"));
+        QVERIFY(show({item(104), item(101, true), item(102)}));
+        QCOMPARE(order(), QStringLiteral("102,101,104"));
+        QCOMPARE(peek->property("targetHwnd").toULongLong(), 101ULL);
+        QVERIFY(show({item(201, true, "browser"), item(202, false, "browser")}));
+        QCOMPARE(order(), QStringLiteral("202,201"));
+        auto reused = item(102);
+        reused.insert("pid", 22);
+        reused.insert("process_created", "new-process-created");
+        QVERIFY(show({reused, item(104), item(101, true)}));
+        QCOMPARE(order(), QStringLiteral("101,102,104"));
+        core.windows = {reused, item(104), item(101, true), item(201, true, "browser"), item(202, false, "browser")};
+        emit core.runningWindowsChanged();
+        QCOMPARE(engine.evaluate("peek.windowOrder.length").toInt(), 3);
+        QCOMPARE(engine.evaluate("peek.windowOrder.map(key => JSON.parse(key)[0]).join(',')").toString(), QStringLiteral("101,202,201"));
+        QVERIFY(show({reused, item(104), item(101, true)}));
+        QCOMPARE(order(), QStringLiteral("101,102,104"));
+        core.windows.clear();
+        emit core.runningWindowsChanged();
+        QCOMPARE(engine.evaluate("peek.windowOrder.length").toInt(), 0);
+        QVERIFY(core.activated.isEmpty() && core.closed.isEmpty());
+        QVERIFY(!engine.evaluate("peek.hideNow()").isError());
+    }
+
+    void taskbarPeekDragsKeepClickAndCloseActionsSeparate() {
+        PeekCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.addImageProvider("appicon", new AppIconProvider());
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.setInitialProperties({{"targetScreen", engine.evaluate("Qt.application.screens[0]").toVariant()}});
+        engine.loadFromModule("CelestiaUI", "TaskbarPeekWindow");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto peek = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(peek);
+        engine.globalObject().setProperty("peek", engine.newQObject(peek));
+        const QString show = QStringLiteral(R"(peek.showForGroup(JSON.stringify([
+            {hwnd:101,pid:11,process_created:'fixture-created',exe_path:'C:/fixture/editor.exe',exe_name:'editor',group_key:'editor',title:'First',active:true},
+            {hwnd:102,pid:11,process_created:'fixture-created',exe_path:'C:/fixture/editor.exe',exe_name:'editor',group_key:'editor',title:'Second'},
+            {hwnd:103,pid:11,process_created:'fixture-created',exe_path:'C:/fixture/editor.exe',exe_name:'editor',group_key:'editor',title:'Third'}]),260))");
+        QVERIFY(!engine.evaluate(show).isError());
+        QVERIFY(QTest::qWaitForWindowExposed(peek));
+        auto list = peek->findChild<QQuickItem *>("taskbarPeekWindowList");
+        QVERIFY(list);
+        auto point = [&](int index) { return list->mapToScene({65.0, qreal(12 + index * 28)}).toPoint(); };
+        auto visualItem = [&](const QString &name) -> QQuickItem * {
+            QList<QQuickItem *> pending{peek->contentItem()};
+            while (!pending.isEmpty()) {
+                auto candidate = pending.takeLast();
+                if (candidate->objectName() == name) return candidate;
+                pending.append(candidate->childItems());
+            }
+            return nullptr;
+        };
+        auto order = [&] { return engine.evaluate("peek.groupWindows.map(w => w.hwnd).join(',')").toString(); };
+        auto drag = [&](const QPoint &from, const QPoint &to) {
+            QTest::mousePress(peek, Qt::LeftButton, {}, from);
+            QTest::mouseMove(peek, to);
+            QTest::mouseRelease(peek, Qt::LeftButton, {}, to);
+        };
+        drag(point(0), point(2));
+        QTRY_COMPARE(order(), QStringLiteral("102,103,101"));
+        QVERIFY(core.activated.isEmpty());
+        QVERIFY(peek->property("shown").toBool());
+        drag(point(2), point(0));
+        QTRY_COMPARE(order(), QStringLiteral("101,102,103"));
+        QVERIFY(core.activated.isEmpty());
+        QQuickItem *firstRow = nullptr;
+        QTRY_VERIFY((firstRow = visualItem("taskbarPeekWindowRow_0")) != nullptr);
+        firstRow->forceActiveFocus();
+        QTest::keyClick(peek, Qt::Key_Down, Qt::AltModifier);
+        QTRY_COMPARE(order(), QStringLiteral("102,101,103"));
+        QTRY_VERIFY(peek->activeFocusItem() && peek->activeFocusItem()->objectName() == "taskbarPeekWindowRow_1");
+        QTest::keyClick(peek, Qt::Key_Up, Qt::AltModifier);
+        QTRY_COMPARE(order(), QStringLiteral("101,102,103"));
+        QTRY_VERIFY(peek->activeFocusItem() && peek->activeFocusItem()->objectName() == "taskbarPeekWindowRow_0");
+        QVERIFY(core.activated.isEmpty());
+        drag(point(0), point(0) - QPoint(100, 0));
+        QCOMPARE(order(), QStringLiteral("101,102,103"));
+        QVERIFY(core.activated.isEmpty());
+        QCOMPARE(list->property("pressedIndex").toInt(), -1);
+        QCOMPARE(list->property("dropIndex").toInt(), -1);
+        QVERIFY(!list->property("reordering").toBool());
+
+        QTest::mousePress(peek, Qt::LeftButton, {}, point(0));
+        QTest::mouseMove(peek, point(2));
+        QVERIFY(list->property("reordering").toBool());
+        auto mouse = peek->mouseGrabberItem();
+        QVERIFY(mouse);
+        mouse->ungrabMouse();
+        QTest::mouseRelease(peek, Qt::LeftButton, {}, point(2));
+        QCOMPARE(order(), QStringLiteral("101,102,103"));
+        QVERIFY(core.activated.isEmpty());
+        QVERIFY(!list->property("reordering").toBool());
+
+        QTest::mousePress(peek, Qt::LeftButton, {}, point(1));
+        QTest::mouseMove(peek, point(1) + QPoint(1, 1));
+        QTest::mouseRelease(peek, Qt::LeftButton, {}, point(1) + QPoint(1, 1));
+        QCOMPARE(core.activated, QList<qulonglong>{102});
+        QVERIFY(!peek->property("shown").toBool());
+        QVERIFY(!engine.evaluate(show).isError());
+        QTRY_VERIFY(peek->isExposed());
+        QQuickItem *close = nullptr;
+        QTRY_VERIFY((close = visualItem("taskbarPeekWindowClose_1")) != nullptr);
+        QTest::mouseClick(peek, Qt::LeftButton, {}, close->mapToScene(close->boundingRect().center()).toPoint());
+        QCOMPARE(core.activated.size(), 1);
+        QCOMPARE(core.closed.size(), 1);
+        QCOMPARE(core.closed.first().toMap(), (QVariantMap{{"hwnd", 102ULL}, {"pid", 11U},
+            {"exe_path", "C:/fixture/editor.exe"}, {"process_created", "fixture-created"}}));
+        QVERIFY(!peek->property("shown").toBool());
+    }
+
+    void taskbarPeekDragAutoscrollsLongGroups() {
+        PeekCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.addImageProvider("appicon", new AppIconProvider());
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.setInitialProperties({{"targetScreen", engine.evaluate("Qt.application.screens[0]").toVariant()}});
+        engine.loadFromModule("CelestiaUI", "TaskbarPeekWindow");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto peek = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(peek);
+        engine.globalObject().setProperty("peek", engine.newQObject(peek));
+        QVERIFY(!engine.evaluate(R"(peek.showForGroup(JSON.stringify(Array.from({length:8}, (_,i) =>
+            ({hwnd:101+i,pid:11,process_created:'fixture-created',exe_path:'C:/fixture/editor.exe',exe_name:'editor',group_key:'editor',title:String(i)}))),260))").isError());
+        QVERIFY(QTest::qWaitForWindowExposed(peek));
+        auto list = peek->findChild<QQuickItem *>("taskbarPeekWindowList");
+        QVERIFY(list);
+        QTRY_VERIFY(list->property("contentHeight").toReal() > list->height());
+        const auto top = list->mapToScene({65, 12}).toPoint();
+        const auto bottom = list->mapToScene({65, list->height() - 3}).toPoint();
+        QTest::mousePress(peek, Qt::LeftButton, {}, top);
+        QTest::mouseMove(peek, bottom);
+        QVERIFY(list->property("reordering").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(list->property("contentY").toReal() > 40, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(list->property("dropIndex").toInt(), 7, 3000);
+        QTest::mouseRelease(peek, Qt::LeftButton, {}, bottom);
+        QTRY_COMPARE(engine.evaluate("peek.groupWindows.map(w => w.hwnd).join(',')").toString(),
+            QStringLiteral("102,103,104,105,106,107,108,101"));
+        QVERIFY(core.activated.isEmpty());
+        QVERIFY(!list->property("reordering").toBool());
+        QVERIFY(!engine.evaluate("peek.hideNow()").isError());
+    }
+
+    void launcherRefreshAppsKeepsBusyAndErrorFeedback() {
+        LauncherRefreshCore core;
+        WinSurfaceHelper surface;
+        QQmlApplicationEngine engine;
+        engine.addImageProvider("appicon", new AppIconProvider());
+        engine.rootContext()->setContextProperty("Core", &core);
+        engine.rootContext()->setContextProperty("WinSurface", &surface);
+        engine.setInitialProperties({{"targetScreen", engine.evaluate("Qt.application.screens[0]").toVariant()}});
+        engine.loadFromModule("CelestiaUI", "BottomLauncherWindow");
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto launcher = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(launcher);
+        engine.globalObject().setProperty("launcher", engine.newQObject(launcher));
+        QVERIFY(!engine.evaluate("launcher.barTriggerHovered=true; launcher.openLauncher(false,true)").isError());
+        QVERIFY(QTest::qWaitForWindowExposed(launcher));
+        QTRY_COMPARE(launcher->property("reveal").toReal(), 1.0);
+        auto button = launcher->findChild<QQuickItem *>("launcherRefreshApps");
+        auto status = launcher->findChild<QQuickItem *>("launcherRefreshStatus");
+        QVERIFY(button && status);
+        QVERIFY(button->isVisible() && button->isEnabled());
+        QCOMPARE(status->property("text").toString(), QStringLiteral("Also updates Launchpad Quick Pick"));
+        core.searches.clear();
+        auto point = button->mapToScene(button->boundingRect().center()).toPoint();
+        QTest::mouseClick(launcher, Qt::LeftButton, {}, point);
+        QCOMPARE(core.refreshes, 1);
+        QCOMPARE(core.searches, QStringList{QString()});
+        QVERIFY(!button->isEnabled());
+        QCOMPARE(button->property("label").toString(), QStringLiteral("Refreshing…"));
+        QCOMPARE(status->property("text").toString(), QStringLiteral("Updating installed apps…"));
+        QTest::mouseClick(launcher, Qt::LeftButton, {}, point);
+        QCOMPARE(core.refreshes, 1);
+        core.refreshing = false;
+        core.refreshError = QStringLiteral("Unable to refresh fixture apps");
+        emit core.appIndexStatusChanged();
+        QVERIFY(button->isEnabled());
+        QCOMPARE(status->property("text").toString(), core.refreshError);
+        core.refreshError.clear();
+        emit core.appIndexStatusChanged();
+        button->forceActiveFocus();
+        QVERIFY(button->hasActiveFocus());
+        QTest::keyClick(launcher, Qt::Key_Space);
+        QCOMPARE(core.refreshes, 2);
+        QCOMPARE(core.searches, (QStringList{QString(), QString()}));
+        core.refreshing = false;
+        core.online = false;
+        emit core.appIndexStatusChanged();
+        emit core.connectedChanged();
+        QVERIFY(!button->isEnabled());
+        QTest::mouseClick(launcher, Qt::LeftButton, {}, point);
+        QCOMPARE(core.refreshes, 2);
+        QVERIFY(!engine.evaluate("launcher.closeLauncher()").isError());
     }
 
     void launchpadDrag() {

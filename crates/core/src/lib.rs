@@ -269,6 +269,8 @@ fn run_core_main() -> Result<()> {
     let mut sys_providers = SystemProviders::new();
     let mut wp_theme = WallpaperThemeEngine::new(&initial_cfg.theme);
     let mut app_indexer = AppIndexer::new();
+    let mut app_refresh = None;
+    let mut latest_app_query = String::new();
     let (launcher_results_tx, launcher_results_rx) = mpsc::channel();
     let file_search_tx = app_indexer.start_file_search_worker(launcher_results_tx);
     let mut media_ctrl = MediaController::new();
@@ -454,10 +456,8 @@ fn run_core_main() -> Result<()> {
     let mut dashboard_open = false;
     lifecycle_mark("UI launch completed");
     // The first AppBar placement resets Explorer's work areas on every display.
-    let mut awaiting_bar = (!no_ui
-        && taskbar_guard.is_hidden()
-        && reserve_work_area)
-        .then(std::time::Instant::now);
+    let mut awaiting_bar =
+        (!no_ui && taskbar_guard.is_hidden() && reserve_work_area).then(std::time::Instant::now);
     let mut dashboard_tab: u32 = 0; // 0=Home, 1=Perf
     let mut popout_open = false;
     let mut popout_section = String::new();
@@ -530,6 +530,39 @@ fn run_core_main() -> Result<()> {
 
         while let Ok((query, items)) = launcher_results_rx.try_recv() {
             ipc.broadcast(&CoreToUi::LauncherResults { query, items });
+        }
+        let refreshed =
+            app_refresh
+                .as_ref()
+                .and_then(|rx: &mpsc::Receiver<_>| match rx.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => Some(Err(
+                        "Installed app refresh stopped unexpectedly. Please try again.".into(),
+                    )),
+                });
+        if let Some(result) = refreshed {
+            app_refresh = None;
+            let error = match result {
+                Ok(apps) => {
+                    app_indexer.replace_apps(apps);
+                    if !is_file_search_query(&latest_app_query) {
+                        ipc.broadcast(&CoreToUi::LauncherResults {
+                            query: latest_app_query.clone(),
+                            items: app_indexer.search(&latest_app_query, 8),
+                        });
+                    }
+                    String::new()
+                }
+                Err(error) => {
+                    warn!("{error}");
+                    error
+                }
+            };
+            ipc.broadcast(&CoreToUi::AppIndexStatus {
+                refreshing: false,
+                error,
+            });
         }
 
         // 0. Connectivity worker updates (Wi-Fi / Bluetooth)
@@ -710,6 +743,10 @@ fn run_core_main() -> Result<()> {
                     usage_days = 0;
                     force_snapshot = true;
                     dirty = true;
+                    ipc.broadcast(&CoreToUi::AppIndexStatus {
+                        refreshing: app_refresh.is_some(),
+                        error: String::new(),
+                    });
                 }
                 UiToCore::PinShellWindows { hwnds } => {
                     awaiting_bar = None;
@@ -2051,11 +2088,34 @@ fn run_core_main() -> Result<()> {
                     }
                 }
                 UiToCore::SearchApps { query } => {
+                    latest_app_query = query.clone();
                     if is_file_search_query(&query) {
                         let _ = file_search_tx.send(query);
                     } else {
                         let items = app_indexer.search(&query, 8);
                         ipc.broadcast(&CoreToUi::LauncherResults { query, items });
+                    }
+                }
+                UiToCore::RefreshApps => {
+                    if app_refresh.is_some() {
+                        ipc.broadcast(&CoreToUi::AppIndexStatus {
+                            refreshing: true,
+                            error: String::new(),
+                        });
+                        continue;
+                    }
+                    match AppIndexer::start_refresh() {
+                        Ok(rx) => {
+                            app_refresh = Some(rx);
+                            ipc.broadcast(&CoreToUi::AppIndexStatus {
+                                refreshing: true,
+                                error: String::new(),
+                            });
+                        }
+                        Err(err) => ipc.broadcast(&CoreToUi::AppIndexStatus {
+                            refreshing: false,
+                            error: format!("Could not start app refresh: {err}"),
+                        }),
                     }
                 }
                 UiToCore::LaunchApp { path } => {

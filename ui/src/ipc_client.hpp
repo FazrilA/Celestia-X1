@@ -181,6 +181,8 @@ class IpcClient : public QObject {
     Q_PROPERTY(QVariantMap traffic READ traffic NOTIFY trafficChanged)
     Q_PROPERTY(QVariantMap internetUsage READ internetUsage NOTIFY internetUsageChanged)
     Q_PROPERTY(QVariantList launcherResults READ launcherResults NOTIFY launcherResultsChanged)
+    Q_PROPERTY(bool appIndexRefreshing READ appIndexRefreshing NOTIFY appIndexStatusChanged)
+    Q_PROPERTY(QString appIndexError READ appIndexError NOTIFY appIndexStatusChanged)
     Q_PROPERTY(QVariantList spectrumBars READ spectrumBars NOTIFY spectrumChanged)
     Q_PROPERTY(QString lastToast READ lastToast NOTIFY toastReceived)
 
@@ -356,6 +358,8 @@ public:
     QVariantMap traffic() const { return m_traffic; }
     QVariantMap internetUsage() const { return m_internetUsage; }
     QVariantList launcherResults() const { return m_launcherResults; }
+    bool appIndexRefreshing() const { return m_appIndexRefreshing; }
+    QString appIndexError() const { return m_appIndexError; }
     QVariantList spectrumBars() const { return m_spectrumBars; }
     QString lastToast() const { return m_lastToast; }
 
@@ -491,6 +495,7 @@ public:
     Q_INVOKABLE void refreshWallpapers();
     Q_INVOKABLE void openSystemSettings(const QString &uri);
     Q_INVOKABLE void searchApps(const QString &query);
+    Q_INVOKABLE void refreshApps();
     Q_INVOKABLE void launchApp(const QString &path);
     Q_INVOKABLE void launchAppAdmin(const QString &path);
     Q_INVOKABLE void openFileLocation(const QString &path);
@@ -529,6 +534,7 @@ signals:
     void toggleLauncherRequested();
     void shortcutTriggered(const QString &action);
     void launcherResultsChanged();
+    void appIndexStatusChanged();
     void desktopWidgetsChanged();
     void widgetDataMapChanged();
     void barLayoutChanged();
@@ -741,6 +747,8 @@ private:
     int m_usageClearRequestId{0};
     QVariantList m_launcherResults;
     QString m_latestLauncherQuery;
+    bool m_appIndexRefreshing{false};
+    QString m_appIndexError;
     QVariantList m_spectrumBars;
     QString m_lastToast;
 };
